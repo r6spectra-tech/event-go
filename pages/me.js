@@ -40,7 +40,7 @@ window.PAGES["me"] = {
         fetchRegistrationStatusFile(),
         fetchWaitlistStatusFile(),
       ]);
-      const mySerial = idMap[userId];
+      const mySerial = idMap[await hashUserId(userId)]; // 公開表上的 key 是 userId 的雜湊
       if(mySerial == null) return null;
 
       const activityMap = {};
@@ -109,9 +109,10 @@ window.PAGES["me"] = {
         return Array.isArray(c.items) ? c : null;
       }catch(e){ return null; }
     }
-    function writeMeCache(userId, items){
+    // v：存檔當下公開表上這個人的「我的活動」版本號；之後版本號沒變就不用再問 GAS
+    function writeMeCache(userId, items, v){
       try{
-        localStorage.setItem(ME_CACHE_PREFIX + userId, JSON.stringify({ items, savedAt: Date.now() }));
+        localStorage.setItem(ME_CACHE_PREFIX + userId, JSON.stringify({ items, savedAt: Date.now(), v: v == null ? -1 : v }));
         localStorage.setItem(ME_LAST_USER_KEY, userId);
       }catch(e){ /* 儲存空間滿了或被停用就略過 */ }
     }
@@ -125,7 +126,8 @@ window.PAGES["me"] = {
     const EXPIRED_PAGE_SIZE = 5;
     let expiredList = [];
     let expiredPage = 1;
-    let activityDateMap = {}; // activityId -> eventDate，補 GAS 回傳資料沒有日期的情況
+    let activityDateMap = {};
+    let activityInfoMap = {}; // activityId -> 公開表上的活動資料（補標題／日期用） // activityId -> eventDate，補 GAS 回傳資料沒有日期的情況
 
     function itemTime(item){
       const raw = item.eventDate || item.event_date || activityDateMap[item.activityId] || "";
@@ -153,8 +155,26 @@ window.PAGES["me"] = {
       if(next) next.onclick = () => { expiredPage++; renderExpiredPage(); };
     }
 
+    // 用公開表最新的活動資料補上標題／日期（活動被改名也能反映），並依活動日期重新判斷是否已過期
+    function todayStr(){
+      const d = new Date(), p = n => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
+    }
+    function freshenItems(items){
+      const today = todayStr();
+      return items.map(i => {
+        const a = activityInfoMap[i.activityId];
+        const x = a ? Object.assign({}, i, { title: a.title, date: a.date, cover: a.cover || i.cover, eventDate: a.eventDate || i.eventDate })
+                    : Object.assign({}, i);
+        const d = String(x.eventDate || "").slice(0, 10);
+        if(/^\d{4}-\d{2}-\d{2}$/.test(d)) x.expired = d < today;
+        return x;
+      });
+    }
+
     function renderPanels(items, opts){
       opts = opts || {};
+      items = freshenItems(items);
       const joined   = items.filter(i => !i.expired && i.category === "joined");
       const waitlist = items.filter(i => !i.expired && i.category === "waitlisted");
       const viewed   = items.filter(i => !i.expired && i.category === "viewed");
@@ -196,7 +216,11 @@ window.PAGES["me"] = {
       try{
         const acts = await fetchActivities();
         activityDateMap = {};
-        acts.forEach(a => { if(a.eventDate) activityDateMap[a.id] = a.eventDate; });
+        activityInfoMap = {};
+        acts.forEach(a => {
+          if(a.eventDate) activityDateMap[a.id] = a.eventDate;
+          activityInfoMap[a.id] = a;
+        });
       }catch(e){ /* 拿不到就只用 GAS 回傳的日期排序 */ }
     }
 
@@ -256,10 +280,20 @@ window.PAGES["me"] = {
         }
       }
 
-      // 3) 背景向 GAS 取完整最新資料，更新畫面並存回本機
+      // 3) 看公開表上「這個人」的版本號：本機暫存不比較舊 → 不用問 GAS（別人報名不會影響你）
+      let myVersion = null;
+      try{ myVersion = await getMyActivitiesVersion(profile.userId); }catch(e){}
+      const mine = readMeCache(profile.userId);
+      if(shownFromCache && mine && myVersion != null && Number(mine.v) >= myVersion){
+        await loadActivityDates();
+        renderPanels(mine.items, { fromFastCheck: false }); // 拿掉「正在更新」提示
+        return;
+      }
+
+      // 4) 背景向 GAS 取完整最新資料，更新畫面並存回本機（記下這次看到的版本號）
       try{
         const [items] = await Promise.all([getMyActivities(), loadActivityDates()]);
-        writeMeCache(profile.userId, items);
+        writeMeCache(profile.userId, items, myVersion);
         renderPanels(items, { fromFastCheck: false });
       }catch(e){
         console.error(e);
@@ -293,6 +327,7 @@ window.PAGES["me"] = {
             <a class="btn-dark" href="admin/waitlist.html">候補管理</a>
             <a class="btn-dark" href="admin/visit-log.html">閱讀記錄</a>
             <a class="btn-dark" href="admin/managers.html">管理申請</a>
+            <button type="button" class="btn-dark js-sync-all">🔄 立即同步所有活動</button>
           `;
         } else {
           alert("您目前非授權管理員！");

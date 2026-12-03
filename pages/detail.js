@@ -285,43 +285,21 @@ window.PAGES["detail"] = {
     async function loadActivityFromCacheOrFetch(id){
       const cached = readCache(activityCacheKey(id));
       if(cached){
-        return { activity: cached.data, fetchedAt: cached.fetchedAt };
+        return { activity: cached.data, fetchedAt: cached.fetchedAt, fromCache: true };
       }
       const a = await getActivityById(id);
-      if(a){
-        // 第一次讀取，順便去 GitHub 建立這筆活動的版本基準值，之後按更新才有東西可以比對
-        let remoteVersion = null;
-        try{
-          const map = await fetchLastUpdatedMap();
-          remoteVersion = map[id] || null;
-        }catch(e){ console.warn("讀取 GitHub 版本檔失敗", e); }
-        writeCache(activityCacheKey(id), a, remoteVersion);
-      }
-      return { activity: a, fetchedAt: Date.now() };
+      if(a) writeCache(activityCacheKey(id), a, null);
+      return { activity: a, fetchedAt: Date.now(), fromCache: false };
     }
 
-    // 按「更新」：先讀 GitHub 的輕量版本檔（沒有 GAS 冷啟動），只有真的偵測到比本地新的時間戳記，
-    // 或本地根本沒有版本基準值可比對，才呼叫 GAS 重新讀取；沒有變動就直接跳過、不驚動 GAS。
+    // 重新讀取這個活動（公開試算表 → GitHub 快照 → GAS），跟快取不同才算有變動
     async function refreshActivity(id){
       const cached = readCache(activityCacheKey(id));
-      const localVersion = cached ? cached.remoteVersion : null;
-
-      let remoteVersion = null;
-      try{
-        const map = await fetchLastUpdatedMap();
-        remoteVersion = map[id] || null;
-      }catch(e){
-        console.warn("讀取 GitHub 版本檔失敗，保守起見還是呼叫 GAS 重新讀取", e);
-      }
-
-      const hasNewVersion = !localVersion || (remoteVersion && new Date(remoteVersion) > new Date(localVersion));
-      if(!hasNewVersion){
-        return { changed: false, fetchedAt: cached ? cached.fetchedAt : Date.now() };
-      }
-
       const a = await getActivityById(id);
-      if(a) writeCache(activityCacheKey(id), a, remoteVersion);
-      return { changed: true, activity: a, fetchedAt: Date.now() };
+      if(!a) return { changed: false, fetchedAt: cached ? cached.fetchedAt : Date.now() };
+      const changed = !cached || JSON.stringify(cached.data) !== JSON.stringify(a);
+      writeCache(activityCacheKey(id), a, null);
+      return { changed, activity: a, fetchedAt: Date.now() };
     }
 
     // 先把頁面主要內容渲染出來，不等任何額外的 API 呼叫——一般使用者馬上就能看到活動內容跟照片。
@@ -344,6 +322,7 @@ window.PAGES["detail"] = {
       }
     }
 
+
     async function main(){
       // 開啟本頁一律先登入 LINE，取得 userId（候補/參加/進站記錄都需要識別使用者）
       let profile = null;
@@ -359,18 +338,29 @@ window.PAGES["detail"] = {
         return;
       }
       try{
-        const { activity: a, fetchedAt } = await loadActivityFromCacheOrFetch(id);
+        const { activity: a, fetchedAt, fromCache } = await loadActivityFromCacheOrFetch(id);
         if(!a){
           document.getElementById("content").innerHTML = `<div class="empty">找不到這個活動</div>`;
           return;
         }
         renderActivity(a, profile);
 
+        // 先顯示快取，再到背景讀最新資料（名額、內容），有變動才重畫
+        if(fromCache){
+          refreshActivity(id).then(r => {
+            if(r.changed && r.activity){
+              renderActivity(r.activity, profile);
+              document.getElementById("cacheTimeLabel").textContent = "頁面更新時間：剛剛";
+            }
+          }).catch(e => console.warn("背景更新活動失敗", e));
+        }
+
         // 如果是點了別人分享的連結進來（網址帶 refId/refName），記錄下來給「閱讀記錄」頁用
         const params = getRealQueryParams();
         const refUserId = params.get("refId");
         const refDisplayName = params.get("refName");
         recordVisit(a.id, refUserId ? { refUserId, refDisplayName } : null);
+        if(profile) noteViewedInMeCache(profile.userId, a);
 
         setupRefreshButton(document.getElementById("refreshBtn"), document.getElementById("cacheTimeLabel"), fetchedAt, async ()=>{
           const statusEl = document.getElementById("cacheStatusMsg");

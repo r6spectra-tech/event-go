@@ -140,6 +140,7 @@ window.PAGES["list"] = {
               <a class="btn btn-ghost" href="admin/waitlist.html">候補管理</a>
               <a class="btn btn-ghost" href="admin/visit-log.html">閱讀記錄</a>
               <a class="btn btn-ghost" href="admin/managers.html">管理申請</a>
+              <button type="button" class="btn btn-ghost js-sync-all">🔄 立即同步所有活動</button>
             </div>
           `;
           fab.style.display = "flex";
@@ -160,6 +161,7 @@ window.PAGES["list"] = {
                     <a class="btn btn-ghost" href="admin/waitlist.html">候補管理</a>
                     <a class="btn btn-ghost" href="admin/visit-log.html">閱讀記錄</a>
                     <a class="btn btn-ghost" href="admin/managers.html">管理申請</a>
+                    <button type="button" class="btn btn-ghost js-sync-all">🔄 立即同步所有活動</button>
                   </div>
                 `;
                 fab.style.display = "flex";
@@ -197,48 +199,34 @@ window.PAGES["list"] = {
     async function loadActivitiesFromCacheOrFetch(){
       const cached = readCache(ACTIVITIES_LIST_CACHE_KEY);
       if(cached){
-        return { activities: cached.data, fetchedAt: cached.fetchedAt };
+        return { activities: cached.data, fetchedAt: cached.fetchedAt, fromCache: true };
       }
       const activities = await fetchActivities();
-      let remoteVersion = null;
-      try{
-        remoteVersion = maxTimestamp(await fetchLastUpdatedMap());
-      }catch(e){ console.warn("讀取 GitHub 版本檔失敗", e); }
-      writeCache(ACTIVITIES_LIST_CACHE_KEY, activities, remoteVersion);
-      return { activities, fetchedAt: Date.now() };
+      writeCache(ACTIVITIES_LIST_CACHE_KEY, activities, null);
+      return { activities, fetchedAt: Date.now(), fromCache: false };
     }
 
-    // 按「更新」：使用者主動要求，直接向 GAS 讀 Sheet 最新列表。
-    // （原本只看 GitHub 版本檔，但如果 GitHub 同步沒跑成功，版本檔不會變，新活動就永遠出不來）
+    // 按「更新」：使用者主動要求重新讀取最新列表。
     async function refreshActivitiesList(){
       const cached = readCache(ACTIVITIES_LIST_CACHE_KEY);
-      const activities = await fetchActivities(true);
-      let remoteVersion = cached ? cached.remoteVersion : null;
-      try{ remoteVersion = maxTimestamp(await fetchLastUpdatedMap()) || remoteVersion; }catch(e){}
-      writeCache(ACTIVITIES_LIST_CACHE_KEY, activities, remoteVersion);
+      // 先讀公開試算表（快、沒有 GAS 冷啟動）；讀不到才直接問 GAS
+      const fromPublic = await fetchPublicActivities();
+      const activities = fromPublic ? fromPublic.map(normalizeActivity) : await fetchActivities(true);
+      writeCache(ACTIVITIES_LIST_CACHE_KEY, activities, null);
       const changed = !cached || JSON.stringify(cached.data) !== JSON.stringify(activities);
       return { changed, activities, fetchedAt: Date.now() };
     }
 
-    // 背景核對：列表先用快取／GitHub 快照秒開，再（最多每 30 分鐘一次）向 GAS 確認 Sheet 上的活動，
-    // 有新增或刪除的活動就更新列表。避免 GitHub 快照沒同步到時，新活動在列表上看不到。
-    const RECONCILE_KEY = "activities_list_reconciled_at";
-    const RECONCILE_INTERVAL_MS = 30 * 60 * 1000;
-    async function reconcileWithSheet(onChanged){
+    // 背景更新（先顯示快取，再靜默更新）：每次打開都在背景讀一次公開試算表（gviz），
+    // 跟快取內容不同（新活動、名額變動、內容修改）就更新畫面和快取；一樣就什麼都不動。
+    async function revalidateInBackground(onChanged){
       try{
-        const last = Number(localStorage.getItem(RECONCILE_KEY) || 0);
-        if(Date.now() - last < RECONCILE_INTERVAL_MS) return;
-      }catch(e){}
-      try{
-        const fresh = await fetchActivities(true);
-        try{ localStorage.setItem(RECONCILE_KEY, String(Date.now())); }catch(e){}
-        const ids = list => list.map(a => a.id).sort().join(",");
-        if(ids(fresh) !== ids(allActivities)){
-          const cached = readCache(ACTIVITIES_LIST_CACHE_KEY);
-          writeCache(ACTIVITIES_LIST_CACHE_KEY, fresh, cached ? cached.remoteVersion : null);
+        const fresh = await fetchActivities();
+        if(JSON.stringify(fresh) !== JSON.stringify(allActivities)){
+          writeCache(ACTIVITIES_LIST_CACHE_KEY, fresh, null);
           onChanged(fresh);
         }
-      }catch(e){ console.warn("背景核對 Sheet 活動列表失敗", e); }
+      }catch(e){ console.warn("背景更新活動列表失敗", e); }
     }
 
     async function main(){
@@ -249,11 +237,12 @@ window.PAGES["list"] = {
         shareApp("揪你一起去玩！", "點開看看最近有哪些揪團行程，晚了要候補囉 →");
       });
 
-      let fetchedAt;
+      let fetchedAt, fromCache = false;
       try{
         const result = await loadActivitiesFromCacheOrFetch();
         allActivities = result.activities;
         fetchedAt = result.fetchedAt;
+        fromCache = result.fromCache;
       }catch(e){
         document.getElementById("grid").innerHTML = `<div class="empty">活動資料讀取失敗：${e.message || e}</div>`;
         console.error(e);
@@ -263,11 +252,11 @@ window.PAGES["list"] = {
       renderGrid();
       document.getElementById("sortSelect").addEventListener("change", renderGrid);
 
-      scheduleIdle(() => reconcileWithSheet(fresh => {
+      if(fromCache) revalidateInBackground(fresh => {
         allActivities = fresh;
         renderGrid();
-        document.getElementById("cacheTimeLabel").textContent = "頁面更新時間：剛剛（已同步 Sheet 最新活動）";
-      }));
+        document.getElementById("cacheTimeLabel").textContent = "頁面更新時間：剛剛";
+      });
 
       setupRefreshButton(document.getElementById("refreshBtn"), document.getElementById("cacheTimeLabel"), fetchedAt, async ()=>{
         const statusEl = document.getElementById("cacheStatusMsg");
