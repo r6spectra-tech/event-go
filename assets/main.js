@@ -19,6 +19,8 @@ const CONFIG = {
   MAX_SHARE_ITEMS: 5,        // liff.shareTargetPicker 一次最多可帶 5 則訊息
   MAX_CAROUSEL_BUBBLES: 12,  // 單一 flex carousel 最多 12 張卡片
   OA_LINE_URL: "https://lin.ee/jTuF7zN", // LINE 官方帳號加好友連結，候補通知要靠這個才推得到
+  // 公開試算表（活動列表(公開)）：GAS 每次活動有變動就寫進這裡，前端用 gviz/tq 直接讀，不經過 GAS
+  PUBLIC_SHEET_ID: "1QNhl-mPQOad6ZXZXysIs5QZO2H8qzKX8-QOo9bIL5Qo",
 };
 
 // 執行期才會拿到的設定值（來自 GAS）
@@ -72,22 +74,170 @@ async function loadConfig() {
 /* ============================================================
    活動資料（改由 GAS 提供，GAS 內部才知道 SHEET_ID）
    ============================================================ */
-// 讀 GitHub 上的活動內容快照（純靜態檔案，沒有 GAS 冷啟動）；讀不到（還沒設定 GH_TOKEN、
+// 讀公開試算表上的（原本是 GitHub 上的）活動內容快照（純靜態檔案，沒有 GAS 冷啟動）；讀不到（還沒設定 GH_TOKEN、
 // 檔案還不存在、或網路問題）都回傳 null，讓呼叫端知道要退回原本呼叫 GAS 的方式。
 async function fetchActivitiesFile() {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return null;
+  return null; // 2026-12 起不再讀 GitHub 快照（已停止更新），改由公開試算表 → GAS
+}
+
+/* ------------------------------------------------------------
+   公開試算表（gviz/tq）
+   公開表 activities 分頁只有 3 欄：id、updatedAt、json（整筆活動資料，純文字）。
+   只放「未過期」活動。讀不到（網路問題、還沒設定、表是空的）就回傳 null，
+   讓呼叫端退回 GitHub 快照 → GAS。
+   ------------------------------------------------------------ */
+// gviz 回傳的不是純 JSON，而是 google.visualization.Query.setResponse({...}); 包起來的字串
+function parseGvizResponse(text) {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) throw new Error("gviz 回應格式不正確");
+  return JSON.parse(text.slice(start, end + 1));
+}
+
+async function fetchPublicActivitiesRaw() {
+  if (!CONFIG.PUBLIC_SHEET_ID) return null;
+  const url = `https://docs.google.com/spreadsheets/d/${CONFIG.PUBLIC_SHEET_ID}/gviz/tq` +
+    `?tqx=out:json&headers=1&sheet=activities&_t=${Date.now()}`; // _t：避開瀏覽器／中間層快取
   try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/activities.json?_=${Date.now()}`, { cache: "no-store" });
+    const res = await fetch(url, { cache: "no-store" });
     if (!res.ok) return null;
-    return await res.json();
+    const data = parseGvizResponse(await res.text());
+    if (data.status === "error" || !data.table) return null;
+    const cols = data.table.cols.map(c => String(c.label || c.id || "").trim());
+    const jsonCol = cols.indexOf("json");
+    if (jsonCol < 0) return null;
+    const list = (data.table.rows || []).map(r => {
+      const cell = r.c && r.c[jsonCol];
+      if (!cell || cell.v == null) return null;
+      try { return JSON.parse(cell.v); } catch (e) { return null; }
+    }).filter(Boolean);
+    return list.length ? list : null;
   } catch (e) {
+    console.warn("讀取公開試算表失敗，改用備援資料來源", e);
     return null;
   }
 }
 
+// 讀公開試算表的「key, updatedAt, json」格式分頁（取代原本 GitHub 上的 data/*.json），
+// 回傳 { key: 值 }，格式跟原本的 JSON 檔一樣。讀不到、分頁不存在或是空的都回傳 null，
+// 讓呼叫端退回 GAS（不會把「讀不到」誤判成「沒有資料」）。
+async function fetchPublicJsonRaw(tab) {
+  if (!CONFIG.PUBLIC_SHEET_ID) return null;
+  const url = `https://docs.google.com/spreadsheets/d/${CONFIG.PUBLIC_SHEET_ID}/gviz/tq` +
+    `?tqx=out:json&headers=1&sheet=${encodeURIComponent(tab)}&_t=${Date.now()}`;
+  try {
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = parseGvizResponse(await res.text());
+    if (data.status === "error" || !data.table) return null;
+    const cols = data.table.cols.map(c => String(c.label || "").trim());
+    // 分頁名稱打錯時 gviz 可能回傳別的分頁，表頭不是 key/json 就當作讀不到
+    const keyCol = cols.indexOf("key"), jsonCol = cols.indexOf("json");
+    if (keyCol < 0 || jsonCol < 0) return null;
+    const out = {};
+    let n = 0;
+    (data.table.rows || []).forEach(r => {
+      const k = r.c && r.c[keyCol] && r.c[keyCol].v;
+      const j = r.c && r.c[jsonCol] && r.c[jsonCol].v;
+      if (k == null || j == null) return;
+      try {
+        const val = JSON.parse(j);
+        const key = String(k);
+        // 同一個 key 出現兩次（兩個請求同時新增版本列）：數字取較大的那個
+        if (typeof val === "number" && typeof out[key] === "number") out[key] = Math.max(out[key], val);
+        else out[key] = val;
+        n++;
+      } catch (e) {}
+    });
+    return n ? out : null;
+  } catch (e) {
+    console.warn(`讀取公開表 ${tab} 失敗`, e);
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------
+   分類版本（公開表 _versions 分頁）
+   每個分類（分頁）各有一個最後更新時間。前端先讀這張小表，跟本機暫存記錄的版本比：
+   本機的不比較舊 → 直接用本機暫存，不下載；比較舊或沒有 → 重新下載並記下新版本。
+   _versions 讀不到時就照舊每次下載（不用暫存），確保不會卡在舊資料。
+   ------------------------------------------------------------ */
+let _publicVersionsPromise = null;
+let _publicVersionsAt = 0;
+const PUBLIC_VERSIONS_TTL_MS = 15000; // 同一頁 15 秒內共用同一份版本表，不重複下載
+
+function getPublicVersions(force) {
+  if (force || !_publicVersionsPromise || Date.now() - _publicVersionsAt > PUBLIC_VERSIONS_TTL_MS) {
+    _publicVersionsAt = Date.now();
+    _publicVersionsPromise = fetchPublicJsonRaw("_versions").catch(() => null);
+  }
+  return _publicVersionsPromise;
+}
+
+function readPublicCache(tab) {
+  try { return JSON.parse(localStorage.getItem("pub:" + tab) || "null"); } catch (e) { return null; }
+}
+function writePublicCache(tab, v, data) {
+  try { localStorage.setItem("pub:" + tab, JSON.stringify({ v, data, savedAt: Date.now() })); } catch (e) {}
+}
+
+// 依版本決定要不要重新下載某個分類；loader 負責真正下載（回傳 null 代表讀不到）
+async function versionedPublicFetch(tab, loader) {
+  const versions = await getPublicVersions();
+  if (!versions) return loader(); // 版本表讀不到：照舊每次下載
+  const v = Number(versions[tab] || 0);
+  const cached = readPublicCache(tab);
+  if (cached && cached.data != null && Number(cached.v) >= v) return cached.data;
+  const data = await loader();
+  if (data != null) writePublicCache(tab, v, data);
+  return data;
+}
+
+async function fetchPublicActivities() {
+  return versionedPublicFetch("activities", fetchPublicActivitiesRaw);
+}
+async function fetchPublicJson(tab) {
+  return versionedPublicFetch(tab, () => fetchPublicJsonRaw(tab));
+}
+
+// 「我的活動」：這個人的版本號（公開表上的 key 是 me:<userId雜湊>）；讀不到回傳 null
+async function getMyActivitiesVersion(userId) {
+  const [versions, hashed] = await Promise.all([getPublicVersions(true), hashUserId(userId)]);
+  if (!versions || !hashed) return null;
+  return Number(versions["me:" + hashed] || 0);
+}
+
+// 打開活動詳情時，把「看過」直接加進這個人「我的活動」的本機暫存，不用為了一筆觀看紀錄去問 GAS
+function noteViewedInMeCache(userId, a) {
+  if (!userId || !a) return;
+  try {
+    const key = "me:items:" + userId;
+    const c = JSON.parse(localStorage.getItem(key) || "null");
+    if (!c || !Array.isArray(c.items)) return;
+    if (c.items.some(i => String(i.activityId) === String(a.id))) return;
+    c.items.push({ activityId: a.id, title: a.title, date: a.date, eventDate: a.eventDate || "",
+      cover: a.cover || "", category: "viewed", waitlistStatus: null, expired: false });
+    localStorage.setItem(key, JSON.stringify(c));
+  } catch (e) {}
+}
+
+// LINE userId 的 SHA-256 雜湊（跟 GAS 的 hashUserId 一樣），公開表上只放雜湊值
+async function hashUserId(userId) {
+  try {
+    const bytes = new TextEncoder().encode("event-go:" + String(userId));
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
+  } catch (e) {
+    return null; // 不支援就回傳 null，呼叫端退回 GAS
+  }
+}
+
+// 讀取順序：公開試算表（最新、最快）→ GitHub 快照（備援）→ GAS。
+// forceRefresh 直接讀 GAS（管理頁用，連過期活動都要）。
 async function fetchActivities(forceRefresh) {
   if (!forceRefresh) {
+    const fromPublic = await fetchPublicActivities();
+    if (fromPublic) return fromPublic.map(normalizeActivity);
     const fromFile = await fetchActivitiesFile();
     if (fromFile) return fromFile.map(normalizeActivity);
   }
@@ -98,6 +248,10 @@ async function fetchActivities(forceRefresh) {
 
 async function getActivityById(id, forceRefresh) {
   if (!forceRefresh) {
+    const fromPublic = await fetchPublicActivities();
+    const hit = fromPublic && fromPublic.find(a => String(a.id) === String(id));
+    if (hit) return normalizeActivity(hit);
+    // 公開表只放未過期活動；找不到就往下找 GitHub 快照、再找 GAS
     const fromFile = await fetchActivitiesFile();
     if (fromFile) {
       const found = fromFile.find(a => String(a.id) === String(id));
@@ -299,7 +453,7 @@ async function requireLogin() {
    Flex Message 產生器（分享用）
    ============================================================ */
 function detailUrl(activity, referrer) {
-  let url = `https://liff.line.me/${RUNTIME.liffId}/detail.html?id=${encodeURIComponent(activity.id)}`;
+  let url = `https://liff.line.me/${RUNTIME.liffId}/index.html?page=detail&id=${encodeURIComponent(activity.id)}`;
   if (referrer && referrer.userId) {
     url += `&refId=${encodeURIComponent(referrer.userId)}&refName=${encodeURIComponent(referrer.displayName || "")}`;
   }
@@ -311,21 +465,39 @@ function detailUrl(activity, referrer) {
 // footer 只放「活動詳情」一個按鈕，分享要到 LIFF 頁面（detail.html / share.html）裡進行，
 // 不在 flex 訊息本身放分享按鈕。
 // referrer（分享者的 {userId, displayName}）會被embed進連結，對方點開時可以回頭記錄「是誰分享的」。
+// ---- Flex 欄位清理：任何一個欄位不合 LINE 規格，分享視窗就會整個空白或失敗 ----
+function flexText(v, fallback, max) {
+  let t = String(v == null ? "" : v).replace(/\s+/g, " ").trim();
+  if (!t) t = fallback || "";
+  return max && t.length > max ? t.slice(0, max - 1) + "…" : t;
+}
+// 圖片網址：去掉前後空白/換行、中文或空白要編碼、只接受 https、長度上限 2000；不合格回傳 ""
+function flexImageUrl(v) {
+  let u = String(v || "").trim();
+  if (!/^https:\/\//i.test(u)) return "";
+  try { u = encodeURI(decodeURI(u)); } catch (e) { try { u = encodeURI(u); } catch (e2) { return ""; } }
+  return u.length <= 2000 ? u : "";
+}
+
 function buildBubble(activity, referrer) {
-  return {
+  const title = flexText(activity.title, "旅行活動", 200);
+  const sub = [flexText(activity.area), flexText(activity.date)].filter(Boolean).join("｜");
+  const price = flexText(activity.price);
+  const capacity = Number(activity.capacity) || 0;
+  const cover = flexImageUrl(activity.cover);
+  let uri = detailUrl(activity, referrer);
+  if (uri.length > 1000) uri = detailUrl(activity); // 連結太長（分享者名稱很長）就不附分享者資訊
+  const bubble = {
     type: "bubble",
-    hero: activity.cover
-      ? { type: "image", url: activity.cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" }
-      : undefined,
     body: {
       type: "box",
       layout: "vertical",
       spacing: "sm",
       contents: [
-        { type: "text", text: activity.title, weight: "bold", size: "lg", wrap: true },
-        { type: "text", text: `${activity.area}｜${activity.date}`, size: "sm", color: "#8a8a8a", wrap: true },
-        activity.price ? { type: "text", text: `NT$ ${activity.price}`, size: "md", color: "#2F7A72", weight: "bold" } : null,
-        activity.capacity ? { type: "text", text: `活動人數：${activity.capacity} 人`, size: "xs", color: "#666666", margin: "md" } : null,
+        { type: "text", text: title, weight: "bold", size: "lg", wrap: true },
+        sub ? { type: "text", text: sub, size: "sm", color: "#8a8a8a", wrap: true } : null,
+        price ? { type: "text", text: `NT$ ${price}`, size: "md", color: "#2F7A72", weight: "bold" } : null,
+        capacity > 0 ? { type: "text", text: `活動人數：${capacity} 人`, size: "xs", color: "#666666", margin: "md" } : null,
       ].filter(Boolean),
     },
     footer: {
@@ -333,10 +505,12 @@ function buildBubble(activity, referrer) {
       layout: "vertical",
       contents: [
         { type: "button", style: "primary", color: "#17233D", height: "sm",
-          action: { type: "uri", label: "活動詳情", uri: detailUrl(activity, referrer) } },
+          action: { type: "uri", label: "活動詳情", uri } },
       ],
     },
   };
+  if (cover) bubble.hero = { type: "image", url: cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" };
+  return bubble;
 }
 
 // 分享前，如果目前已經是 LINE 登入狀態，就順手拿當下的 profile 當作分享者資訊（拿不到就不附加，不強制登入）
@@ -355,6 +529,7 @@ async function getCurrentProfileIfAvailable() {
 // 分享「整個網站」用的通用 flex（首頁標題點擊觸發），不綁定任何單一活動
 async function shareApp(title, subtitle) {
   const ok = await ensureLiff();
+  if (ok && reopenInLiffIfNeeded("")) return;
   if (!ok || !liff.isApiAvailable("shareTargetPicker")) {
     alert("目前環境不支援 LINE 分享，改為複製連結。");
     copyLink(`https://liff.line.me/${RUNTIME.liffId}`);
@@ -382,11 +557,28 @@ async function shareApp(title, subtitle) {
   };
   try {
     await liff.shareTargetPicker([{ type: "flex", altText: title, contents: bubble }]);
-  } catch (e) { console.error(e); }
+  } catch (e) { reportShareError(e); }
+}
+
+// LINE 的分享視窗（shareTargetPicker）只有在「LIFF 環境」裡才能正常開啟。
+// 頁面若是用一般連結開的（例如另開新視窗、或從 LINE 內建瀏覽器直接開 GitHub Pages 網址），
+// 雖然也在 LINE 裡，但不是 LIFF，分享視窗就會一片空白。
+// 偵測到這種情況，就改用 liff.line.me 網址重新開啟頁面，讓它回到 LIFF 環境再分享。
+function reopenInLiffIfNeeded(path) {
+  try {
+    const inLineApp = /\bLine\//i.test(navigator.userAgent || "");
+    if (inLineApp && window.liff && liff.isInClient && !liff.isInClient() && RUNTIME.liffId) {
+      alert("目前頁面不在 LINE 分享環境中，將重新開啟頁面，請再按一次分享。");
+      location.href = `https://liff.line.me/${RUNTIME.liffId}/${path}`;
+      return true;
+    }
+  } catch (e) { /* 判斷失敗就照原本流程分享 */ }
+  return false;
 }
 
 async function shareOne(activity) {
   const ok = await ensureLiff();
+  if (ok && reopenInLiffIfNeeded(`index.html?page=share&id=${encodeURIComponent(activity.id)}`)) return;
   if (!ok || !liff.isApiAvailable("shareTargetPicker")) {
     alert("目前環境不支援 LINE 分享，改為複製連結。");
     copyLink(detailUrl(activity));
@@ -395,10 +587,10 @@ async function shareOne(activity) {
   const referrer = await getCurrentProfileIfAvailable();
   try {
     await liff.shareTargetPicker([
-      { type: "flex", altText: `【推薦行程】${activity.title}`, contents: buildBubble(activity, referrer) },
+      { type: "flex", altText: flexText(`【推薦行程】${flexText(activity.title, "旅行活動")}`, "", 400), contents: buildBubble(activity, referrer) },
     ]);
     if (referrer) recordShare(activity.id, referrer.userId, referrer.displayName);
-  } catch (e) { console.error(e); }
+  } catch (e) { reportShareError(e); }
 }
 
 // 選 2~5 個活動一起分享：包成「一則」flex 訊息、裡面是可以左右滑動的 carousel，
@@ -410,6 +602,7 @@ async function shareMany(activities) {
     return;
   }
   const ok = await ensureLiff();
+  if (ok && reopenInLiffIfNeeded("")) return;
   if (!ok || !liff.isApiAvailable("shareTargetPicker")) {
     alert("目前環境不支援 LINE 分享。");
     return;
@@ -420,10 +613,17 @@ async function shareMany(activities) {
   const altText = dateList ? `【推薦行程】${dateList}` : `【推薦行程】共 ${list.length} 個活動`;
   try {
     await liff.shareTargetPicker([
-      { type: "flex", altText, contents: carousel },
+      { type: "flex", altText: flexText(altText, "", 400), contents: carousel },
     ]);
     if (referrer) list.forEach(a => recordShare(a.id, referrer.userId, referrer.displayName));
-  } catch (e) { console.error(e); }
+  } catch (e) { reportShareError(e); }
+}
+
+// 分享失敗時顯示原因（原本只寫在 console，手機上看不到，畫面就像空白沒反應）
+function reportShareError(e) {
+  console.error(e);
+  const code = e && e.code ? `[${e.code}] ` : "";
+  alert("分享失敗：" + code + ((e && e.message) || String(e)));
 }
 
 function copyLink(url) {
@@ -584,19 +784,10 @@ function writeCache(name, data, remoteVersion) {
   } catch (e) { /* storage 滿了或被禁用，忽略即可，退化成每次都重新抓 */ }
 }
 
-// 讀 GitHub 上的輕量版本檔，回傳 { activityId: ISO時間字串, ... }；讀不到就回傳空物件
+// 讀公開試算表上的（原本是 GitHub 上的）輕量版本檔，回傳 { activityId: ISO時間字串, ... }；讀不到就回傳空物件
 // （檔案還不存在、或還沒設定 GH_TOKEN 導致從沒寫過，都算正常情況，不當作錯誤）
 async function fetchLastUpdatedMap() {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return {};
-  try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/last-updated.json?_=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return {};
-    return await res.json();
-  } catch (e) {
-    console.warn("讀取 GitHub 版本檔失敗，視為沒有更新資訊", e);
-    return {};
-  }
+  return {}; // 2026-12 起不再使用 GitHub 版本檔
 }
 
 function formatCacheTime(ts) {
@@ -659,18 +850,10 @@ async function applyManager() {
   return apiPost("applyManager", { userId, displayName });
 }
 
-// 讀 GitHub 上的輕量管理者名單檔；讀不到（還沒設定 GH_TOKEN、檔案還不存在、或網路問題）
+// 讀公開試算表上的（原本是 GitHub 上的）輕量管理者名單檔；讀不到（還沒設定 GH_TOKEN、檔案還不存在、或網路問題）
 // 都回傳 null，讓呼叫端知道要退回原本呼叫 GAS 的方式，不當作真正的錯誤。
 async function fetchManagersFile() {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return null;
-  try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/managers.json?_=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch (e) {
-    return null;
-  }
+  return fetchPublicJson("managers"); // { approved: [雜湊], pending: [雜湊] } 或 null
 }
 
 // 直接讀 GitHub 上的名單檔（純靜態檔案，沒有 GAS 冷啟動，也不需要另外快取），
@@ -678,10 +861,10 @@ async function fetchManagersFile() {
 // 回傳格式跟原本的 apiGet("isManager", ...) 完全一樣（{status: "approved"|"pending"|null}），
 // 呼叫端（guardManagerPage／setupManagerArea）不用跟著改。
 async function checkIsManager(userId) {
-  const file = await fetchManagersFile();
-  if (file) {
-    if (Array.isArray(file.approved) && file.approved.includes(userId)) return { status: "approved" };
-    if (Array.isArray(file.pending) && file.pending.includes(userId)) return { status: "pending" };
+  const [file, hashed] = await Promise.all([fetchManagersFile(), hashUserId(userId)]);
+  if (file && hashed) {
+    if (Array.isArray(file.approved) && file.approved.includes(hashed)) return { status: "approved" };
+    if (Array.isArray(file.pending) && file.pending.includes(hashed)) return { status: "pending" };
     return { status: null };
   }
   return apiGet("isManager", { userId });
@@ -778,6 +961,37 @@ async function adminSyncActivitiesFile(requestedBy) {
   return apiPost("syncActivitiesFile", { requestedBy });
 }
 
+// 管理員功能表的「🔄 立即同步所有活動」：任何頁面的按鈕只要加上 class="js-sync-all" 就會生效。
+// 會讓 GAS 重讀 Sheet、整份重寫公開試算表與 GitHub 備援快照，失敗時直接顯示原因。
+const SYNC_ALL_LABEL = "🔄 立即同步所有活動";
+async function syncAllActivitiesFromMenu(btn) {
+  if (!confirm("把 Sheet 上所有活動重新發布到公開表（含 GitHub 備援）。\n\n平常不用按；直接改過 Sheet 想馬上生效，或懷疑資料沒同步時再用。\n\n要繼續嗎？")) return;
+  const profile = await getCurrentProfileIfAvailable();
+  if (!profile) { alert("請先用 LINE 登入"); return; }
+  btn.disabled = true;
+  btn.textContent = "同步中…";
+  try {
+    const res = await adminSyncActivitiesFile(profile.userId);
+    // 清掉這支手機上的活動暫存，回到列表／詳情就會讀到剛發布的最新資料
+    try {
+      Object.keys(localStorage).forEach(k => {
+        if (k === cacheKey("activities_list") || k.indexOf(cacheKey("activity:")) === 0) localStorage.removeItem(k);
+      });
+    } catch (e) {}
+    alert(`同步完成${res && res.count != null ? `：公開表共 ${res.count} 筆未過期活動` : ""}` +
+      (res && res.githubWarning ? `\n\n⚠️ ${res.githubWarning}（不影響前端顯示）` : ""));
+  } catch (e) {
+    alert("同步失敗：" + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = SYNC_ALL_LABEL;
+  }
+}
+document.addEventListener("click", e => {
+  const btn = e.target.closest && e.target.closest(".js-sync-all");
+  if (btn && !btn.disabled) { e.preventDefault(); syncAllActivitiesFromMenu(btn); }
+});
+
 /* ============================================================
    支付登記（匯款/LINE Pay/現金）
    ============================================================ */
@@ -851,35 +1065,19 @@ async function apiGetFirstCheckinBusConfig(activityId) {
   return apiGet("firstCheckinBusConfig", { activityId });
 }
 
-// 讀 GitHub 上的「第一次車輛設定」快照（不含個資，純靜態檔案，沒有 GAS 冷啟動）；
+// 讀公開試算表上的（原本是 GitHub 上的）「第一次車輛設定」快照（不含個資，純靜態檔案，沒有 GAS 冷啟動）；
 // 讀不到就回傳 null，呼叫端會退回本機快取，再退回打 GAS。
 async function fetchFirstBusConfigFile(activityId) {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return null;
-  try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/first-bus-config.json?_=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return null;
-    const all = await res.json();
-    return all[activityId] || null;
-  } catch (e) {
-    return null;
-  }
+  const all = await fetchPublicJson("first-bus-config");
+  return all ? (all[activityId] || null) : null;
 }
 
 // 讀 GitHub 上「某一輪報到調查」的完整設定快照（不含個資，純靜態檔案，沒有 GAS 冷啟動）；
 // 讀不到就回傳 null，呼叫端會退回打 GAS。這是「本機 → GitHub → GAS」優先順序的第二層，
 // 讓「同一輪但不同車、不同裝置」第一次打開也能秒開，不用侷限在本機快取有沒有存過。
 async function fetchCheckinRoundFile(activityId, roundNumber) {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return null;
-  try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/checkin-rounds.json?_=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return null;
-    const all = await res.json();
-    return all[`${activityId}:${roundNumber}`] || null;
-  } catch (e) {
-    return null;
-  }
+  const all = await fetchPublicJson("checkin-rounds");
+  return all ? (all[`${activityId}:${roundNumber}`] || null) : null;
 }
 
 async function apiGetCheckinStatus(requestedBy, activityId, roundNumber) {
@@ -903,6 +1101,238 @@ async function apiGetMyRosterNumber(activityId, busLabel, userId) {
   return res ? res.rosterNumber : null;
 }
 
+/* ------------------------------------------------------------
+   上車報到：公開表 checkin-log（gviz 查詢）
+   每列一筆「上車登記」或「我在路上」：{ type, round, bus, u, roster, delay, t }
+   u 是 userId 雜湊前 16 碼（前面加 h），不含名字；名字只有管理者頁面才向 GAS 拿。
+   ------------------------------------------------------------ */
+async function checkinUserCode(userId) {
+  const h = await hashUserId(userId);
+  return h ? "h" + h.slice(0, 16) : null;
+}
+
+// 查詢 checkin-log；filters 例如 { activityId, round } 或 { activityId, u }。
+// 讀不到回傳 null（呼叫端退回 GAS）；查得到但沒資料回傳 []。
+async function fetchCheckinLog(filters) {
+  if (!CONFIG.PUBLIC_SHEET_ID) return null;
+  const esc = v => String(v).replace(/'/g, "");
+  const where = [];
+  if (filters.activityId) where.push(`D = '${esc(filters.activityId)}'`);
+  if (filters.round) where.push(`A = '${esc(filters.activityId)}:${esc(filters.round)}'`);
+  if (filters.u) where.push(`E = '${esc(filters.u)}'`);
+  const tq = "select C" + (where.length ? " where " + where.join(" and ") : "");
+  const url = `https://docs.google.com/spreadsheets/d/${CONFIG.PUBLIC_SHEET_ID}/gviz/tq` +
+    `?tqx=out:json&headers=1&sheet=checkin-log&tq=${encodeURIComponent(tq)}&_t=${Date.now()}`;
+  try {
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = parseGvizResponse(await res.text());
+    if (data.status === "error" || !data.table) return null;
+    const cols = data.table.cols.map(c => String(c.label || "").trim());
+    if (cols[0] !== "json") return null; // 分頁不存在時 gviz 可能回傳別的分頁
+    return (data.table.rows || []).map(r => {
+      const v = r.c && r.c[0] && r.c[0].v;
+      try { return v ? JSON.parse(v) : null; } catch (e) { return null; }
+    }).filter(Boolean);
+  } catch (e) {
+    console.warn("讀取 checkin-log 失敗", e);
+    return null;
+  }
+}
+
+// 管理者頁面用：先看公開表上這個活動報到紀錄的版本號，本機暫存不比較舊就不重新下載。
+// 回傳 { entries, version, fromCache }；公開表讀不到回傳 null
+async function loadCheckinLogVersioned(activityId) {
+  const key = "checkin-log:" + activityId;
+  const versions = await getPublicVersions(true); // 每次都看最新版本表（很小）
+  const cacheKey = "pub:" + key;
+  let cached = null;
+  try { cached = JSON.parse(localStorage.getItem(cacheKey) || "null"); } catch (e) {}
+  const v = versions ? Number(versions[key] || 0) : null;
+  if (v != null && cached && Array.isArray(cached.entries) && Number(cached.v) >= v) {
+    return { entries: cached.entries, version: v, fromCache: true };
+  }
+  const entries = await fetchCheckinLog({ activityId });
+  if (entries === null) return null;
+  if (v != null) { try { localStorage.setItem(cacheKey, JSON.stringify({ v, entries })); } catch (e) {} }
+  return { entries, version: v, fromCache: false };
+}
+
+function fmtCheckinLogTime(t) {
+  const d = new Date(Number(t));
+  if (isNaN(d)) return "";
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+// 跟 GAS getCheckinStatus 一樣的算法：每人只算最新一筆登記；晚到回報也是每人最新一筆
+function buildCheckinStatusFromLog(entries, roundNumber, names) {
+  names = names || {};
+  const latest = (type) => {
+    const byU = {};
+    entries.forEach(e => {
+      if (e.type !== type || String(e.round) !== String(roundNumber)) return;
+      if (!byU[e.u] || Number(e.t) > Number(byU[e.u].t)) byU[e.u] = e;
+    });
+    return Object.values(byU);
+  };
+  const checkins = latest("checkin");
+  const byBus = {};
+  checkins.forEach(e => {
+    const bus = e.bus || "(未指定車次)";
+    (byBus[bus] = byBus[bus] || []).push({
+      u: e.u, busLabel: e.bus, rosterNumber: e.roster || "", createdAt: fmtCheckinLogTime(e.t),
+      displayName: names[e.u] || "",
+    });
+  });
+  const delays = latest("delay").map(e => ({
+    u: e.u, busLabel: e.bus, delayMinutes: e.delay, createdAt: fmtCheckinLogTime(e.t), displayName: names[e.u] || "",
+  }));
+  return { total: checkins.length, byBus, delays };
+}
+
+// 跟 GAS getMissingRoster 一樣：1 到各車預期人數之間，這一輪沒出現的項次；
+// 名字從這個活動任何一輪「同一台車、同一個項次」最新回報的人去找
+function buildMissingRosterFromLog(entries, round, roundNumber, names, rosters) {
+  names = names || {};
+  rosters = rosters || {};
+  const expected = round.expectedCounts || {};
+  const present = {}, history = {};
+  entries.forEach(e => {
+    if (e.type !== "checkin") return;
+    const bus = String(e.bus || ""), num = String(e.roster || "").trim();
+    if (!num) return;
+    if (String(e.round) === String(roundNumber)) (present[bus] = present[bus] || new Set()).add(num);
+    history[bus] = history[bus] || {};
+    if (!history[bus][num] || Number(e.t) > Number(history[bus][num].t)) history[bus][num] = e;
+  });
+  const byBus = {};
+  (round.busLabels || []).forEach(bus => {
+    // 有匯入乘客名單：以名單為準（不搭車的人不算未報到），名字用名單上的名字
+    const roster = rosters[bus];
+    if (roster && roster.passengers && roster.passengers.length) {
+      const missing = sortRosterPassengers(roster.passengers)
+        .filter(p => !p.noBus && !(present[bus] && present[bus].has(String(p.no))))
+        .map(p => ({ rosterNumber: p.no, displayName: p.name }));
+      if (missing.length) byBus[bus] = missing;
+      return;
+    }
+    const count = Number(expected[bus]) || 0;
+    if (!count) return;
+    const missing = [];
+    for (let i = 1; i <= count; i++) {
+      const num = String(i);
+      if (present[bus] && present[bus].has(num)) continue;
+      const known = (history[bus] || {})[num];
+      missing.push({ rosterNumber: i, u: known ? known.u : "", displayName: known ? (names[known.u] || "") : "" });
+    }
+    if (missing.length) byBus[bus] = missing;
+  });
+  return { byBus };
+}
+
+/* ------------------------------------------------------------
+   乘客名單（公開表 rosters 分頁，key = 活動代碼:車號）
+   ------------------------------------------------------------ */
+// 給其他 AI 辨識名單圖片用的描述詞（匯入頁面有「複製描述詞」按鈕）
+const ROSTER_AI_PROMPT = "請辨識我上傳的報到名單圖片（可能有好幾張），輸出成一份 JSON。規則如下：\n\n【一、車號】\n- 一張圖就是一台車。\n- 車號以圖片標題為準：標題裡有「(A車)」「(B車)」這類字樣，就用那個字母或數字。\n- 標題沒有寫車號時，才依我上傳的順序，依序當作 A、B、C 車。\n- 我上傳的順序可能是亂的，輸出時請依車號排序（A、B、C…）。\n\n【二、每一列輸出一位乘客】\n- no：「項次」欄的數字，輸出數字。\n- name：「姓名」欄去掉所有括號之後的文字，前後不要留空白。\n- note：姓名後面所有括號裡的文字，用「、」連接；沒有就輸出 \"\"。\n  括號可能是全形（）或半形()，也可能好幾個連在一起：\n  「歐文(不機)(不船)」→ name「歐文」、note「不機、不船」\n  「阿中(KEVIN友)」→ name「阿中」、note「KEVIN友」\n- leader：「備註」欄寫「車長」的人填 true，其他人填 false。\n- noBus：「項次」那一格是綠色底色的人填 true（代表不搭車），其他人填 false。\n  只看項次格的底色，不要依括號文字自己判斷。\n\n【三、房間（只有圖上有房型時才需要）】\n房型寫在「備註」欄（例如「雙人房」「4 人房」「6 人房」「雙人房（陽台）」「雙床房（好客文旅）」），\n而且常是合併儲存格，跨好幾列。同一個合併儲存格裡的所有人，就是同一間房。\n- 房號由你依序編：從車號最前面那台車開始，每張圖先看左欄由上到下，再看右欄由上到下，\n  每遇到一個新的房型儲存格，房號就加 1。第一間是 1，下一台車接續編號，不要從 1 重來。\n- 每位乘客加上：\n  roomNo：房號（數字）\n  roomType：房型文字，照圖上原樣\n  roomSize：這間房共有幾列乘客\n  roommates：同房其他人的項次（數字陣列，不含自己）\n- 圖上完全沒有房型時，roomNo、roomType 填 null，roomSize 填 0，roommates 填 []。\n- 例：項次 3、4 同一個「雙人房」，而且是第 2 間房 →\n  項次 3：roomNo 2、roomSize 2、roommates [4]\n  項次 4：roomNo 2、roomSize 2、roommates [3]\n\n【四、注意事項】\n- 照圖上原樣辨識，不要翻譯、不要改字。英文大小寫與空格照抄。\n- 項次如果有跳號（例如 18 之後直接是 20），就照圖上輸出，不要補號，也不要重新編號。\n- 一格裡有兩個人（例如「倫(高雄)+清(加床)」），保留成一筆：\n  name 寫「倫+清」，note 寫「倫:高雄、清:加床」。\n- 空白列不要輸出。\n- 看不清楚的字照最可能的辨識結果填寫，並在該筆加上 \"uncertain\": true。\n\n【五、輸出格式】只輸出 JSON，不要加任何說明文字：\n{\n  \"title\": \"活動標題（去掉車號的共同部分，例如「11/22陽光溫泉一日遊」）\",\n  \"buses\": [\n    { \"bus\": \"A\", \"title\": \"這張圖的完整標題\", \"leaderNo\": 1, \"count\": 44 }\n  ],\n  \"rooms\": [\n    { \"roomNo\": 1, \"bus\": \"A\", \"roomType\": \"雙人房\", \"members\": [1, 2] }\n  ],\n  \"passengers\": [\n    { \"bus\": \"A\", \"no\": 1, \"name\": \"獅子丸\", \"note\": \"\", \"leader\": false, \"noBus\": false,\n      \"roomNo\": 1, \"roomType\": \"雙人房\", \"roomSize\": 2, \"roommates\": [2] },\n    { \"bus\": \"A\", \"no\": 9, \"name\": \"歐文\", \"note\": \"不機、不船\", \"leader\": false, \"noBus\": true,\n      \"roomNo\": 5, \"roomType\": \"雙人房（陽台）\", \"roomSize\": 2, \"roommates\": [10] }\n  ]\n}\n沒有房型的活動，rooms 輸出 []。\n\n【六、輸出前請自我檢查】\n1. 每台車的 count，要等於那張圖上有名字的列數，也要等於 passengers 裡那台車的筆數。\n2. leaderNo 要等於那台車 leader 為 true 的人的項次；沒有車長填 null。\n3. rooms 裡每間房的 members，要跟每位乘客的 roommates 互相對得起來；\n   每位有房號的乘客都要出現在一間房裡，而且只出現一次。";
+
+// 這個活動各車的乘客名單：{ A: { bus, title, leaderNo, passengers: [...] }, B: ... }；讀不到回傳 null
+async function fetchRosters(activityId) {
+  const all = await fetchPublicJson("rosters");
+  if (!all) return null;
+  const out = {};
+  Object.keys(all).forEach(k => {
+    const i = k.indexOf(":");
+    if (k.slice(0, i) === String(activityId)) out[k.slice(i + 1)] = all[k];
+  });
+  return out;
+}
+
+async function apiSaveRoster(requestedBy, requestedByName, activityId, buses) {
+  const res = await apiPost("saveRoster", { requestedBy, requestedByName, activityId, buses });
+  // 存檔後清掉本機的名單暫存與版本表，下一次讀取就會拿到剛存的內容
+  try { localStorage.removeItem("pub:rosters"); } catch (e) {}
+  getPublicVersions(true);
+  return res;
+}
+
+// 依項次排序，不搭車的人放最後
+function sortRosterPassengers(list) {
+  return [...list].sort((a, b) => (a.noBus === b.noBus ? 0 : a.noBus ? 1 : -1) || (Number(a.no) - Number(b.no)));
+}
+
+// 解析 AI 輸出的 JSON（容許前後有 ```json 這類文字），整理成 { title, buses: { A: {...} } }
+function parseRosterJson(text) {
+  let t = String(text || "").trim();
+  const start = t.indexOf("{"), startArr = t.indexOf("[");
+  if (startArr >= 0 && (start < 0 || startArr < start)) t = t.slice(startArr, t.lastIndexOf("]") + 1);
+  else if (start >= 0) t = t.slice(start, t.lastIndexOf("}") + 1);
+  const data = JSON.parse(t);
+  const passengers = Array.isArray(data) ? data : (data.passengers || []);
+  if (!passengers.length) throw new Error("JSON 裡找不到 passengers（乘客清單）");
+  const meta = {};
+  (data.buses || []).forEach(b => { if (b && b.bus != null) meta[String(b.bus).trim()] = b; });
+  const buses = {};
+  passengers.forEach(p => {
+    const bus = String(p.bus == null ? "A" : p.bus).trim().replace(/車$/, "") || "A";
+    const m = meta[bus] || {};
+    buses[bus] = buses[bus] || { bus, title: m.title || data.title || "", expectedCount: m.count != null ? Number(m.count) : null,
+      expectedLeaderNo: m.leaderNo != null ? Number(m.leaderNo) : null, passengers: [] };
+    buses[bus].passengers.push({
+      no: Number(p.no) || 0, name: String(p.name || "").trim(), note: String(p.note || "").trim(),
+      leader: !!p.leader, noBus: !!p.noBus, uncertain: !!p.uncertain,
+      roomNo: p.roomNo == null || p.roomNo === "" ? null : Number(p.roomNo),
+      roomType: p.roomType || null, roomSize: Number(p.roomSize) || 0,
+      roommates: Array.isArray(p.roommates) ? p.roommates.map(Number) : [],
+    });
+  });
+  return { title: data.title || "", buses };
+}
+
+// 依房號重新計算每個人的同房人數與室友（手動改過房號之後用）
+function recomputeRooms(buses) {
+  Object.values(buses).forEach(b => {
+    const byRoom = {};
+    b.passengers.forEach(p => { if (p.roomNo != null && !isNaN(p.roomNo)) (byRoom[p.roomNo] = byRoom[p.roomNo] || []).push(p); });
+    b.passengers.forEach(p => {
+      const mates = p.roomNo != null ? (byRoom[p.roomNo] || []) : [];
+      p.roomSize = mates.length;
+      p.roommates = mates.filter(x => x !== p).map(x => x.no);
+    });
+  });
+}
+
+// 匯入前的檢查：回傳問題清單（不擋存檔，只提醒）
+function checkRosterProblems(buses) {
+  const problems = [];
+  Object.values(buses).forEach(b => {
+    const seen = {};
+    b.passengers.forEach(p => {
+      if (!p.name) problems.push(`${b.bus} 車項次 ${p.no || "?"} 沒有名字`);
+      if (!p.no) problems.push(`${b.bus} 車「${p.name}」沒有項次`);
+      if (p.no && seen[p.no]) problems.push(`${b.bus} 車項次 ${p.no} 重複`);
+      seen[p.no] = true;
+    });
+    if (b.expectedCount != null && b.expectedCount !== b.passengers.length)
+      problems.push(`${b.bus} 車：AI 說有 ${b.expectedCount} 人，實際辨識出 ${b.passengers.length} 人`);
+    const leaders = b.passengers.filter(p => p.leader);
+    if (leaders.length > 1) problems.push(`${b.bus} 車有 ${leaders.length} 位車長`);
+    const unsure = b.passengers.filter(p => p.uncertain).length;
+    if (unsure) problems.push(`${b.bus} 車有 ${unsure} 筆 AI 不確定（黃底），請特別確認`);
+  });
+  return problems;
+}
+
+async function apiGetCheckinNames(requestedBy, activityId) {
+  return apiGet("checkinNames", { requestedBy, activityId });
+}
+
+// 讓 GAS 保持熱啟動（報到進行中由管理者頁面定時呼叫；GAS 收到 ping 什麼都不讀直接回傳）
+function pingGas() {
+  fetch(`${CONFIG.API_BASE}?action=ping&_t=${Date.now()}`, { cache: "no-store" }).catch(() => {});
+}
+
 async function apiGetMissingRoster(requestedBy, activityId, roundNumber) {
   return apiGet("missingRoster", { requestedBy, activityId, roundNumber });
 }
@@ -921,93 +1351,45 @@ async function shareTextToTarget(text) {
   } catch (e) { console.error(e); }
 }
 
-// 讀 GitHub 上的登記情形快照（data/checkin-status.json），純靜態檔案、沒有 GAS 冷啟動，
+// 讀公開試算表上的（原本是 GitHub 上的）登記情形快照（data/checkin-status.json），純靜態檔案、沒有 GAS 冷啟動，
 // 給「登記情形」頁面第一次載入時秒開用；讀不到就回傳 null，呼叫端會退回打 GAS。
 async function fetchCheckinStatusFile(activityId, roundNumber) {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return null;
-  try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/checkin-status.json?_=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return null;
-    const all = await res.json();
-    return all[`${activityId}:${roundNumber}`] || null;
-  } catch (e) {
-    return null;
-  }
+  const all = await fetchPublicJson("checkin-status");
+  return all ? (all[`${activityId}:${roundNumber}`] || null) : null;
 }
 
-// 讀 GitHub 上的支付登記快照（純靜態檔案，沒有 GAS 冷啟動），給「匯款通知管理」頁面
+// 讀公開試算表上的（原本是 GitHub 上的）支付登記快照（純靜態檔案，沒有 GAS 冷啟動），給「匯款通知管理」頁面
 // 第一次載入時秒開用；讀不到就回傳 null，呼叫端會退回打 GAS。
 async function fetchPaymentStatusFile(activityId) {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return null;
-  try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/payment-status.json?_=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return null;
-    const all = await res.json();
-    return all[activityId] || null;
-  } catch (e) {
-    return null;
-  }
+  const all = await fetchPublicJson("payment-status");
+  return all ? (all[activityId] || null) : null;
 }
 
-// 讀 GitHub 上的候補/報名快照。傳 activityId 只回傳那一筆；不傳就回傳整份檔案
+// 讀公開試算表上的（原本是 GitHub 上的）候補/報名快照。傳 activityId 只回傳那一筆；不傳就回傳整份檔案
 // （給「我的活動」掃描用，因為要找的是「哪些活動裡有我」，不是特定一個活動）。
 async function fetchWaitlistStatusFile(activityId) {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return activityId ? null : {};
-  try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/waitlist-status.json?_=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return activityId ? null : {};
-    const all = await res.json();
-    return activityId ? (all[activityId] || null) : all;
-  } catch (e) {
-    return activityId ? null : {};
-  }
+  const all = await fetchPublicJson("waitlist-status");
+  return activityId ? (all ? (all[activityId] || null) : null) : (all || {});
 }
 
 async function fetchRegistrationStatusFile(activityId) {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return activityId ? null : {};
-  try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/registration-status.json?_=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return activityId ? null : {};
-    const all = await res.json();
-    return activityId ? (all[activityId] || null) : all;
-  } catch (e) {
-    return activityId ? null : {};
-  }
+  const all = await fetchPublicJson("registration-status");
+  return activityId ? (all ? (all[activityId] || null) : null) : (all || {});
 }
 
 async function apiGetRegistrations(requestedBy, activityId) {
   return apiGet("registrations", { requestedBy, activityId });
 }
 
-// 讀 GitHub 上的「userId → serial」對照表，給「我的活動」用來找出自己的 serial 是什麼
+// 讀公開試算表上的（原本是 GitHub 上的）「userId → serial」對照表，給「我的活動」用來找出自己的 serial 是什麼
 async function fetchIdMapFile() {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return {};
-  try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/id-map.json?_=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return {};
-    return await res.json();
-  } catch (e) {
-    return {};
-  }
+  return (await fetchPublicJson("id-map")) || {}; // { userId雜湊: serial }
 }
 
-// 讀 GitHub 上的「serial → displayName」對照表；支付/報到的公開快照裡只有 serial，
+// 讀公開試算表上的（原本是 GitHub 上的）「serial → displayName」對照表；支付/報到的公開快照裡只有 serial，
 // 要靠這份檔案才能在畫面上顯示出名字。讀不到就回傳空物件，畫面會退化成只顯示序號。
 async function fetchNameMapFile() {
-  if (!RUNTIME.rawBaseUrl) { try { await loadConfig(); } catch (e) { /* 讀不到設定值也沒關係，下一行會用 rawBaseUrl 還是空的去判斷要不要提早返回 */ } }
-  if (!RUNTIME.rawBaseUrl) return {};
-  try {
-    const res = await fetch(`${RUNTIME.rawBaseUrl}/data/name-map.json?_=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return {};
-    return await res.json();
-  } catch (e) {
-    return {};
-  }
+  return (await fetchPublicJson("name-map")) || {}; // { serial: displayName }
 }
 
 // 統一解析「這筆資料要顯示的名字」：真實資料本來就有 displayName 就直接用；
