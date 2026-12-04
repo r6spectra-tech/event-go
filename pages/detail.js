@@ -222,6 +222,7 @@ window.PAGES["detail"] = {
             <a class="btn btn-ghost" href="register.html?activityId=${encodeURIComponent(a.id)}&view=registrations">📝 報名名單</a>
             <a class="btn btn-ghost" href="register.html?activityId=${encodeURIComponent(a.id)}&view=payAdmin">💰 匯款通知</a>
             <a class="btn btn-ghost" href="register.html?activityId=${encodeURIComponent(a.id)}&view=checkinAdmin">🚌 上車報到調查</a>
+            <a class="btn btn-ghost" href="index.html?page=song&activityId=${encodeURIComponent(a.id)}">🎤 車上點歌</a>
             <a class="btn btn-ghost" id="waitlistCountLink" href="admin/waitlist.html?id=${encodeURIComponent(a.id)}">候補 … 人</a>
             <a class="btn btn-ghost" id="visitLogLink" href="admin/visit-log.html?activityId=${encodeURIComponent(a.id)}">閱讀記錄 …</a>
             <button type="button" class="btn waitlist-toggle" id="waitlistToggleBtn"></button>

@@ -1,0 +1,395 @@
+/* 頁面：song（車上點歌）
+   index.html?page=song&activityId=xxx&bus=B[&dj=1]
+   - 乘客：輸入音圓編號（歌名、原唱選填）、升降 Key、女／男 Key，一鍵送出；我的歌單、大家常點可直接點
+   - 點歌人：第一個按「我要當點歌人」的人；可以把每首歌標成 已點歌／目前的歌／已唱畢／沒這首歌
+   - 管理者：沒帶 bus 時可以選車、分享每台車的點歌入口 flex
+   資料都在公開表（song-log／song-dj），用 gviz 讀；送出時先記在手機、背景送 GAS，失敗自動重送。 */
+window.PAGES = window.PAGES || {};
+window.PAGES["song"] = {
+  title: "車上點歌",
+  style: `
+    .song-wrap { max-width: 640px; margin: 0 auto; padding: 0 16px 60px; }
+    .song-card { background:#fff; border-radius:14px; padding:16px; margin-top:14px; box-shadow:0 6px 16px rgba(23,35,61,.06); }
+    .song-card h3 { margin:0 0 10px; font-size:1rem; }
+    .song-row { display:flex; gap:8px; margin-bottom:8px; }
+    .song-row input { flex:1; min-width:0; padding:10px; border:1.5px solid var(--line); border-radius:8px; font-size:1rem; }
+    .song-key { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:6px 0 10px; }
+    .song-key .val { min-width:4.5em; text-align:center; font-weight:700; }
+    .song-key button.on { background:var(--teal); color:#fff; border-color:var(--teal); }
+    .song-chip { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:9px 10px; border-bottom:1px solid #f0f0f0; cursor:pointer; }
+    .song-chip:last-child { border-bottom:none; }
+    .song-no { font-family:'IBM Plex Mono',monospace; font-weight:700; color:var(--teal); }
+    .song-meta { font-size:.78rem; color:#888; }
+    .song-item { padding:10px 0; border-bottom:1px dashed var(--line); }
+    .song-item:last-child { border-bottom:none; }
+    .song-badge { display:inline-block; font-size:.72rem; font-weight:700; padding:2px 8px; border-radius:10px; background:#eef2f7; color:#555; }
+    .song-badge.pending { background:#fff3e0; color:#c2632f; }
+    .song-badge.queued { background:rgba(47,122,114,.14); color:var(--teal); }
+    .song-badge.playing { background:var(--stamp); color:#fff; }
+    .song-badge.sending { background:#e0e7ff; color:#3c4fc8; }
+    .song-badge.failed { background:#fde2e2; color:#c22; }
+    .song-actions { display:flex; gap:6px; flex-wrap:wrap; margin-top:6px; }
+    .song-actions button { padding:6px 10px; font-size:.78rem; }
+    .song-now { background:linear-gradient(135deg,#17233D,#2F7A72); color:#fff; }
+    .song-now .song-meta { color:#dfe; }
+    .song-tabs { display:flex; gap:6px; margin-bottom:8px; }
+    .song-tabs button { flex:1; padding:8px; font-size:.85rem; }
+    .song-tabs button.on { background:var(--ink); color:var(--paper); }
+  `,
+  html: `
+    <div class="topbar topbar-compact"><div><span class="eyebrow">Karaoke</span><h1 id="songTitle">車上點歌</h1></div></div>
+    <div class="song-wrap" id="songApp"><div class="spinner-wrap"><div class="spinner"></div></div></div>
+  `,
+  mount: function (root, document) {
+    const params = getRealQueryParams();
+    const activityId = params.get("activityId");
+    const bus = (params.get("bus") || "").trim();
+    const wantDj = params.get("dj") === "1";
+    const app = document.getElementById("songApp");
+    const esc = v => String(v == null ? "" : v).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+    const alive = () => root.isConnected;
+    const timers = [];
+    const every = (ms, fn) => { const id = setInterval(() => { if (!alive()) { timers.forEach(clearInterval); return; } fn(); }, ms); timers.push(id); };
+
+    let profile = null, activity = null, myCode = null, isMgr = false;
+    let dj = null, events = [], mySongs = [], popular = [], listTab = "mine";
+    let keyShift = 0, keyGender = "";
+
+    async function main() {
+      if (!activityId) { app.innerHTML = `<div class="empty">缺少活動代碼</div>`; return; }
+      try { profile = await requireLogin(); }
+      catch (e) { app.innerHTML = `<div class="empty">請先登入 LINE 才能點歌</div>`; return; }
+      try { activity = await getActivityById(activityId); } catch (e) {}
+      if (!activity) { app.innerHTML = `<div class="empty">找不到這個活動</div>`; return; }
+      myCode = await checkinUserCode(profile.userId);
+      checkIsManager(profile.userId).then(r => { isMgr = r && r.status === "approved"; if (alive()) renderAll(); }).catch(() => {});
+      if (!bus) return renderBusChooser();
+      document.getElementById("songTitle").textContent = `🎤 ${bus} 車點歌`;
+      document.title = `${bus} 車點歌｜${activity.title}`;
+      renderShell();
+      await Promise.all([refreshDj(), refreshQueue(), refreshLists()]);
+      if (wantDj) await claimDj();
+      flushSongOutbox(() => alive() && refreshQueue());
+      every(10000, () => { if (document.visibilityState === "visible") { refreshQueue(); refreshDj(); } });
+      every(3000, () => flushSongOutbox(() => alive() && renderQueue()));
+      every(150000, () => { if (amDj()) pingGas(); }); // 點歌人開著頁面時讓 GAS 保持熱啟動
+    }
+
+    // ---------- 沒有指定車：選車（管理者可分享每台車的入口） ----------
+    async function renderBusChooser() {
+      let buses = [];
+      try { const r = await fetchRosters(activityId); buses = Object.keys(r || {}).sort(); } catch (e) {}
+      if (!buses.length) buses = ["A", "B", "C", "D", "E"];
+      const mgr = await checkIsManager(profile.userId).then(r => r.status === "approved").catch(() => false);
+      app.innerHTML = `
+        <div class="song-card">
+          <h3>${esc(activity.date)}｜${esc(activity.title)}</h3>
+          <p class="text-small">選擇你搭的車：</p>
+          ${buses.map(b => `
+            <div class="song-row">
+              <a class="btn btn-primary" style="flex:2;" href="index.html?page=song&activityId=${encodeURIComponent(activityId)}&bus=${encodeURIComponent(b)}">🎵 ${esc(b)} 車點歌</a>
+              ${mgr ? `<button type="button" class="btn btn-ghost share-bus" data-bus="${esc(b)}" style="flex:1;">📤 分享入口</button>` : ""}
+            </div>`).join("")}
+          ${mgr ? `<p class="text-small" style="margin-top:8px;">「分享入口」會產生這台車的點歌卡片，傳到那台車的 LINE 群組。不同車的點歌清單各自獨立。</p>` : ""}
+        </div>`;
+      app.querySelectorAll(".share-bus").forEach(b => b.addEventListener("click", () => shareSongEntry(activity, b.dataset.bus)));
+    }
+
+    // ---------- 主畫面 ----------
+    function renderShell() {
+      app.innerHTML = `
+        <div class="song-card" id="djCard"></div>
+        <div class="song-card">
+          <h3>🎵 我要點歌</h3>
+          <button type="button" class="btn btn-ghost btn-block" id="lookupBtn">🔍 開啟音圓查詢（查好編號再回來輸入）</button>
+          <textarea id="fPaste" rows="3" placeholder="📋 在音圓網頁選取那首歌（編號到歌手）複製，貼在這裡，編號、歌名、原唱會自動填好"
+            style="width:100%; margin-top:10px; padding:10px; border:1.5px dashed var(--line); border-radius:8px; font-size:.9rem;"></textarea>
+          <p class="text-small" id="pasteMsg" style="margin:4px 0 0;"></p>
+          <div class="song-row" style="margin-top:10px;">
+            <input id="fNo" inputmode="numeric" placeholder="歌曲編號（必填）">
+          </div>
+          <div class="song-row">
+            <input id="fTitle" placeholder="歌名（選填）">
+            <input id="fSinger" placeholder="原唱（選填）">
+          </div>
+          <div class="song-key">
+            <button type="button" class="btn btn-ghost" id="keyDown">降 Key －</button>
+            <span class="val" id="keyVal">原調</span>
+            <button type="button" class="btn btn-ghost" id="keyUp">升 Key ＋</button>
+          </div>
+          <div class="song-key">
+            <button type="button" class="btn btn-ghost key-g" data-g="女">女 Key</button>
+            <button type="button" class="btn btn-ghost key-g" data-g="男">男 Key</button>
+            <span class="text-small">再點一次可以取消</span>
+          </div>
+          <button type="button" class="btn btn-primary btn-block" id="sendBtn">🎤 送出點歌</button>
+          <p class="text-small" id="sendMsg" style="margin-top:6px;"></p>
+        </div>
+        <div class="song-card">
+          <div class="song-tabs">
+            <button type="button" class="btn btn-ghost" data-tab="mine">我的歌單</button>
+            <button type="button" class="btn btn-ghost" data-tab="popular">大家常點</button>
+          </div>
+          <div id="songLists"><div class="text-small">載入中…</div></div>
+        </div>
+        <div class="song-card"><h3>📋 ${esc(bus)} 車點歌清單</h3><div id="queueBox"><div class="text-small">載入中…</div></div></div>
+        ${""}
+        <div id="mgrBox"></div>`;
+      document.getElementById("lookupBtn").addEventListener("click", openSongLookup);
+      document.getElementById("keyUp").addEventListener("click", () => { keyShift = Math.min(12, keyShift + 1); renderKey(); });
+      document.getElementById("keyDown").addEventListener("click", () => { keyShift = Math.max(-12, keyShift - 1); renderKey(); });
+      document.querySelectorAll(".key-g").forEach(b => b.addEventListener("click", () => { keyGender = keyGender === b.dataset.g ? "" : b.dataset.g; renderKey(); }));
+      document.getElementById("sendBtn").addEventListener("click", sendSong);
+      document.getElementById("fPaste").addEventListener("input", onPaste);
+      document.querySelectorAll(".song-tabs button").forEach(b => b.addEventListener("click", () => { listTab = b.dataset.tab; renderLists(); }));
+      renderKey();
+    }
+
+    function renderAll() { if (!bus || !document.getElementById("djCard")) return; renderDj(); renderQueue(); renderMgr(); }
+
+    function renderKey() {
+      document.getElementById("keyVal").textContent = keyShift === 0 ? "原調" : `${keyShift > 0 ? "升" : "降"} ${Math.abs(keyShift)}`;
+      document.querySelectorAll(".key-g").forEach(b => b.classList.toggle("on", b.dataset.g === keyGender));
+    }
+
+    // 點歌人顯示的名字：這台車名單上選過的名字，沒有就用 LINE 名稱
+    function myNick() {
+      try {
+        const no = JSON.parse(localStorage.getItem(`rosterNumberCache:${activityId}:${bus}`) || "null");
+        const cached = JSON.parse(localStorage.getItem("pub:rosters") || "null");
+        const roster = cached && cached.data && cached.data[`${activityId}:${bus}`];
+        const p = roster && no ? (roster.passengers || []).find(x => String(x.no) === String(no)) : null;
+        if (p) return p.name;
+      } catch (e) {}
+      return profile.displayName || "";
+    }
+
+    // 貼上音圓複製的內容：一首就直接填進欄位（還可以再調 Key）；好幾首就提示送出時一次點
+    let pastedMany = [];
+    function onPaste() {
+      const box = document.getElementById("fPaste");
+      const msg = document.getElementById("pasteMsg");
+      const songs = parseSongPaste(box.value);
+      pastedMany = [];
+      if (!box.value.trim()) { msg.textContent = ""; return; }
+      if (!songs.length) { msg.textContent = "看不出歌曲編號，請確認有選到編號那一行"; return; }
+      if (songs.length === 1) {
+        const x = songs[0];
+        document.getElementById("fNo").value = x.no;
+        document.getElementById("fTitle").value = x.title;
+        document.getElementById("fSinger").value = x.singer;
+        box.value = "";
+        msg.textContent = `✅ 已帶入：${x.no} ${x.title}${x.singer ? "｜" + x.singer : ""}（要調 Key 可以再按下面的按鈕）`;
+        return;
+      }
+      pastedMany = songs;
+      msg.textContent = `偵測到 ${songs.length} 首：${songs.map(x => x.no + " " + x.title).join("、")}。按「送出點歌」會一次點這 ${songs.length} 首`;
+    }
+
+    function queueOne(x) {
+      queueSongAction("requestSong", {
+        activityId, bus, userId: profile.userId, displayName: profile.displayName, nick: myNick(),
+        id: `${myCode}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        no: x.no, title: x.title || "", singer: x.singer || "", keyShift, keyGender,
+      });
+      if (!mySongs.some(s => String(s.no) === String(x.no))) mySongs.unshift({ no: x.no, title: x.title, singer: x.singer, count: 1 });
+    }
+
+    function sendSong() {
+      if (pastedMany.length > 1) {
+        const keyTxt = songKeyText({ keyShift, keyGender });
+        if (!confirm(`一次點這 ${pastedMany.length} 首？${keyTxt ? `\n（每首都會${keyTxt}）` : ""}`)) return;
+        pastedMany.forEach(queueOne);
+        document.getElementById("sendMsg").textContent = `已排入點歌清單：${pastedMany.map(x => x.no).join("、")}`;
+        pastedMany = [];
+        document.getElementById("fPaste").value = "";
+        document.getElementById("pasteMsg").textContent = "";
+        keyShift = 0; keyGender = ""; renderKey();
+        renderQueue(); renderLists();
+        setTimeout(() => alive() && flushSongOutbox(() => alive() && refreshQueue()), 50);
+        return;
+      }
+      if (document.getElementById("fPaste").value.trim()) onPaste(); // 貼了但還沒自動帶入的，送出前再解析一次
+      const no = document.getElementById("fNo").value.trim();
+      if (!/^\d{1,10}$/.test(no)) { alert("請輸入歌曲編號（數字）"); return; }
+      const payload = {
+        activityId, bus, userId: profile.userId, displayName: profile.displayName, nick: myNick(),
+        id: `${myCode}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        no, title: document.getElementById("fTitle").value.trim(), singer: document.getElementById("fSinger").value.trim(),
+        keyShift, keyGender,
+      };
+      queueSongAction("requestSong", payload);
+      // 我的歌單先在本機加上（下一次讀公開表時會自動對齊）
+      if (!mySongs.some(s => String(s.no) === no)) mySongs.unshift({ no, title: payload.title, singer: payload.singer, count: 1 });
+      ["fNo", "fTitle", "fSinger"].forEach(id => { document.getElementById(id).value = ""; });
+      keyShift = 0; keyGender = ""; renderKey();
+      document.getElementById("sendMsg").textContent = `已排入點歌清單：${no}${payload.title ? " " + payload.title : ""}`;
+      renderQueue(); renderLists();
+      setTimeout(() => alive() && flushSongOutbox(() => alive() && refreshQueue()), 50);
+    }
+
+    // ---------- 我的歌單／大家常點 ----------
+    async function refreshLists() {
+      const [mine, pop] = await Promise.all([fetchMySongs(profile.userId), fetchPopularSongs()]);
+      if (mine) mySongs = mine;
+      if (pop) popular = pop;
+      renderLists();
+    }
+    function renderLists() {
+      const box = document.getElementById("songLists");
+      if (!box) return;
+      document.querySelectorAll(".song-tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === listTab));
+      const list = listTab === "mine" ? mySongs : popular;
+      if (!list.length) {
+        box.innerHTML = `<div class="text-small">${listTab === "mine" ? "你還沒點過歌，點過的歌會留在這裡，下次一鍵再點" : "還沒有人點過歌"}</div>`;
+        return;
+      }
+      box.innerHTML = list.map(s => `
+        <div class="song-chip" data-no="${esc(s.no)}" data-title="${esc(s.title)}" data-singer="${esc(s.singer)}">
+          <div><span class="song-no">${esc(s.no)}</span> ${esc(s.title)}${s.singer ? `<span class="song-meta">｜${esc(s.singer)}</span>` : ""}</div>
+          <span class="song-meta">${listTab === "popular" ? `${s.count} 次` : "點這首"}</span>
+        </div>`).join("");
+      box.querySelectorAll(".song-chip").forEach(c => c.addEventListener("click", () => {
+        document.getElementById("fNo").value = c.dataset.no;
+        document.getElementById("fTitle").value = c.dataset.title;
+        document.getElementById("fSinger").value = c.dataset.singer;
+        document.getElementById("fNo").scrollIntoView({ behavior: "smooth", block: "center" });
+      }));
+    }
+
+    // ---------- 點歌人 ----------
+    const amDj = () => !!(dj && myCode && dj.u === myCode);
+    async function refreshDj() { try { dj = await fetchSongDj(activityId, bus); } catch (e) {} renderDj(); renderQueue(); }
+    function renderDj(msg) {
+      const box = document.getElementById("djCard");
+      if (!box) return;
+      let html;
+      if (amDj()) {
+        html = `🎧 <strong>你是點歌人</strong>，請依清單幫大家點歌並更新狀態。
+          <button type="button" class="btn btn-ghost btn-block" id="releaseDj" style="margin-top:8px;">退出點歌人</button>`;
+      } else if (dj) {
+        html = `🎧 目前的點歌人：<strong>${esc(dj.nick || "（未命名）")}</strong>`;
+        if (isMgr) html += `<button type="button" class="btn btn-ghost btn-block" id="releaseDj" style="margin-top:8px;">（管理者）解除這位點歌人</button>`;
+      } else {
+        html = `🎧 目前沒有點歌人
+          <button type="button" class="btn btn-ghost btn-block" id="claimDj" style="margin-top:8px;">我要當點歌人</button>`;
+      }
+      box.innerHTML = (msg ? `<p style="margin:0 0 8px; color:var(--stamp); font-weight:700;">${msg}</p>` : "") + html;
+      const c = document.getElementById("claimDj"); if (c) c.addEventListener("click", claimDj);
+      const r = document.getElementById("releaseDj"); if (r) r.addEventListener("click", releaseDj);
+    }
+    async function claimDj() {
+      renderDj("處理中…");
+      try {
+        const res = await apiClaimSongDj({ activityId, bus, userId: profile.userId, displayName: profile.displayName, nick: myNick() });
+        if (res.status === "occupied") {
+          await refreshDj();
+          renderDj(`目前 ${esc(res.dj && res.dj.nick || "其他人")} 是點歌人，請他先退出，你才能接手`);
+          return;
+        }
+        dj = { u: myCode, nick: res.dj && res.dj.nick, since: res.dj && res.dj.since };
+        try { localStorage.removeItem("pub:song-dj"); } catch (e) {}
+        renderDj(res.status === "already" ? "你已經是點歌人" : "你現在是點歌人了");
+        renderQueue();
+        pingGas();
+      } catch (e) { renderDj("沒有成功：" + esc(e.message)); }
+    }
+    async function releaseDj() {
+      const mine = amDj();
+      if (!confirm(mine ? "確定要退出點歌人嗎？退出後其他人才能接手。" : "確定要解除目前的點歌人嗎？")) return;
+      try {
+        await apiReleaseSongDj({ activityId, bus, userId: profile.userId });
+        dj = null;
+        try { localStorage.removeItem("pub:song-dj"); } catch (e) {}
+        renderDj(mine ? "你已退出點歌人" : "已解除點歌人");
+        renderQueue();
+      } catch (e) { renderDj("沒有成功：" + esc(e.message)); }
+    }
+
+    // ---------- 點歌清單 ----------
+    async function refreshQueue() {
+      const ev = await loadSongLogVersioned(activityId, bus);
+      if (ev) events = ev;
+      renderQueue();
+    }
+    function renderQueue() {
+      const box = document.getElementById("queueBox");
+      if (!box) return;
+      const list = deriveSongQueue(events);
+      const known = new Set(list.map(x => x.id));
+      // 還在手機上等著送出的點歌，也先顯示在清單裡
+      const outbox = readSongOutbox().filter(i => i.action === "requestSong" && i.payload.activityId === activityId && i.payload.bus === bus && !known.has(i.payload.id));
+      const sending = outbox.map(i => Object.assign({}, i.payload, { u: myCode, status: i.failed ? "failed" : "sending", t: Date.now(), _outbox: i }));
+      const statusOutbox = {};
+      readSongOutbox().filter(i => i.action === "setSongStatus" && i.payload.activityId === activityId && i.payload.bus === bus)
+        .forEach(i => { statusOutbox[i.payload.id] = i.payload.status; });
+      list.forEach(x => { if (statusOutbox[x.id]) x.status = statusOutbox[x.id]; }); // 點歌人剛按的狀態先顯示
+
+      const canControl = amDj() || isMgr;
+      const now = list.filter(x => x.status === "playing");
+      const waiting = list.filter(x => x.status === "pending" || x.status === "queued").concat(sending);
+      const finished = list.filter(x => ["done", "missing", "cancelled"].includes(x.status)).sort((a, b) => Number(b.statusT) - Number(a.statusT));
+      const item = (x, i) => {
+        const key = songKeyText(x);
+        const badge = x.status === "sending" ? "送出中…" : x.status === "failed" ? "送出失敗" : SONG_STATUS_LABEL[x.status];
+        const mine = x.u === myCode;
+        let actions = "";
+        if (canControl && !["sending", "failed"].includes(x.status) && x.status !== "cancelled") {
+          actions = `<div class="song-actions">
+            ${[["queued", "已點歌"], ["playing", "目前的歌"], ["done", "已唱畢"], ["missing", "沒這首歌"]].map(([st, label]) =>
+              `<button type="button" class="btn ${x.status === st ? "btn-primary" : "btn-ghost"} st-btn" data-id="${esc(x.id)}" data-st="${st}">${label}</button>`).join("")}
+          </div>`;
+        }
+        if (mine && x.status === "pending") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost cancel-btn" data-id="${esc(x.id)}">取消我點的這首</button></div>`;
+        if (x.status === "failed") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost retry-btn" data-id="${esc(x.id)}">重新送出</button></div>`;
+        return `
+          <div class="song-item">
+            <div>${i != null ? `<span class="song-meta">${i + 1}.</span> ` : ""}<span class="song-no">${esc(x.no)}</span> ${esc(x.title || "")}
+              ${x.singer ? `<span class="song-meta">｜${esc(x.singer)}</span>` : ""}
+              <span class="song-badge ${esc(x.status)}">${esc(badge)}</span></div>
+            <div class="song-meta">${key ? `🎚️ ${esc(key)}｜` : ""}點歌：${esc(x.nick || "乘客")}${mine ? "（我）" : ""}</div>
+            ${actions}
+          </div>`;
+      };
+      box.innerHTML = `
+        ${now.length ? `<div class="song-card song-now" style="margin:0 0 10px;">🎤 目前的歌${now.map(x => item(x)).join("")}</div>` : ""}
+        <div><strong>排隊中（${waiting.length}）</strong></div>
+        ${waiting.length ? waiting.map((x, i) => item(x, i)).join("") : `<div class="text-small" style="padding:8px 0;">目前沒有排隊的歌</div>`}
+        ${finished.length ? `<details style="margin-top:10px;"><summary class="text-small">已結束（${finished.length}）</summary>${finished.slice(0, 30).map(x => item(x)).join("")}</details>` : ""}`;
+      box.querySelectorAll(".st-btn").forEach(b => b.addEventListener("click", () => {
+        queueSongAction("setSongStatus", { activityId, bus, userId: profile.userId, id: b.dataset.id, status: b.dataset.st });
+        renderQueue();
+        setTimeout(() => alive() && flushSongOutbox(() => alive() && refreshQueue()), 50);
+      }));
+      box.querySelectorAll(".cancel-btn").forEach(b => b.addEventListener("click", () => {
+        if (!confirm("確定要取消這首嗎？")) return;
+        queueSongAction("cancelSong", { activityId, bus, userId: profile.userId, id: b.dataset.id });
+        events = events.concat([{ type: "cancel", id: b.dataset.id, u: myCode, t: Date.now() }]);
+        renderQueue();
+      }));
+      box.querySelectorAll(".retry-btn").forEach(b => b.addEventListener("click", () => {
+        const list2 = readSongOutbox();
+        list2.forEach(i => { if (i.payload.id === b.dataset.id) { i.failed = false; i.tries = 0; i.next = 0; } });
+        writeSongOutbox(list2);
+        flushSongOutbox(() => alive() && refreshQueue());
+        renderQueue();
+      }));
+    }
+
+    // ---------- 管理者：分享這台車的入口 ----------
+    function renderMgr() {
+      const box = document.getElementById("mgrBox");
+      if (!box) return;
+      box.innerHTML = isMgr ? `
+        <div class="song-card">
+          <h3>🛠️ 管理者</h3>
+          <button type="button" class="btn btn-ghost btn-block" id="shareEntry">📤 分享 ${esc(bus)} 車點歌入口（卡片）</button>
+          <a class="btn btn-ghost btn-block" style="margin-top:8px;" href="index.html?page=song&activityId=${encodeURIComponent(activityId)}">其他車</a>
+        </div>` : "";
+      const b = document.getElementById("shareEntry");
+      if (b) b.addEventListener("click", () => shareSongEntry(activity, bus));
+    }
+
+    main();
+  },
+};
