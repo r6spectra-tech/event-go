@@ -1235,7 +1235,7 @@ function buildMissingRosterFromLog(entries, round, roundNumber, names, rosters) 
    乘客名單（公開表 rosters 分頁，key = 活動代碼:車號）
    ------------------------------------------------------------ */
 // 給其他 AI 辨識名單圖片用的描述詞（匯入頁面有「複製描述詞」按鈕）
-const ROSTER_AI_PROMPT = "請辨識我上傳的報到名單圖片（可能有好幾張），輸出成一份 JSON。規則如下：\n\n【一、車號】\n- 一張圖就是一台車。\n- 車號以圖片標題為準：標題裡有「(A車)」「(B車)」這類字樣，就用那個字母或數字。\n- 標題沒有寫車號時，才依我上傳的順序，依序當作 A、B、C 車。\n- 我上傳的順序可能是亂的，輸出時請依車號排序（A、B、C…）。\n\n【二、每一列輸出一位乘客】\n- no：「項次」欄的數字，輸出數字。\n- name：「姓名」欄去掉所有括號之後的文字，前後不要留空白。\n- note：姓名後面所有括號裡的文字，用「、」連接；沒有就輸出 \"\"。\n  括號可能是全形（）或半形()，也可能好幾個連在一起：\n  「歐文(不機)(不船)」→ name「歐文」、note「不機、不船」\n  「阿中(KEVIN友)」→ name「阿中」、note「KEVIN友」\n- leader：「備註」欄寫「車長」的人填 true，其他人填 false。\n- noBus：「項次」那一格是綠色底色的人填 true（代表不搭車），其他人填 false。\n  只看項次格的底色，不要依括號文字自己判斷。\n\n【三、房間（只有圖上有房型時才需要）】\n房型寫在「備註」欄（例如「雙人房」「4 人房」「6 人房」「雙人房（陽台）」「雙床房（好客文旅）」），\n而且常是合併儲存格，跨好幾列。同一個合併儲存格裡的所有人，就是同一間房。\n- 房號由你依序編：從車號最前面那台車開始，每張圖先看左欄由上到下，再看右欄由上到下，\n  每遇到一個新的房型儲存格，房號就加 1。第一間是 1，下一台車接續編號，不要從 1 重來。\n- 每位乘客加上：\n  roomNo：房號（數字）\n  roomType：房型文字，照圖上原樣\n  roomSize：這間房共有幾列乘客\n  roommates：同房其他人的項次（數字陣列，不含自己）\n- 圖上完全沒有房型時，roomNo、roomType 填 null，roomSize 填 0，roommates 填 []。\n- 例：項次 3、4 同一個「雙人房」，而且是第 2 間房 →\n  項次 3：roomNo 2、roomSize 2、roommates [4]\n  項次 4：roomNo 2、roomSize 2、roommates [3]\n\n【四、注意事項】\n- 照圖上原樣辨識，不要翻譯、不要改字。英文大小寫與空格照抄。\n- 項次如果有跳號（例如 18 之後直接是 20），就照圖上輸出，不要補號，也不要重新編號。\n- 一格裡有兩個人（例如「倫(高雄)+清(加床)」），保留成一筆：\n  name 寫「倫+清」，note 寫「倫:高雄、清:加床」。\n- 空白列不要輸出。\n- 看不清楚的字照最可能的辨識結果填寫，並在該筆加上 \"uncertain\": true。\n\n【五、輸出格式】只輸出 JSON，不要加任何說明文字：\n{\n  \"title\": \"活動標題（去掉車號的共同部分，例如「11/22陽光溫泉一日遊」）\",\n  \"buses\": [\n    { \"bus\": \"A\", \"title\": \"這張圖的完整標題\", \"leaderNo\": 1, \"count\": 44 }\n  ],\n  \"rooms\": [\n    { \"roomNo\": 1, \"bus\": \"A\", \"roomType\": \"雙人房\", \"members\": [1, 2] }\n  ],\n  \"passengers\": [\n    { \"bus\": \"A\", \"no\": 1, \"name\": \"獅子丸\", \"note\": \"\", \"leader\": false, \"noBus\": false,\n      \"roomNo\": 1, \"roomType\": \"雙人房\", \"roomSize\": 2, \"roommates\": [2] },\n    { \"bus\": \"A\", \"no\": 9, \"name\": \"歐文\", \"note\": \"不機、不船\", \"leader\": false, \"noBus\": true,\n      \"roomNo\": 5, \"roomType\": \"雙人房（陽台）\", \"roomSize\": 2, \"roommates\": [10] }\n  ]\n}\n沒有房型的活動，rooms 輸出 []。\n\n【六、輸出前請自我檢查】\n1. 每台車的 count，要等於那張圖上有名字的列數，也要等於 passengers 裡那台車的筆數。\n2. leaderNo 要等於那台車 leader 為 true 的人的項次；沒有車長填 null。\n3. rooms 裡每間房的 members，要跟每位乘客的 roommates 互相對得起來；\n   每位有房號的乘客都要出現在一間房裡，而且只出現一次。";
+const ROSTER_AI_PROMPT = "請辨識我上傳的報到名單圖片（可能有好幾張），輸出成一份 JSON。規則如下：\n\n【一、車號】\n- 一張圖就是一台車。我可能一次給好幾張（每台車一張），也可能只給其中一張，都照同樣規則輸出。\n- 車號以圖片標題為準：標題裡有「(A車)」「(B車)」這類字樣，就用那個字母或數字。\n- 標題沒有寫車號時，才依我上傳的順序，依序當作 A、B、C 車。\n- 我上傳的順序可能是亂的，輸出時請依車號排序（A、B、C…）。\n\n【二、每一列輸出一位乘客】\n- no：「項次」欄的數字，輸出數字。\n- name：「姓名」欄去掉所有括號之後的文字，前後不要留空白。\n- note：姓名後面所有括號裡的文字，用「、」連接；沒有就輸出 \"\"。\n  括號可能是全形（）或半形()，也可能好幾個連在一起：\n  「歐文(不機)(不船)」→ name「歐文」、note「不機、不船」\n  「阿中(KEVIN友)」→ name「阿中」、note「KEVIN友」\n- leader：「備註」欄寫「車長」的人填 true，其他人填 false。\n- noBus：「項次」那一格是綠色底色的人填 true（代表不搭車），其他人填 false。\n  只看項次格的底色，不要依括號文字自己判斷。\n\n【三、房間（只有圖上有房型時才需要）】\n房型寫在「備註」欄（例如「雙人房」「4 人房」「6 人房」「雙人房（陽台）」「雙床房（好客文旅）」），\n而且常是合併儲存格，跨好幾列。同一個合併儲存格裡的所有人，就是同一間房。\n- 房號由你依序編，每台車各自從 1 開始：每張圖先看左欄由上到下，再看右欄由上到下，\n  每遇到一個新的房型儲存格，房號就加 1。不同車的房號可以重複（A 車第 1 間、B 車第 1 間是不同房間）。\n- 每位乘客加上：\n  roomNo：房號（數字）\n  roomType：房型文字，照圖上原樣\n  roomSize：這間房共有幾列乘客\n  roommates：同房其他人的項次（數字陣列，不含自己）\n- 圖上完全沒有房型時，roomNo、roomType 填 null，roomSize 填 0，roommates 填 []。\n- 例：項次 3、4 同一個「雙人房」，而且是第 2 間房 →\n  項次 3：roomNo 2、roomSize 2、roommates [4]\n  項次 4：roomNo 2、roomSize 2、roommates [3]\n\n【四、注意事項】\n- 照圖上原樣辨識，不要翻譯、不要改字。英文大小寫與空格照抄。\n- 項次如果有跳號（例如 18 之後直接是 20），就照圖上輸出，不要補號，也不要重新編號。\n- 一格裡有兩個人（例如「倫(高雄)+清(加床)」），保留成一筆：\n  name 寫「倫+清」，note 寫「倫:高雄、清:加床」。\n- 空白列不要輸出。\n- 看不清楚的字照最可能的辨識結果填寫，並在該筆加上 \"uncertain\": true。\n\n【五、輸出格式】只輸出 JSON，不要加任何說明文字：\n{\n  \"title\": \"活動標題（去掉車號的共同部分，例如「11/22陽光溫泉一日遊」）\",\n  \"buses\": [\n    { \"bus\": \"A\", \"title\": \"這張圖的完整標題\", \"leaderNo\": 1, \"count\": 44 }\n  ],\n  \"rooms\": [\n    { \"roomNo\": 1, \"bus\": \"A\", \"roomType\": \"雙人房\", \"members\": [1, 2] }\n  ],\n  \"passengers\": [\n    { \"bus\": \"A\", \"no\": 1, \"name\": \"獅子丸\", \"note\": \"\", \"leader\": false, \"noBus\": false,\n      \"roomNo\": 1, \"roomType\": \"雙人房\", \"roomSize\": 2, \"roommates\": [2] },\n    { \"bus\": \"A\", \"no\": 9, \"name\": \"歐文\", \"note\": \"不機、不船\", \"leader\": false, \"noBus\": true,\n      \"roomNo\": 5, \"roomType\": \"雙人房（陽台）\", \"roomSize\": 2, \"roommates\": [10] }\n  ]\n}\n沒有房型的活動，rooms 輸出 []。\n\n【六、輸出前請自我檢查】\n1. 每台車的 count，要等於那張圖上有名字的列數，也要等於 passengers 裡那台車的筆數。\n2. leaderNo 要等於那台車 leader 為 true 的人的項次；沒有車長填 null。\n3. rooms 裡每間房的 members，要跟同一台車乘客的 roommates 互相對得起來；\n   每位有房號的乘客都要出現在自己那台車的一間房裡，而且只出現一次。";
 
 // 這個活動各車的乘客名單：{ A: { bus, title, leaderNo, passengers: [...] }, B: ... }；讀不到回傳 null
 async function fetchRosters(activityId) {
@@ -1322,6 +1322,206 @@ function checkRosterProblems(buses) {
     if (unsure) problems.push(`${b.bus} 車有 ${unsure} 筆 AI 不確定（黃底），請特別確認`);
   });
   return problems;
+}
+
+/* ------------------------------------------------------------
+   車上點歌（公開表 song-log / song-dj）
+   ------------------------------------------------------------ */
+const SONG_LOOKUP_URL = "https://song.corp.com.tw/songs.aspx?company=" + encodeURIComponent("音圓") + "&lang=" + encodeURIComponent("國");
+const SONG_STATUS_LABEL = { pending: "待點", queued: "已點歌", playing: "目前的歌", done: "已唱畢", missing: "沒這首歌", cancelled: "已取消" };
+
+function gvizUrl(tab, tq) {
+  return `https://docs.google.com/spreadsheets/d/${CONFIG.PUBLIC_SHEET_ID}/gviz/tq?tqx=out:json&headers=1` +
+    `&sheet=${encodeURIComponent(tab)}&tq=${encodeURIComponent(tq)}&_t=${Date.now()}`;
+}
+// gviz 查詢 → 二維陣列（每列每欄的值）；讀不到回傳 null
+async function gvizRows(tab, tq) {
+  if (!CONFIG.PUBLIC_SHEET_ID) return null;
+  try {
+    const res = await fetch(gvizUrl(tab, tq), { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = parseGvizResponse(await res.text());
+    if (data.status === "error" || !data.table) return null;
+    return (data.table.rows || []).map(r => (r.c || []).map(c => (c ? c.v : null)));
+  } catch (e) { return null; }
+}
+const gvizEsc = v => String(v).replace(/'/g, "");
+
+// 這台車的所有點歌事件（先比版本，沒變就用本機暫存）
+async function loadSongLogVersioned(activityId, bus) {
+  const key = `song-log:${activityId}:${bus}`;
+  const versions = await getPublicVersions(true);
+  const v = versions ? Number(versions[key] || 0) : null;
+  let cached = null;
+  try { cached = JSON.parse(localStorage.getItem("pub:" + key) || "null"); } catch (e) {}
+  if (v != null && cached && Array.isArray(cached.events) && Number(cached.v) >= v) return cached.events;
+  const rows = await gvizRows("song-log", `select C where A = '${gvizEsc(activityId)}:${gvizEsc(bus)}'`);
+  if (rows === null) return cached ? cached.events : null;
+  const events = rows.map(r => { try { return JSON.parse(r[0]); } catch (e) { return null; } }).filter(Boolean);
+  if (v != null) { try { localStorage.setItem("pub:" + key, JSON.stringify({ v, events })); } catch (e) {} }
+  return events;
+}
+
+// 事件 → 排隊清單。同一首（同 id）只算第一次；取消只有點歌本人有效；
+// 「目前的歌」只會有一首，換下一首時上一首自動變成已唱畢
+function deriveSongQueue(events) {
+  const list = [], byId = {};
+  [...events].sort((a, b) => Number(a.t) - Number(b.t)).forEach(e => {
+    if (e.type === "req") {
+      if (byId[e.id]) return;
+      byId[e.id] = Object.assign({}, e, { status: "pending", statusT: e.t });
+      list.push(byId[e.id]);
+    } else if (e.type === "cancel") {
+      const r = byId[e.id];
+      if (r && r.u === e.u && (r.status === "pending" || r.status === "queued")) { r.status = "cancelled"; r.statusT = e.t; }
+    } else if (e.type === "status") {
+      const r = byId[e.id];
+      if (!r || r.status === "cancelled") return;
+      if (e.status === "playing") list.forEach(x => { if (x !== r && x.status === "playing") { x.status = "done"; x.statusT = e.t; } });
+      r.status = e.status; r.statusT = e.t;
+    }
+  });
+  return list;
+}
+
+// 解析從音圓網頁選取複製的文字，可以一次好幾首。支援兩種格式：
+//   分行：431891 ↵ 一切都好 ↵ 115-10 ↵ 鄭沐晴（編號一行、歌名一行、代碼一行、原唱一行）
+//   同一行：410841 只你 115-11 顏人中
+// 「115-10」這種代碼會自動忽略。回傳 [{ no, title, singer }]
+function parseSongPaste(text) {
+  const codeRe = /^\d{2,4}\s*[-–—－]\s*\d{1,3}$/;
+  const lines = String(text || "").split(/\r?\n/).map(l => l.replace(/^[>\s]+/, "").trim()).filter(Boolean);
+  const songs = [];
+  let cur = null;
+  lines.forEach(l => {
+    const one = l.match(/^(\d{4,8})\s+(.+)$/);
+    if (/^\d{4,8}$/.test(l)) {
+      cur = { no: l, rest: [] };
+      songs.push(cur);
+    } else if (one) {
+      // 同一行格式：編號 歌名 [代碼] [原唱]
+      const tokens = one[2].split(/\s+/);
+      const ci = tokens.findIndex(t => codeRe.test(t));
+      const title = (ci >= 0 ? tokens.slice(0, ci) : tokens).join(" ");
+      const singer = ci >= 0 ? tokens.slice(ci + 1).join(" ") : "";
+      cur = { no: one[1], rest: [title].concat(singer ? [singer] : []) };
+      songs.push(cur);
+    } else if (cur && !codeRe.test(l)) {
+      cur.rest.push(l);
+    }
+  });
+  return songs.map(x => ({ no: x.no, title: (x.rest[0] || "").slice(0, 60), singer: x.rest.slice(1).join(" ").slice(0, 60) }));
+}
+
+function songKeyText(s) {
+  const parts = [];
+  if (Number(s.keyShift)) parts.push(`${Number(s.keyShift) > 0 ? "升" : "降"} ${Math.abs(Number(s.keyShift))} Key`);
+  if (s.keyGender) parts.push(`${s.keyGender} Key`);
+  return parts.join("、");
+}
+
+// 我點過的歌（所有活動），最近點的在前面：[{ no, title, singer, count }]
+async function fetchMySongs(userId) {
+  const u = await checkinUserCode(userId);
+  if (!u) return null;
+  const rows = await gvizRows("song-log",
+    `select F, max(H), max(I), count(A), max(B) where E = '${gvizEsc(u)}' and G = 'req' group by F order by max(B) desc limit 50`);
+  return rows ? rows.map(r => ({ no: r[0], title: r[1] || "", singer: r[2] || "", count: Number(r[3]) || 0 })) : null;
+}
+
+// 大家常點（所有活動累計）
+async function fetchPopularSongs() {
+  const rows = await gvizRows("song-log",
+    `select F, max(H), max(I), count(A) where G = 'req' group by F order by count(A) desc limit 30`);
+  return rows ? rows.map(r => ({ no: r[0], title: r[1] || "", singer: r[2] || "", count: Number(r[3]) || 0 })) : null;
+}
+
+/* 送出暫存：點歌／取消／改狀態先記在手機，背景送給 GAS，失敗隨機延遲重送（避免大家同時重送又撞在一起） */
+const SONG_OUTBOX_KEY = "songOutbox";
+function readSongOutbox() { try { return JSON.parse(localStorage.getItem(SONG_OUTBOX_KEY) || "[]"); } catch (e) { return []; } }
+function writeSongOutbox(list) { try { localStorage.setItem(SONG_OUTBOX_KEY, JSON.stringify(list)); } catch (e) {} }
+function queueSongAction(action, payload) {
+  const list = readSongOutbox();
+  list.push({ key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, action, payload, tries: 0, next: 0 });
+  writeSongOutbox(list);
+  flushSongOutbox();
+}
+let _songFlushing = false;
+async function flushSongOutbox(onChange) {
+  if (_songFlushing) return;
+  _songFlushing = true;
+  try {
+    const list = readSongOutbox();
+    const results = {}; // key → 這一輪處理的結果
+    for (const item of list) {
+      if (item.failed || Date.now() < item.next) continue;
+      try {
+        await apiPost(item.action, item.payload);
+        item.done = true;
+      } catch (e) {
+        item.tries++;
+        item.lastError = e.message;
+        // 第 1 次 1～3 秒、第 2 次 3～6 秒…，加上隨機時間錯開
+        item.next = Date.now() + (item.tries * 2000) + Math.random() * 3000;
+        // 不是「人太多」這類暫時性錯誤（例如不是點歌人、編號不對），就不再重送
+        if (item.tries >= 8 || /點歌人|編號|狀態不正確|缺少/.test(e.message)) item.failed = true;
+      }
+      results[item.key] = item;
+    }
+    // 送出過程中可能又有新的點歌加進來：重新讀一次，只移除這一輪送成功的、更新失敗的，不要蓋掉新加的
+    const fresh = readSongOutbox().map(i => results[i.key] || i).filter(i => !i.done);
+    writeSongOutbox(fresh);
+    if (fresh.some(i => !i.failed && Date.now() >= i.next)) setTimeout(() => flushSongOutbox(onChange), 0);
+    if (onChange) onChange();
+  } finally {
+    _songFlushing = false;
+  }
+}
+
+async function apiClaimSongDj(p) { return apiPost("claimSongDj", p); }
+async function apiReleaseSongDj(p) { return apiPost("releaseSongDj", p); }
+
+// 這台車的點歌人 { nick, since, u }，沒有回傳 null
+async function fetchSongDj(activityId, bus) {
+  const all = await fetchPublicJson("song-dj");
+  return (all && all[`${activityId}:${bus}`]) || null;
+}
+
+function songPageUrl(activityId, bus, dj) {
+  return `https://liff.line.me/${RUNTIME.liffId}/index.html?page=song&activityId=${encodeURIComponent(activityId)}` +
+    `&bus=${encodeURIComponent(bus)}${dj ? "&dj=1" : ""}`;
+}
+
+// 管理者分享「某台車的點歌入口」flex（一台車一張）
+async function shareSongEntry(activity, bus) {
+  try { await loadConfig(); } catch (e) {}
+  const ok = await ensureLiff();
+  if (ok && reopenInLiffIfNeeded(`index.html?page=song&activityId=${encodeURIComponent(activity.id)}`)) return;
+  if (!ok || !liff.isApiAvailable("shareTargetPicker")) { alert("目前環境不支援 LINE 分享"); return; }
+  const bubble = {
+    type: "bubble",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "text", text: `🎤 ${bus} 車點歌`, weight: "bold", size: "xl" },
+      { type: "text", text: flexText(`${activity.date || ""}｜${activity.title || ""}`, "旅行活動", 80), size: "sm", color: "#888888", wrap: true },
+      { type: "text", text: "按「我要點歌」輸入音圓編號就能點歌；第一個按「我要當點歌人」的人負責幫大家點歌。", size: "xs", color: "#666666", wrap: true, margin: "md" },
+    ] },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "button", style: "primary", color: "#17233D", height: "sm",
+        action: { type: "uri", label: "🎵 我要點歌", uri: songPageUrl(activity.id, bus, false) } },
+      { type: "button", style: "secondary", height: "sm",
+        action: { type: "uri", label: "🎧 我要當點歌人", uri: songPageUrl(activity.id, bus, true) } },
+    ] },
+  };
+  try {
+    await liff.shareTargetPicker([{ type: "flex", altText: `🎤 ${bus} 車點歌`, contents: bubble }]);
+  } catch (e) { reportShareError(e); }
+}
+
+function openSongLookup() {
+  try {
+    if (window.liff && liff.openWindow) { liff.openWindow({ url: SONG_LOOKUP_URL, external: true }); return; }
+  } catch (e) {}
+  window.open(SONG_LOOKUP_URL, "_blank");
 }
 
 async function apiGetCheckinNames(requestedBy, activityId) {
