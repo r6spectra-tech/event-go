@@ -56,6 +56,8 @@ window.PAGES["song"] = {
     let profile = null, activity = null, myCode = null, isMgr = false;
     let dj = null, events = [], mySongs = [], popular = [], listTab = "mine";
     let keyShift = 0, keyGender = "";
+    let finishedOpen = false;   // 「已結束」有沒有被展開（重新整理清單時保持原狀）
+    let lastQueueHtml = "";     // 清單內容沒變就不重畫，避免收合、捲動位置被重設
 
     async function main() {
       if (!activityId) { app.innerHTML = `<div class="empty">缺少活動代碼</div>`; return; }
@@ -74,6 +76,7 @@ window.PAGES["song"] = {
       flushSongOutbox(() => alive() && refreshQueue());
       every(10000, () => { if (document.visibilityState === "visible") { refreshQueue(); refreshDj(); } });
       every(3000, () => flushSongOutbox(() => alive() && renderQueue()));
+      every(4000, () => { if (undoInfo && undoInfo.expires <= Date.now()) { undoInfo = null; renderQueue(); } });
       every(1000, () => { if (readSongOutbox().some(i => i.notBefore && i.notBefore > Date.now() - 1000)) renderQueue(); }); // 倒數秒數
       every(150000, () => { if (amDj()) pingGas(); }); // 點歌人開著頁面時讓 GAS 保持熱啟動
     }
@@ -292,7 +295,8 @@ window.PAGES["song"] = {
         if (isMgr) html += `<button type="button" class="btn btn-ghost btn-block" id="releaseDj" style="margin-top:8px;">（管理者）解除這位點歌人</button>`;
       } else {
         html = `🎧 目前沒有點歌人
-          <button type="button" class="btn btn-ghost btn-block" id="claimDj" style="margin-top:8px;">我要當點歌人</button>`;
+          <button type="button" class="btn btn-ghost btn-block" id="claimDj" style="margin-top:8px;">我要當點歌人</button>
+          <p class="text-small" style="margin:6px 0 0; color:#888;">點歌人是要去司機旁邊按遙控器幫大家點歌的人</p>`;
       }
       box.innerHTML = (msg ? `<p style="margin:0 0 8px; color:var(--stamp); font-weight:700;">${msg}</p>` : "") + html;
       const c = document.getElementById("claimDj"); if (c) c.addEventListener("click", claimDj);
@@ -332,20 +336,53 @@ window.PAGES["song"] = {
       if (ev) events = ev;
       renderQueue();
     }
+    // 公開表上的事件，加上手機上還沒送出的狀態變更（點歌人剛按的，先照實際效果顯示）
+    function baseEvents() {
+      const extra = readSongOutbox()
+        .filter(i => i.action === "setSongStatus" && i.payload.activityId === activityId && i.payload.bus === bus)
+        .map((i, n) => ({ type: "status", id: i.payload.id, status: i.payload.status, t: (Number(String(i.key).split("-")[0]) || Date.now()) + n / 1000 }));
+      const maxT = events.reduce((m, e) => Math.max(m, Number(e.t) || 0), 0);
+      // 本機的變更一定排在公開表已知事件之後
+      return events.concat(extra.map((e, n) => Object.assign(e, { t: Math.max(e.t, maxT + 1 + n) })));
+    }
+
+    // 點歌人改狀態：送出，並記下「改之前」的樣子，讓誤按時可以一鍵復原
+    let undoInfo = null;
+    const UNDO_MS = 20000;
+    function djApply(actions, isUndo) {
+      const before = {};
+      const beforeList = deriveSongQueue(baseEvents());
+      beforeList.forEach(x => { before[x.id] = x.status; });
+      const t = Date.now() + 10;
+      const after = {};
+      deriveSongQueue(baseEvents().concat(actions.map((a, i) => ({ type: "status", id: a.id, status: a.status, t: t + i }))))
+        .forEach(x => { after[x.id] = x.status; });
+      actions.forEach(a => queueSongAction("setSongStatus", { activityId, bus, userId: profile.userId, id: a.id, status: a.status }));
+      const changed = Object.keys(after).filter(id => before[id] !== after[id]);
+      if (!isUndo && changed.length) {
+        // 復原順序：先把原本在唱的那首設回目前的歌，再把其他首改回原狀態
+        const ops = changed.filter(id => before[id] === "playing").map(id => ({ id, status: "playing" }))
+          .concat(changed.filter(id => before[id] !== "playing").map(id => ({ id, status: before[id] })));
+        const byId = {}; beforeList.forEach(x => { byId[x.id] = x; });
+        const label = changed.map(id => `${byId[id].no}${byId[id].title ? " " + byId[id].title : ""}：${SONG_STATUS_LABEL[before[id]]} → ${SONG_STATUS_LABEL[after[id]]}`).join("、");
+        undoInfo = { ops, label, expires: Date.now() + UNDO_MS };
+      } else if (isUndo) {
+        undoInfo = null;
+      }
+      renderQueue();
+      setTimeout(() => alive() && flushSongOutbox(() => alive() && refreshQueue()), 50);
+    }
+
     function renderQueue() {
       const box = document.getElementById("queueBox");
       if (!box) return;
-      const list = deriveSongQueue(events);
+      const list = deriveSongQueue(baseEvents());
       const known = new Set(list.map(x => x.id));
       // 還在手機上等著送出的點歌，也先顯示在清單裡
       const outbox = readSongOutbox().filter(i => i.action === "requestSong" && i.payload.activityId === activityId && i.payload.bus === bus && !known.has(i.payload.id));
       const sending = outbox.map(i => Object.assign({}, i.payload, { u: myCode,
         status: i.failed ? "failed" : (i.notBefore && i.notBefore > Date.now() ? "waiting" : "sending"),
         waitSec: Math.ceil(((i.notBefore || 0) - Date.now()) / 1000), t: Date.now(), _outbox: i }));
-      const statusOutbox = {};
-      readSongOutbox().filter(i => i.action === "setSongStatus" && i.payload.activityId === activityId && i.payload.bus === bus)
-        .forEach(i => { statusOutbox[i.payload.id] = i.payload.status; });
-      list.forEach(x => { if (statusOutbox[x.id]) x.status = statusOutbox[x.id]; }); // 點歌人剛按的狀態先顯示
 
       const canControl = amDj() || isMgr;
       const now = list.filter(x => x.status === "playing");
@@ -361,6 +398,8 @@ window.PAGES["song"] = {
           actions = `<div class="song-actions">
             ${[["queued", "已點歌"], ["playing", "目前的歌"], ["done", "已唱畢"], ["missing", "沒這首歌"]].map(([st, label]) =>
               `<button type="button" class="btn ${x.status === st ? "btn-primary" : "btn-ghost"} st-btn" data-id="${esc(x.id)}" data-st="${st}">${label}</button>`).join("")}
+            ${["playing", "done", "missing", "queued"].includes(x.status)
+              ? `<button type="button" class="btn btn-ghost st-btn" data-id="${esc(x.id)}" data-st="pending">↩ 退回排隊</button>` : ""}
           </div>`;
         }
         if (mine && x.status === "pending") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost cancel-btn" data-id="${esc(x.id)}">取消我點的這首</button></div>`;
@@ -375,15 +414,33 @@ window.PAGES["song"] = {
             ${actions}
           </div>`;
       };
-      box.innerHTML = `
+      const undoBar = canControl && undoInfo && undoInfo.expires > Date.now() ? `
+        <div style="background:#fff7e6; border-radius:10px; padding:10px; margin-bottom:10px; font-size:.85rem;">
+          剛剛：${esc(undoInfo.label)}
+          <button type="button" class="btn btn-ghost btn-block" id="undoBtn" style="margin-top:6px;">↩️ 按錯了，復原</button>
+        </div>` : "";
+      const html = undoBar + `
         ${now.length ? `<div class="song-card song-now" style="margin:0 0 10px;">🎤 目前的歌${now.map(x => item(x)).join("")}</div>` : ""}
         <div><strong>排隊中（${waiting.length}）</strong></div>
         ${waiting.length ? waiting.map((x, i) => item(x, i)).join("") : `<div class="text-small" style="padding:8px 0;">目前沒有排隊的歌</div>`}
-        ${finished.length ? `<details style="margin-top:10px;"><summary class="text-small">已結束（${finished.length}）</summary>${finished.slice(0, 30).map(x => item(x)).join("")}</details>` : ""}`;
+        ${finished.length ? `<details id="finishedBox" style="margin-top:10px;"${finishedOpen ? " open" : ""}><summary class="text-small">已結束（${finished.length}）</summary>${finished.slice(0, 30).map(x => item(x)).join("")}</details>` : ""}`;
+      if (html === lastQueueHtml && box.innerHTML) return; // 內容一樣，不動畫面
+      lastQueueHtml = html;
+      box.innerHTML = html;
+      const fin = document.getElementById("finishedBox");
+      if (fin) fin.addEventListener("toggle", () => { finishedOpen = fin.open; lastQueueHtml = ""; });
+      const undoBtn = document.getElementById("undoBtn");
+      if (undoBtn) undoBtn.addEventListener("click", () => { if (undoInfo) djApply(undoInfo.ops, true); });
       box.querySelectorAll(".st-btn").forEach(b => b.addEventListener("click", () => {
-        queueSongAction("setSongStatus", { activityId, bus, userId: profile.userId, id: b.dataset.id, status: b.dataset.st });
-        renderQueue();
-        setTimeout(() => alive() && flushSongOutbox(() => alive() && refreshQueue()), 50);
+        if (b.classList.contains("btn-primary")) return; // 已經是這個狀態
+        const actions = [{ id: b.dataset.id, status: b.dataset.st }];
+        // 「已唱畢」：如果這首是目前的歌（或現在沒有在唱的歌），自動把排隊第 1 首換成目前的歌
+        if (b.dataset.st === "done") {
+          const target = list.find(x => x.id === b.dataset.id);
+          const nextSong = waiting.find(x => (x.status === "pending" || x.status === "queued") && x.id !== b.dataset.id);
+          if (nextSong && target && (target.status === "playing" || !now.length)) actions.push({ id: nextSong.id, status: "playing" });
+        }
+        djApply(actions);
       }));
       box.querySelectorAll(".cancel-btn").forEach(b => b.addEventListener("click", () => {
         if (!confirm("確定要取消這首嗎？")) return;
