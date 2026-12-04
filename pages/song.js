@@ -35,6 +35,8 @@ window.PAGES["song"] = {
     .song-tabs { display:flex; gap:6px; margin-bottom:8px; }
     .song-tabs button { flex:1; padding:8px; font-size:.85rem; }
     .song-tabs button.on { background:var(--ink); color:var(--paper); }
+    .song-hide { background:none; border:none; color:#b0b3b8; font-size:1rem; padding:2px 8px; cursor:pointer; flex-shrink:0; }
+    .song-badge.waiting { background:#f3f4f6; color:#666; }
   `,
   html: `
     <div class="topbar topbar-compact"><div><span class="eyebrow">Karaoke</span><h1 id="songTitle">車上點歌</h1></div></div>
@@ -72,6 +74,7 @@ window.PAGES["song"] = {
       flushSongOutbox(() => alive() && refreshQueue());
       every(10000, () => { if (document.visibilityState === "visible") { refreshQueue(); refreshDj(); } });
       every(3000, () => flushSongOutbox(() => alive() && renderQueue()));
+      every(1000, () => { if (readSongOutbox().some(i => i.notBefore && i.notBefore > Date.now() - 1000)) renderQueue(); }); // 倒數秒數
       every(150000, () => { if (amDj()) pingGas(); }); // 點歌人開著頁面時讓 GAS 保持熱啟動
     }
 
@@ -187,20 +190,28 @@ window.PAGES["song"] = {
     }
 
     function queueOne(x) {
-      queueSongAction("requestSong", {
+      return queueSongAction("requestSong", {
         activityId, bus, userId: profile.userId, displayName: profile.displayName, nick: myNick(),
         id: `${myCode}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         no: x.no, title: x.title || "", singer: x.singer || "", keyShift, keyGender,
       });
+    }
+    function rememberMine(x) {
       if (!mySongs.some(s => String(s.no) === String(x.no))) mySongs.unshift({ no: x.no, title: x.title, singer: x.singer, count: 1 });
     }
+    const waitText = notBefore => {
+      const sec = Math.ceil((notBefore - Date.now()) / 1000);
+      return sec > 1 ? `，${sec} 秒後送出（同一個人每 30 秒送出一首）` : "";
+    };
 
     function sendSong() {
       if (pastedMany.length > 1) {
         const keyTxt = songKeyText({ keyShift, keyGender });
         if (!confirm(`一次點這 ${pastedMany.length} 首？${keyTxt ? `\n（每首都會${keyTxt}）` : ""}`)) return;
-        pastedMany.forEach(queueOne);
-        document.getElementById("sendMsg").textContent = `已排入點歌清單：${pastedMany.map(x => x.no).join("、")}`;
+        let lastAt = 0;
+        pastedMany.forEach(x => { lastAt = queueOne(x); rememberMine(x); });
+        document.getElementById("sendMsg").textContent = `已排入：${pastedMany.map(x => x.no).join("、")}` +
+          (pastedMany.length > 1 ? `（同一個人每 30 秒送出一首，最後一首約 ${Math.max(0, Math.ceil((lastAt - Date.now()) / 1000))} 秒後送出）` : "");
         pastedMany = [];
         document.getElementById("fPaste").value = "";
         document.getElementById("pasteMsg").textContent = "";
@@ -218,12 +229,12 @@ window.PAGES["song"] = {
         no, title: document.getElementById("fTitle").value.trim(), singer: document.getElementById("fSinger").value.trim(),
         keyShift, keyGender,
       };
-      queueSongAction("requestSong", payload);
+      const notBefore = queueSongAction("requestSong", payload);
       // 我的歌單先在本機加上（下一次讀公開表時會自動對齊）
-      if (!mySongs.some(s => String(s.no) === no)) mySongs.unshift({ no, title: payload.title, singer: payload.singer, count: 1 });
+      rememberMine(payload);
       ["fNo", "fTitle", "fSinger"].forEach(id => { document.getElementById(id).value = ""; });
       keyShift = 0; keyGender = ""; renderKey();
-      document.getElementById("sendMsg").textContent = `已排入點歌清單：${no}${payload.title ? " " + payload.title : ""}`;
+      document.getElementById("sendMsg").textContent = `已排入點歌清單：${no}${payload.title ? " " + payload.title : ""}${waitText(notBefore)}`;
       renderQueue(); renderLists();
       setTimeout(() => alive() && flushSongOutbox(() => alive() && refreshQueue()), 50);
     }
@@ -247,8 +258,17 @@ window.PAGES["song"] = {
       box.innerHTML = list.map(s => `
         <div class="song-chip" data-no="${esc(s.no)}" data-title="${esc(s.title)}" data-singer="${esc(s.singer)}">
           <div><span class="song-no">${esc(s.no)}</span> ${esc(s.title)}${s.singer ? `<span class="song-meta">｜${esc(s.singer)}</span>` : ""}</div>
-          <span class="song-meta">${listTab === "popular" ? `${s.count} 次` : "點這首"}</span>
+          ${listTab === "popular" ? `<span class="song-meta">${s.count} 次</span>`
+            : `<button type="button" class="song-hide" data-no="${esc(s.no)}" aria-label="從我的歌單移除">✕</button>`}
         </div>`).join("");
+      box.querySelectorAll(".song-hide").forEach(b => b.addEventListener("click", e => {
+        e.stopPropagation();
+        const s0 = mySongs.find(x => String(x.no) === b.dataset.no);
+        if (!confirm(`從我的歌單移除「${b.dataset.no}${s0 && s0.title ? " " + s0.title : ""}」？\n（之後再點這首，會自動回到歌單）`)) return;
+        hideMySong(activityId, bus, profile.userId, b.dataset.no);
+        mySongs = mySongs.filter(x => String(x.no) !== b.dataset.no);
+        renderLists();
+      }));
       box.querySelectorAll(".song-chip").forEach(c => c.addEventListener("click", () => {
         document.getElementById("fNo").value = c.dataset.no;
         document.getElementById("fTitle").value = c.dataset.title;
@@ -319,7 +339,9 @@ window.PAGES["song"] = {
       const known = new Set(list.map(x => x.id));
       // 還在手機上等著送出的點歌，也先顯示在清單裡
       const outbox = readSongOutbox().filter(i => i.action === "requestSong" && i.payload.activityId === activityId && i.payload.bus === bus && !known.has(i.payload.id));
-      const sending = outbox.map(i => Object.assign({}, i.payload, { u: myCode, status: i.failed ? "failed" : "sending", t: Date.now(), _outbox: i }));
+      const sending = outbox.map(i => Object.assign({}, i.payload, { u: myCode,
+        status: i.failed ? "failed" : (i.notBefore && i.notBefore > Date.now() ? "waiting" : "sending"),
+        waitSec: Math.ceil(((i.notBefore || 0) - Date.now()) / 1000), t: Date.now(), _outbox: i }));
       const statusOutbox = {};
       readSongOutbox().filter(i => i.action === "setSongStatus" && i.payload.activityId === activityId && i.payload.bus === bus)
         .forEach(i => { statusOutbox[i.payload.id] = i.payload.status; });
@@ -331,16 +353,18 @@ window.PAGES["song"] = {
       const finished = list.filter(x => ["done", "missing", "cancelled"].includes(x.status)).sort((a, b) => Number(b.statusT) - Number(a.statusT));
       const item = (x, i) => {
         const key = songKeyText(x);
-        const badge = x.status === "sending" ? "送出中…" : x.status === "failed" ? "送出失敗" : SONG_STATUS_LABEL[x.status];
+        const badge = x.status === "sending" ? "送出中…" : x.status === "failed" ? "送出失敗"
+          : x.status === "waiting" ? `⏳ ${x.waitSec} 秒後送出` : SONG_STATUS_LABEL[x.status];
         const mine = x.u === myCode;
         let actions = "";
-        if (canControl && !["sending", "failed"].includes(x.status) && x.status !== "cancelled") {
+        if (canControl && !["sending", "failed", "waiting"].includes(x.status) && x.status !== "cancelled") {
           actions = `<div class="song-actions">
             ${[["queued", "已點歌"], ["playing", "目前的歌"], ["done", "已唱畢"], ["missing", "沒這首歌"]].map(([st, label]) =>
               `<button type="button" class="btn ${x.status === st ? "btn-primary" : "btn-ghost"} st-btn" data-id="${esc(x.id)}" data-st="${st}">${label}</button>`).join("")}
           </div>`;
         }
         if (mine && x.status === "pending") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost cancel-btn" data-id="${esc(x.id)}">取消我點的這首</button></div>`;
+        if (x.status === "waiting") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost unqueue-btn" data-id="${esc(x.id)}">取消（還沒送出）</button></div>`;
         if (x.status === "failed") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost retry-btn" data-id="${esc(x.id)}">重新送出</button></div>`;
         return `
           <div class="song-item">
@@ -365,6 +389,10 @@ window.PAGES["song"] = {
         if (!confirm("確定要取消這首嗎？")) return;
         queueSongAction("cancelSong", { activityId, bus, userId: profile.userId, id: b.dataset.id });
         events = events.concat([{ type: "cancel", id: b.dataset.id, u: myCode, t: Date.now() }]);
+        renderQueue();
+      }));
+      box.querySelectorAll(".unqueue-btn").forEach(b => b.addEventListener("click", () => {
+        removeQueuedSong(b.dataset.id);
         renderQueue();
       }));
       box.querySelectorAll(".retry-btn").forEach(b => b.addEventListener("click", () => {
