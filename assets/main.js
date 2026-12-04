@@ -1424,9 +1424,34 @@ function songKeyText(s) {
 async function fetchMySongs(userId) {
   const u = await checkinUserCode(userId);
   if (!u) return null;
-  const rows = await gvizRows("song-log",
-    `select F, max(H), max(I), count(A), max(B) where E = '${gvizEsc(u)}' and G = 'req' group by F order by max(B) desc limit 50`);
-  return rows ? rows.map(r => ({ no: r[0], title: r[1] || "", singer: r[2] || "", count: Number(r[3]) || 0 })) : null;
+  const [rows, hides] = await Promise.all([
+    gvizRows("song-log",
+      `select F, max(H), max(I), count(A), max(B) where E = '${gvizEsc(u)}' and G = 'req' group by F order by max(B) desc limit 80`),
+    gvizRows("song-log", `select C where E = '${gvizEsc(u)}' and G = 'cancel'`),
+  ]);
+  if (!rows) return null;
+  // 從「我的歌單」移除：記成 id 為 hide:<編號> 的取消事件；移除之後又點同一首，就會再出現
+  const hiddenAt = Object.assign({}, readLocalHiddenSongs());
+  (hides || []).forEach(r => {
+    try {
+      const e = JSON.parse(r[0]);
+      const m = String(e.id || "").match(/^hide:(\d+)$/);
+      if (m) hiddenAt[m[1]] = Math.max(hiddenAt[m[1]] || 0, Number(e.t) || 0);
+    } catch (err) {}
+  });
+  return rows
+    .map(r => ({ no: r[0], title: r[1] || "", singer: r[2] || "", count: Number(r[3]) || 0, lastAt: Date.parse(r[4]) || 0 }))
+    .filter(x => !(hiddenAt[x.no] && hiddenAt[x.no] >= x.lastAt))
+    .slice(0, 50);
+}
+
+// 本機剛移除、公開表還沒更新到的歌（避免畫面又跳回來）
+function readLocalHiddenSongs() { try { return JSON.parse(localStorage.getItem("songHidden") || "{}"); } catch (e) { return {}; } }
+function hideMySong(activityId, bus, userId, no) {
+  const h = readLocalHiddenSongs();
+  h[no] = Date.now();
+  try { localStorage.setItem("songHidden", JSON.stringify(h)); } catch (e) {}
+  queueSongAction("cancelSong", { activityId, bus, userId, id: `hide:${no}` });
 }
 
 // 大家常點（所有活動累計）
@@ -1440,11 +1465,26 @@ async function fetchPopularSongs() {
 const SONG_OUTBOX_KEY = "songOutbox";
 function readSongOutbox() { try { return JSON.parse(localStorage.getItem(SONG_OUTBOX_KEY) || "[]"); } catch (e) { return []; } }
 function writeSongOutbox(list) { try { localStorage.setItem(SONG_OUTBOX_KEY, JSON.stringify(list)); } catch (e) {} }
+// 防霸麥：同一個人在同一台車，每 30 秒才送出一首；連續點的歌先在手機上排隊，時間到才上傳
+const SONG_GAP_MS = 30000;
+function songGapKey(p) { return `songLastReqAt:${p.activityId}:${p.bus}`; }
 function queueSongAction(action, payload) {
   const list = readSongOutbox();
-  list.push({ key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, action, payload, tries: 0, next: 0 });
+  let notBefore = 0;
+  if (action === "requestSong") {
+    let last = 0;
+    try { last = Number(localStorage.getItem(songGapKey(payload)) || 0); } catch (e) {}
+    notBefore = Math.max(Date.now(), last ? last + SONG_GAP_MS : 0);
+    try { localStorage.setItem(songGapKey(payload), String(notBefore)); } catch (e) {}
+  }
+  list.push({ key: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, action, payload, tries: 0, next: 0, notBefore });
   writeSongOutbox(list);
   flushSongOutbox();
+  return notBefore;
+}
+// 還沒送出的點歌（排隊等 30 秒的）可以直接在手機上取消
+function removeQueuedSong(id) {
+  writeSongOutbox(readSongOutbox().filter(i => !(i.action === "requestSong" && i.payload.id === id)));
 }
 let _songFlushing = false;
 async function flushSongOutbox(onChange) {
@@ -1454,7 +1494,7 @@ async function flushSongOutbox(onChange) {
     const list = readSongOutbox();
     const results = {}; // key → 這一輪處理的結果
     for (const item of list) {
-      if (item.failed || Date.now() < item.next) continue;
+      if (item.failed || Date.now() < item.next || Date.now() < (item.notBefore || 0)) continue;
       try {
         await apiPost(item.action, item.payload);
         item.done = true;
@@ -1464,14 +1504,17 @@ async function flushSongOutbox(onChange) {
         // 第 1 次 1～3 秒、第 2 次 3～6 秒…，加上隨機時間錯開
         item.next = Date.now() + (item.tries * 2000) + Math.random() * 3000;
         // 不是「人太多」這類暫時性錯誤（例如不是點歌人、編號不對），就不再重送
-        if (item.tries >= 8 || /點歌人|編號|狀態不正確|缺少/.test(e.message)) item.failed = true;
+        if (/狀態不正確/.test(e.message) && item.action === "setSongStatus" && item.payload.status === "pending") {
+          // GAS 還是舊版、不認得「退回排隊」：改成「已點歌」，至少回到排隊中
+          item.payload.status = "queued"; item.tries = 0; item.next = 0;
+        } else if (item.tries >= 8 || /點歌人|編號|狀態不正確|缺少/.test(e.message)) item.failed = true;
       }
       results[item.key] = item;
     }
     // 送出過程中可能又有新的點歌加進來：重新讀一次，只移除這一輪送成功的、更新失敗的，不要蓋掉新加的
     const fresh = readSongOutbox().map(i => results[i.key] || i).filter(i => !i.done);
     writeSongOutbox(fresh);
-    if (fresh.some(i => !i.failed && Date.now() >= i.next)) setTimeout(() => flushSongOutbox(onChange), 0);
+    if (fresh.some(i => !i.failed && Date.now() >= i.next && Date.now() >= (i.notBefore || 0))) setTimeout(() => flushSongOutbox(onChange), 0);
     if (onChange) onChange();
   } finally {
     _songFlushing = false;
@@ -1503,7 +1546,8 @@ async function shareSongEntry(activity, bus) {
     body: { type: "box", layout: "vertical", spacing: "sm", contents: [
       { type: "text", text: `🎤 ${bus} 車點歌`, weight: "bold", size: "xl" },
       { type: "text", text: flexText(`${activity.date || ""}｜${activity.title || ""}`, "旅行活動", 80), size: "sm", color: "#888888", wrap: true },
-      { type: "text", text: "按「我要點歌」輸入音圓編號就能點歌；第一個按「我要當點歌人」的人負責幫大家點歌。", size: "xs", color: "#666666", wrap: true, margin: "md" },
+      { type: "text", text: "按「我要點歌」輸入音圓編號就能點歌。", size: "xs", color: "#666666", wrap: true, margin: "md" },
+      { type: "text", text: "點歌人：要去司機旁邊按遙控器幫大家點歌的人，第一個按「我要當點歌人」的人負責。", size: "xs", color: "#999999", wrap: true },
     ] },
     footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
       { type: "button", style: "primary", color: "#17233D", height: "sm",
