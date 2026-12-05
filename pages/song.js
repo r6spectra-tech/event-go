@@ -1,7 +1,9 @@
 /* 頁面：song（車上點歌）
    index.html?page=song&activityId=xxx&bus=B[&dj=1]
    - 乘客：輸入音圓編號（歌名、原唱選填）、升降 Key、女／男 Key，一鍵送出；我的歌單、大家常點可直接點
-   - 點歌人：第一個按「我要當點歌人」的人；可以把每首歌標成 已點歌／目前的歌／已唱畢／沒這首歌
+   - 拿遙控器的人：第一個按「我要拿遙控器」的人；可以把每首歌標成 已輸入／正在唱／唱完了／沒這首歌
+   - 沒人拿遙控器時，點的歌先留在自己手機（尚未排隊），有人拿起遙控器才上傳排隊；
+     遙控器被交出時暫停排隊，「當時排隊首數 × 5 分鐘」內沒人接手，排隊中的歌就清空
    - 管理者：沒帶 bus 時可以選車、分享每台車的點歌入口 flex
    資料都在公開表（song-log／song-dj），用 gviz 讀；送出時先記在手機、背景送 GAS，失敗自動重送。 */
 window.PAGES = window.PAGES || {};
@@ -71,6 +73,7 @@ window.PAGES["song"] = {
       document.getElementById("songTitle").textContent = `🎤 ${bus} 車點歌`;
       document.title = `${bus} 車點歌｜${activity.title}`;
       renderShell();
+      setDjPresent(); // 還不知道有沒有人拿遙控器之前，先當作沒有（點的歌先記著，不會漏）
       await Promise.all([refreshDj(), refreshQueue(), refreshLists()]);
       if (wantDj) await claimDj();
       flushSongOutbox(() => alive() && refreshQueue());
@@ -78,7 +81,7 @@ window.PAGES["song"] = {
       every(3000, () => flushSongOutbox(() => alive() && renderQueue()));
       every(4000, () => { if (undoInfo && undoInfo.expires <= Date.now()) { undoInfo = null; renderQueue(); } });
       every(1000, () => { if (readSongOutbox().some(i => i.notBefore && i.notBefore > Date.now() - 1000)) renderQueue(); }); // 倒數秒數
-      every(150000, () => { if (amDj()) pingGas(); }); // 點歌人開著頁面時讓 GAS 保持熱啟動
+      every(150000, () => { if (amDj()) pingGas(); }); // 拿遙控器的人開著頁面時讓 GAS 保持熱啟動
     }
 
     // ---------- 沒有指定車：選車（管理者可分享每台車的入口） ----------
@@ -158,7 +161,7 @@ window.PAGES["song"] = {
       document.querySelectorAll(".key-g").forEach(b => b.classList.toggle("on", b.dataset.g === keyGender));
     }
 
-    // 點歌人顯示的名字：這台車名單上選過的名字，沒有就用 LINE 名稱
+    // 顯示的名字：這台車名單上選過的名字，沒有就用 LINE 名稱
     function myNick() {
       try {
         const no = JSON.parse(localStorage.getItem(`rosterNumberCache:${activityId}:${bus}`) || "null");
@@ -237,7 +240,9 @@ window.PAGES["song"] = {
       rememberMine(payload);
       ["fNo", "fTitle", "fSinger"].forEach(id => { document.getElementById(id).value = ""; });
       keyShift = 0; keyGender = ""; renderKey();
-      document.getElementById("sendMsg").textContent = `已排入點歌清單：${no}${payload.title ? " " + payload.title : ""}${waitText(notBefore)}`;
+      document.getElementById("sendMsg").textContent = dj
+        ? `已排入點歌清單：${no}${payload.title ? " " + payload.title : ""}${waitText(notBefore)}`
+        : `已記下：${no}${payload.title ? " " + payload.title : ""}。目前沒人拿遙控器，有人拿起來後才會開始排隊`;
       renderQueue(); renderLists();
       setTimeout(() => alive() && flushSongOutbox(() => alive() && refreshQueue()), 50);
     }
@@ -280,23 +285,31 @@ window.PAGES["song"] = {
       }));
     }
 
-    // ---------- 點歌人 ----------
+    // ---------- 遙控器 ----------
     const amDj = () => !!(dj && myCode && dj.u === myCode);
-    async function refreshDj() { try { dj = await fetchSongDj(activityId, bus); } catch (e) {} renderDj(); renderQueue(); }
+    // 告訴送出暫存：這台車現在有沒有人拿遙控器（沒有就先不上傳點歌）
+    const setDjPresent = () => { window.SONG_DJ_PRESENT = window.SONG_DJ_PRESENT || {}; window.SONG_DJ_PRESENT[`${activityId}:${bus}`] = !!dj; };
+    async function refreshDj() {
+      const had = !!dj;
+      try { dj = await fetchSongDj(activityId, bus); } catch (e) {}
+      setDjPresent();
+      if (!had && dj) flushSongOutbox(() => alive() && refreshQueue()); // 有人拿起遙控器：先前記著的歌開始上傳
+      renderDj(); renderQueue();
+    }
     function renderDj(msg) {
       const box = document.getElementById("djCard");
       if (!box) return;
       let html;
       if (amDj()) {
-        html = `🎧 <strong>你是點歌人</strong>，請依清單幫大家點歌並更新狀態。
-          <button type="button" class="btn btn-ghost btn-block" id="releaseDj" style="margin-top:8px;">退出點歌人</button>`;
+        html = `🎛️ <strong>你正拿遙控器</strong>，請依清單幫大家輸入歌曲並更新狀態。
+          <button type="button" class="btn btn-ghost btn-block" id="releaseDj" style="margin-top:8px;">交出遙控器</button>`;
       } else if (dj) {
-        html = `🎧 目前的點歌人：<strong>${esc(dj.nick || "（未命名）")}</strong>`;
-        if (isMgr) html += `<button type="button" class="btn btn-ghost btn-block" id="releaseDj" style="margin-top:8px;">（管理者）解除這位點歌人</button>`;
+        html = `🎛️ 目前拿遙控器的是：<strong>${esc(dj.nick || "（未命名）")}</strong>`;
+        if (isMgr) html += `<button type="button" class="btn btn-ghost btn-block" id="releaseDj" style="margin-top:8px;">（管理者）收回遙控器</button>`;
       } else {
-        html = `🎧 目前沒有點歌人
-          <button type="button" class="btn btn-ghost btn-block" id="claimDj" style="margin-top:8px;">我要當點歌人</button>
-          <p class="text-small" style="margin:6px 0 0; color:#888;">點歌人是要去司機旁邊按遙控器幫大家點歌的人</p>`;
+        html = `🎛️ 目前沒有人拿遙控器
+          <button type="button" class="btn btn-ghost btn-block" id="claimDj" style="margin-top:8px;">我要拿遙控器</button>
+          <p class="text-small" style="margin:6px 0 0; color:#888;">拿遙控器的人：坐司機旁邊，用遙控器幫大家輸入歌曲</p>`;
       }
       box.innerHTML = (msg ? `<p style="margin:0 0 8px; color:var(--stamp); font-weight:700;">${msg}</p>` : "") + html;
       const c = document.getElementById("claimDj"); if (c) c.addEventListener("click", claimDj);
@@ -308,24 +321,30 @@ window.PAGES["song"] = {
         const res = await apiClaimSongDj({ activityId, bus, userId: profile.userId, displayName: profile.displayName, nick: myNick() });
         if (res.status === "occupied") {
           await refreshDj();
-          renderDj(`目前 ${esc(res.dj && res.dj.nick || "其他人")} 是點歌人，請他先退出，你才能接手`);
+          renderDj(`目前是 ${esc(res.dj && res.dj.nick || "其他人")} 拿著遙控器，請他先交出，你才能接手`);
           return;
         }
         dj = { u: myCode, nick: res.dj && res.dj.nick, since: res.dj && res.dj.since };
+        setDjPresent();
         try { localStorage.removeItem("pub:song-dj"); } catch (e) {}
-        renderDj(res.status === "already" ? "你已經是點歌人" : "你現在是點歌人了");
+        renderDj(res.status === "already" ? "你已經拿著遙控器了" : "你拿到遙控器了，開始排隊！");
+        flushSongOutbox(() => alive() && refreshQueue());
         renderQueue();
         pingGas();
       } catch (e) { renderDj("沒有成功：" + esc(e.message)); }
     }
     async function releaseDj() {
       const mine = amDj();
-      if (!confirm(mine ? "確定要退出點歌人嗎？退出後其他人才能接手。" : "確定要解除目前的點歌人嗎？")) return;
+      const n = deriveSongQueue(baseEvents()).filter(x => x.status === "pending" || x.status === "queued").length;
+      const warn = n ? `\n\n交出後暫停排隊；目前排隊的 ${n} 首，如果 ${n * SONG_CLEAR_MINUTES_PER_SONG} 分鐘內沒人接手就會清空。` : "";
+      if (!confirm((mine ? "確定要交出遙控器嗎？" : "確定要收回遙控器嗎？") + warn)) return;
       try {
         await apiReleaseSongDj({ activityId, bus, userId: profile.userId });
         dj = null;
+        setDjPresent();
         try { localStorage.removeItem("pub:song-dj"); } catch (e) {}
-        renderDj(mine ? "你已退出點歌人" : "已解除點歌人");
+        renderDj(mine ? "你已交出遙控器" : "已收回遙控器");
+        refreshQueue();
         renderQueue();
       } catch (e) { renderDj("沒有成功：" + esc(e.message)); }
     }
@@ -381,28 +400,30 @@ window.PAGES["song"] = {
       // 還在手機上等著送出的點歌，也先顯示在清單裡
       const outbox = readSongOutbox().filter(i => i.action === "requestSong" && i.payload.activityId === activityId && i.payload.bus === bus && !known.has(i.payload.id));
       const sending = outbox.map(i => Object.assign({}, i.payload, { u: myCode,
-        status: i.failed ? "failed" : (i.notBefore && i.notBefore > Date.now() ? "waiting" : "sending"),
+        status: i.failed ? "failed" : !dj ? "held" : (i.notBefore && i.notBefore > Date.now() ? "waiting" : "sending"),
         waitSec: Math.ceil(((i.notBefore || 0) - Date.now()) / 1000), t: Date.now(), _outbox: i }));
 
       const canControl = amDj() || isMgr;
       const now = list.filter(x => x.status === "playing");
       const waiting = list.filter(x => x.status === "pending" || x.status === "queued").concat(sending);
-      const finished = list.filter(x => ["done", "missing", "cancelled"].includes(x.status)).sort((a, b) => Number(b.statusT) - Number(a.statusT));
+      const finished = list.filter(x => ["done", "missing", "cancelled", "cleared"].includes(x.status)).sort((a, b) => Number(b.statusT) - Number(a.statusT));
       const item = (x, i) => {
         const key = songKeyText(x);
         const badge = x.status === "sending" ? "送出中…" : x.status === "failed" ? "送出失敗"
-          : x.status === "waiting" ? `⏳ ${x.waitSec} 秒後送出` : SONG_STATUS_LABEL[x.status];
+          : x.status === "held" ? "尚未排隊" : x.status === "waiting" ? `⏳ ${x.waitSec} 秒後送出` : SONG_STATUS_LABEL[x.status];
         const mine = x.u === myCode;
         let actions = "";
-        if (canControl && !["sending", "failed", "waiting"].includes(x.status) && x.status !== "cancelled") {
+        if (canControl && !["sending", "failed", "waiting", "held", "cancelled", "cleared"].includes(x.status)) {
           actions = `<div class="song-actions">
-            ${[["queued", "已點歌"], ["playing", "目前的歌"], ["done", "已唱畢"], ["missing", "沒這首歌"]].map(([st, label]) =>
+            ${[["queued", "已輸入"], ["playing", "正在唱"], ["done", "唱完了"], ["missing", "沒這首歌"]].map(([st, label]) =>
               `<button type="button" class="btn ${x.status === st ? "btn-primary" : "btn-ghost"} st-btn" data-id="${esc(x.id)}" data-st="${st}">${label}</button>`).join("")}
             ${["playing", "done", "missing", "queued"].includes(x.status)
               ? `<button type="button" class="btn btn-ghost st-btn" data-id="${esc(x.id)}" data-st="pending">↩ 退回排隊</button>` : ""}
           </div>`;
         }
         if (mine && x.status === "pending") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost cancel-btn" data-id="${esc(x.id)}">取消我點的這首</button></div>`;
+        if (x.status === "held") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost unqueue-btn" data-id="${esc(x.id)}">取消（還沒排隊）</button></div>`;
+        if (mine && x.status === "cleared") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost again-btn" data-id="${esc(x.id)}">🔁 重新點</button></div>`;
         if (x.status === "waiting") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost unqueue-btn" data-id="${esc(x.id)}">取消（還沒送出）</button></div>`;
         if (x.status === "failed") actions += `<div class="song-actions"><button type="button" class="btn btn-ghost retry-btn" data-id="${esc(x.id)}">重新送出</button></div>`;
         return `
@@ -419,8 +440,17 @@ window.PAGES["song"] = {
           剛剛：${esc(undoInfo.label)}
           <button type="button" class="btn btn-ghost btn-block" id="undoBtn" style="margin-top:6px;">↩️ 按錯了，復原</button>
         </div>` : "";
-      const html = undoBar + `
-        ${now.length ? `<div class="song-card song-now" style="margin:0 0 10px;">🎤 目前的歌${now.map(x => item(x)).join("")}</div>` : ""}
+      // 遙控器狀態提示
+      const p = list.meta && list.meta.paused;
+      const hm = t => { const d = new Date(t); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+      const remoteBar = dj ? "" : p
+        ? `<div style="background:#fff3e0; border-radius:10px; padding:10px; margin-bottom:10px; font-size:.85rem;">
+            🎛️ <strong>遙控器被交出了，暫停排隊</strong><br>
+            排隊中的 ${p.count} 首，如果到 ${hm(p.clearAt)}（約 ${Math.max(1, Math.ceil((p.clearAt - Date.now()) / 60000))} 分鐘後）還沒人拿起遙控器就會清空。</div>`
+        : `<div style="background:#f3f4f6; border-radius:10px; padding:10px; margin-bottom:10px; font-size:.85rem;">
+            🎛️ <strong>目前沒有人拿遙控器</strong><br>大家點的歌會先記在自己手機，有人拿起遙控器後才開始排隊。</div>`;
+      const html = remoteBar + undoBar + `
+        ${now.length ? `<div class="song-card song-now" style="margin:0 0 10px;">🎤 正在唱${now.map(x => item(x)).join("")}</div>` : ""}
         <div><strong>排隊中（${waiting.length}）</strong></div>
         ${waiting.length ? waiting.map((x, i) => item(x, i)).join("") : `<div class="text-small" style="padding:8px 0;">目前沒有排隊的歌</div>`}
         ${finished.length ? `<details id="finishedBox" style="margin-top:10px;"${finishedOpen ? " open" : ""}><summary class="text-small">已結束（${finished.length}）</summary>${finished.slice(0, 30).map(x => item(x)).join("")}</details>` : ""}`;
@@ -434,7 +464,7 @@ window.PAGES["song"] = {
       box.querySelectorAll(".st-btn").forEach(b => b.addEventListener("click", () => {
         if (b.classList.contains("btn-primary")) return; // 已經是這個狀態
         const actions = [{ id: b.dataset.id, status: b.dataset.st }];
-        // 「已唱畢」：如果這首是目前的歌（或現在沒有在唱的歌），自動把排隊第 1 首換成目前的歌
+        // 「唱完了」：如果這首是正在唱的歌（或現在沒有在唱的歌），自動把排隊第 1 首換成正在唱
         if (b.dataset.st === "done") {
           const target = list.find(x => x.id === b.dataset.id);
           const nextSong = waiting.find(x => (x.status === "pending" || x.status === "queued") && x.id !== b.dataset.id);
@@ -446,6 +476,16 @@ window.PAGES["song"] = {
         if (!confirm("確定要取消這首嗎？")) return;
         queueSongAction("cancelSong", { activityId, bus, userId: profile.userId, id: b.dataset.id });
         events = events.concat([{ type: "cancel", id: b.dataset.id, u: myCode, t: Date.now() }]);
+        renderQueue();
+      }));
+      box.querySelectorAll(".again-btn").forEach(b => b.addEventListener("click", () => {
+        const x = list.find(y => y.id === b.dataset.id);
+        if (!x) return;
+        const prevKey = keyShift, prevG = keyGender;
+        keyShift = Number(x.keyShift) || 0; keyGender = x.keyGender || "";
+        queueOne({ no: x.no, title: x.title, singer: x.singer });
+        keyShift = prevKey; keyGender = prevG;
+        document.getElementById("sendMsg").textContent = `已重新點：${x.no}${x.title ? " " + x.title : ""}`;
         renderQueue();
       }));
       box.querySelectorAll(".unqueue-btn").forEach(b => b.addEventListener("click", () => {
