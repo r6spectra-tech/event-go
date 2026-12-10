@@ -965,7 +965,7 @@ async function adminSyncActivitiesFile(requestedBy) {
 // 會讓 GAS 重讀 Sheet、整份重寫公開試算表與 GitHub 備援快照，失敗時直接顯示原因。
 const SYNC_ALL_LABEL = "🔄 立即同步所有活動";
 async function syncAllActivitiesFromMenu(btn) {
-  if (!confirm("把 Sheet 上所有活動重新發布到公開表（含 GitHub 備援）。\n\n平常不用按；直接改過 Sheet 想馬上生效，或懷疑資料沒同步時再用。\n\n要繼續嗎？")) return;
+  if (!confirm("把 Sheet 上所有活動與報到調查重新發布到公開表。\n\n平常不用按；直接改過 Sheet 想馬上生效，或懷疑資料沒同步時再用。\n\n要繼續嗎？")) return;
   const profile = await getCurrentProfileIfAvailable();
   if (!profile) { alert("請先用 LINE 登入"); return; }
   btn.disabled = true;
@@ -979,6 +979,8 @@ async function syncAllActivitiesFromMenu(btn) {
       });
     } catch (e) {}
     alert(`同步完成${res && res.count != null ? `：公開表共 ${res.count} 筆未過期活動` : ""}` +
+      (res && res.rounds != null ? `、${res.rounds} 次報到調查` : "") +
+      (res && res.removedLog ? `（移除 ${res.removedLog} 筆已刪除報到的紀錄）` : "") +
       (res && res.githubWarning ? `\n\n⚠️ ${res.githubWarning}（不影響前端顯示）` : ""));
   } catch (e) {
     alert("同步失敗：" + e.message);
@@ -1053,8 +1055,21 @@ async function sharePaymentNotice(activity) {
 /* ============================================================
    上車（出發）報到
    ============================================================ */
-async function apiCreateCheckinRound(activityId, checkinType, busCount, busLabelStyle, startTime, staggerMinutes, earlyMinutes, afterMinutes, expectedCounts, requestedBy) {
-  return apiPost("createCheckinRound", { activityId, checkinType, busCount, busLabelStyle, startTime, staggerMinutes, earlyMinutes, afterMinutes, expectedCounts, requestedBy });
+async function apiCreateCheckinRound(activityId, checkinType, busCount, busLabelStyle, startTime, staggerMinutes, earlyMinutes, afterMinutes, expectedCounts, requestedBy, publicStatus) {
+  return apiPost("createCheckinRound", { activityId, checkinType, busCount, busLabelStyle, startTime, staggerMinutes, earlyMinutes, afterMinutes, expectedCounts, requestedBy, publicStatus: !!publicStatus });
+}
+
+// 「登記情形」是否開放所有人看（公開表 checkin-settings）
+async function fetchCheckinPublic(activityId, roundNumber) {
+  const all = await fetchPublicJson("checkin-settings");
+  const v = all && all[`${activityId}:${roundNumber}`];
+  return !!(v && v.publicStatus);
+}
+async function apiSetCheckinPublic(requestedBy, activityId, roundNumber, publicStatus) {
+  const res = await apiPost("setCheckinPublic", { requestedBy, activityId, roundNumber, publicStatus });
+  try { localStorage.removeItem("pub:checkin-settings"); } catch (e) {}
+  getPublicVersions(true);
+  return res;
 }
 
 async function apiGetCheckinRound(activityId, roundNumber) {
@@ -1156,6 +1171,20 @@ async function loadCheckinLogVersioned(activityId) {
   if (entries === null) return null;
   if (v != null) { try { localStorage.setItem(cacheKey, JSON.stringify({ v, entries })); } catch (e) {} }
   return { entries, version: v, fromCache: false };
+}
+
+// 報到次數可能被重複使用（主表刪掉舊的第 2 次，又建立新的第 2 次）：
+// 只算「這次報到建立之後」的紀錄。沒有建立時間的舊資料，用開始時間往前 12 小時當分界。
+function roundCutoff(round) {
+  if (!round) return 0;
+  const c = Date.parse(round.createdAt || "");
+  if (!isNaN(c)) return c - 60000;
+  const s = Date.parse(round.startTime || "");
+  return isNaN(s) ? 0 : s - 12 * 3600000;
+}
+function filterRoundEntries(entries, round, roundNumber) {
+  const cut = roundCutoff(round);
+  return (entries || []).filter(e => String(e.round) !== String(roundNumber) || Number(e.t) >= cut);
 }
 
 function fmtCheckinLogTime(t) {
@@ -1328,7 +1357,8 @@ function checkRosterProblems(buses) {
    車上點歌（公開表 song-log / song-dj）
    ------------------------------------------------------------ */
 const SONG_LOOKUP_URL = "https://song.corp.com.tw/songs.aspx?company=" + encodeURIComponent("音圓") + "&lang=" + encodeURIComponent("國");
-const SONG_STATUS_LABEL = { pending: "待點", queued: "已點歌", playing: "目前的歌", done: "已唱畢", missing: "沒這首歌", cancelled: "已取消" };
+const SONG_STATUS_LABEL = { pending: "排隊中", queued: "已輸入", playing: "正在唱", done: "唱完了", missing: "沒這首歌", cancelled: "已取消", cleared: "已清空" };
+const SONG_CLEAR_MINUTES_PER_SONG = 5; // 遙控器交出後：排隊首數 × 5 分鐘沒人接手就清空
 
 function gvizUrl(tab, tq) {
   return `https://docs.google.com/spreadsheets/d/${CONFIG.PUBLIC_SHEET_ID}/gviz/tq?tqx=out:json&headers=1` +
@@ -1363,11 +1393,31 @@ async function loadSongLogVersioned(activityId, bus) {
 }
 
 // 事件 → 排隊清單。同一首（同 id）只算第一次；取消只有點歌本人有效；
-// 「目前的歌」只會有一首，換下一首時上一首自動變成已唱畢
-function deriveSongQueue(events) {
+// 「正在唱」只會有一首，換下一首時上一首自動變成唱完了。
+// 遙控器（type: "dj"）：交出時記下當時排隊中的首數 N，N × 5 分鐘內沒人再拿起遙控器，
+// 那些還在排隊（排隊中／已輸入）的歌就變成「已清空」。正在唱的那首不受影響。
+// 回傳的陣列多一個 meta：{ paused: { since, count, clearAt } }（目前暫停中、還沒清空時）
+function deriveSongQueue(events, now) {
+  now = now || Date.now();
   const list = [], byId = {};
+  let release = null; // { t, count }
+  let lastDj = null;   // 最後一次拿起／交出遙控器
+  const waitingNow = () => list.filter(x => x.status === "pending" || x.status === "queued");
+  const applyClearIfDue = (t) => {
+    if (!release) return;
+    const clearAt = release.t + release.count * SONG_CLEAR_MINUTES_PER_SONG * 60000;
+    if (t >= clearAt) {
+      list.forEach(x => { if ((x.status === "pending" || x.status === "queued") && Number(x.t) <= release.t) { x.status = "cleared"; x.statusT = clearAt; } });
+      release = null;
+    }
+  };
   [...events].sort((a, b) => Number(a.t) - Number(b.t)).forEach(e => {
-    if (e.type === "req") {
+    applyClearIfDue(Number(e.t));
+    if (e.type === "dj") {
+      lastDj = { act: e.act, t: Number(e.t) };
+      if (e.act === "release") release = { t: Number(e.t), count: waitingNow().length };
+      else if (e.act === "claim") release = null;
+    } else if (e.type === "req") {
       if (byId[e.id]) return;
       byId[e.id] = Object.assign({}, e, { status: "pending", statusT: e.t });
       list.push(byId[e.id]);
@@ -1381,6 +1431,10 @@ function deriveSongQueue(events) {
       r.status = e.status; r.statusT = e.t;
     }
   });
+  applyClearIfDue(now);
+  list.meta = { lastDj: lastDj };
+  if (release) list.meta.paused = { since: release.t, count: release.count,
+    clearAt: release.t + release.count * SONG_CLEAR_MINUTES_PER_SONG * 60000 };
   return list;
 }
 
@@ -1418,6 +1472,54 @@ function songKeyText(s) {
   if (Number(s.keyShift)) parts.push(`${Number(s.keyShift) > 0 ? "升" : "降"} ${Math.abs(Number(s.keyShift))} Key`);
   if (s.keyGender) parts.push(`${s.keyGender} Key`);
   return parts.join("、");
+}
+
+/* ------------------------------------------------------------
+   歌曲資料（公開表 songs 分頁，管理者手動維護：A 編號、B 歌名、C 原唱，第 1 列是標題）
+   點歌時沒填歌名／原唱，就用這裡的資料補上；輸入編號時也會自動帶入。
+   每個編號查過就記在手機 6 小時，不會一直重複查。
+   ------------------------------------------------------------ */
+const SONG_CATALOG_TTL_MS = 6 * 3600 * 1000;
+const _songCatalogMem = {};
+function readSongCatalogCache() { try { return JSON.parse(localStorage.getItem("songCatalog") || "{}"); } catch (e) { return {}; } }
+async function lookupSongCatalog(numbers) {
+  const want = Array.from(new Set((numbers || []).map(n => String(n || "").trim()).filter(n => /^\d{1,10}$/.test(n))));
+  const cache = readSongCatalogCache();
+  const out = {}, missing = [];
+  want.forEach(n => {
+    const c = _songCatalogMem[n] || cache[n];
+    if (c && Date.now() - c.at < SONG_CATALOG_TTL_MS) out[n] = c;
+    else missing.push(n);
+  });
+  for (let i = 0; i < missing.length; i += 40) {
+    const chunk = missing.slice(i, i + 40);
+    // 編號欄是純文字用 matches；被 Sheets 當成數字時改用數字比對
+    let rows = await gvizRows("songs", `select A, B, C where A matches '${chunk.join("|")}'`);
+    if (!rows) rows = await gvizRows("songs", `select A, B, C where ${chunk.map(n => `A = ${Number(n)}`).join(" or ")}`);
+    if (!rows) break; // 還沒建立 songs 分頁或讀不到：就不補
+    const found = {};
+    rows.forEach(r => { if (r[0] != null) found[String(r[0]).replace(/\.0$/, "")] = { title: r[1] || "", singer: r[2] || "" }; });
+    chunk.forEach(n => {
+      const v = Object.assign({ title: "", singer: "" }, found[n] || {}, { at: Date.now() });
+      _songCatalogMem[n] = v; cache[n] = v; out[n] = v;
+    });
+  }
+  try { localStorage.setItem("songCatalog", JSON.stringify(cache)); } catch (e) {}
+  return out;
+}
+// 把清單裡沒有歌名／原唱的歌，用歌曲資料補上（原本有填的不動）
+async function fillSongInfo(list) {
+  const need = (list || []).filter(x => x && (!x.title || !x.singer)).map(x => x.no);
+  if (!need.length) return false;
+  const cat = await lookupSongCatalog(need);
+  let changed = false;
+  list.forEach(x => {
+    const c = x && cat[String(x.no)];
+    if (!c) return;
+    if (!x.title && c.title) { x.title = c.title; changed = true; }
+    if (!x.singer && c.singer) { x.singer = c.singer; changed = true; }
+  });
+  return changed;
 }
 
 // 我點過的歌（所有活動），最近點的在前面：[{ no, title, singer, count }]
@@ -1494,10 +1596,11 @@ async function flushSongOutbox(onChange) {
     const list = readSongOutbox();
     const results = {}; // key → 這一輪處理的結果
     for (const item of list) {
-      if (item.failed || Date.now() < item.next || Date.now() < (item.notBefore || 0)) continue;
+      if (item.failed || Date.now() < item.next || Date.now() < (item.notBefore || 0)) { results[item.key] = item; continue; }
       try {
         await apiPost(item.action, item.payload);
         item.done = true;
+        if (item.action === "requestSong") { try { localStorage.setItem(songGapKey(item.payload) + ":sent", String(Date.now())); } catch (e) {} }
       } catch (e) {
         item.tries++;
         item.lastError = e.message;
@@ -1507,7 +1610,7 @@ async function flushSongOutbox(onChange) {
         if (/狀態不正確/.test(e.message) && item.action === "setSongStatus" && item.payload.status === "pending") {
           // GAS 還是舊版、不認得「退回排隊」：改成「已點歌」，至少回到排隊中
           item.payload.status = "queued"; item.tries = 0; item.next = 0;
-        } else if (item.tries >= 8 || /點歌人|編號|狀態不正確|缺少/.test(e.message)) item.failed = true;
+        } else if (item.tries >= 8 || /點歌人|遙控器|編號|狀態不正確|缺少/.test(e.message)) item.failed = true;
       }
       results[item.key] = item;
     }
@@ -1547,13 +1650,16 @@ async function shareSongEntry(activity, bus) {
       { type: "text", text: `🎤 ${bus} 車點歌`, weight: "bold", size: "xl" },
       { type: "text", text: flexText(`${activity.date || ""}｜${activity.title || ""}`, "旅行活動", 80), size: "sm", color: "#888888", wrap: true },
       { type: "text", text: "按「我要點歌」輸入音圓編號就能點歌。", size: "xs", color: "#666666", wrap: true, margin: "md" },
-      { type: "text", text: "點歌人：要去司機旁邊按遙控器幫大家點歌的人，第一個按「我要當點歌人」的人負責。", size: "xs", color: "#999999", wrap: true },
+      { type: "text", text: "拿遙控器的人：坐司機旁邊，用遙控器幫大家輸入歌曲。沒人拿遙控器時可以先點，有人拿起來就開始排隊。", size: "xs", color: "#999999", wrap: true },
     ] },
     footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "🎵 我要點歌", uri: songPageUrl(activity.id, bus, false) } },
       { type: "button", style: "secondary", height: "sm",
-        action: { type: "uri", label: "🎧 我要當點歌人", uri: songPageUrl(activity.id, bus, true) } },
+        action: { type: "uri", label: "📄 活動詳情",
+          uri: `https://liff.line.me/${RUNTIME.liffId}/index.html?page=detail&id=${encodeURIComponent(activity.id)}` } },
+      { type: "button", style: "secondary", height: "sm",
+        action: { type: "uri", label: "🎛️ 我要拿遙控器", uri: songPageUrl(activity.id, bus, true) } },
     ] },
   };
   try {
@@ -1658,15 +1764,23 @@ function addMinutesToTimeStr(hhmm, minutes) {
 
 // 把 ISO 日期時間字串格式化成適合顯示的 "M/D HH:MM"（帶日期，避免「只顯示時間」在跨日
 // 報到時看起來語意不清楚——這也是這次修正日期歧義 bug 之後，順便讓顯示更明確的地方）
+// 分鐘數防呆：試算表欄位被設成日期格式時，5 會被讀成 1900/1/4 這種日期，轉成數字變成天文數字，
+// 算出來的時間超出 JavaScript 可表示的範圍（Invalid Date），Safari 一格式化就整頁出錯。
+// 不合理的值（不是數字、負數、超過 600 分鐘）一律當 0。
+function safeMinutes(v) {
+  const n = Number(v);
+  return isFinite(n) && n >= 0 && n <= 600 ? n : 0;
+}
+
 function fmtCheckinDateTime(iso) {
   if (!iso) return "";
-  const d = new Date(iso);
+  const d = iso instanceof Date ? iso : new Date(iso);
   if (isNaN(d)) return "";
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
 function buildCheckinBubble(activity, round, busLabel, busIndex) {
-  const stagger = Number(round.staggerMinutes) || 0;
+  const stagger = safeMinutes(round.staggerMinutes);
   let busStartIso = round.startTime;
   if (stagger > 0 && round.startTime) {
     const shifted = new Date(new Date(round.startTime).getTime() + busIndex * stagger * 60000);
