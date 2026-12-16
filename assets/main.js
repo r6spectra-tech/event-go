@@ -7,7 +7,7 @@
    目前有引用的檔案：index.html／detail.html／confirm.html／me.html／share.html／
    admin/edit-activity.html／admin/managers.html／admin/new-activity.html／
    admin/visit-log.html／admin/waitlist.html（共 10 個） */
-const ASSETS_VERSION = "20261216-35";
+const ASSETS_VERSION = "20261216-38";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -156,7 +156,7 @@ async function fetchPublicActivitiesRaw() {
 // 讀公開試算表的「key, updatedAt, json」格式分頁（取代原本 GitHub 上的 data/*.json），
 // 回傳 { key: 值 }，格式跟原本的 JSON 檔一樣。讀不到、分頁不存在或是空的都回傳 null，
 // 讓呼叫端退回 GAS（不會把「讀不到」誤判成「沒有資料」）。
-const GVIZ_TABS = ["_versions", "song-dj", "checkin-settings", "checkin-rounds", "checkin-status", "first-bus-config", "rosters"];
+const GVIZ_TABS = ["_versions", "song-dj"]; // 第二期報到/名單已搬 /api，公開表只剩點歌
 async function fetchPublicJsonRaw(tab) {
   // 第一期已搬走的分類（managers/id-map/name-map/payment-status/registration-status/
   // waitlist-status）不再讀公開表，回 null 讓呼叫端走 /api
@@ -233,7 +233,8 @@ async function versionedPublicFetch(tab, loader) {
 }
 
 async function fetchPublicActivities() {
-  return versionedPublicFetch("activities", fetchPublicActivitiesRaw);
+  // 活動列表已搬到 /api（edge 快取 s-maxage=60），不再讀公開表 _versions 版本
+  return fetchPublicActivitiesRaw();
 }
 async function fetchPublicJson(tab) {
   return versionedPublicFetch(tab, () => fetchPublicJsonRaw(tab));
@@ -674,6 +675,59 @@ function copyLink(url) {
   );
 }
 
+// admin 新增/修改活動存檔成功後跳「已完成」提示，附活動連結與活動列表連結
+// （皆 LIFF 連結，與分享連結同格式），連結可點、可複製。
+function showActivityDoneModal(activityId, title) {
+  document.getElementById("activityDoneModal")?.remove();
+  const detail = detailUrl({ id: activityId });
+  const list = `https://liff.line.me/${RUNTIME.liffId}`;
+  const overlay = document.createElement("div");
+  overlay.id = "activityDoneModal";
+  overlay.className = "modal-overlay";
+  const card = document.createElement("div");
+  card.className = "modal-card";
+  card.style.position = "relative";
+  card.style.textAlign = "left";
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "modal-close";
+  closeBtn.textContent = "✕";
+  closeBtn.addEventListener("click", () => overlay.remove());
+  const heading = document.createElement("p");
+  heading.className = "big";
+  heading.textContent = "✅ 已完成";
+  const sub = document.createElement("p");
+  sub.className = "join-note";
+  sub.textContent = title ? `「${title}」已儲存。` : "活動已儲存。";
+  card.append(closeBtn, heading, sub);
+  const addLinkRow = (label, url) => {
+    const row = document.createElement("div");
+    row.style.marginTop = "12px";
+    const a = document.createElement("a");
+    a.className = "btn btn-primary btn-block";
+    a.href = url;
+    a.textContent = label;
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn btn-ghost btn-block";
+    copyBtn.style.marginTop = "6px";
+    copyBtn.textContent = `複製${label}`;
+    copyBtn.addEventListener("click", () => {
+      navigator.clipboard?.writeText(url).then(
+        () => { copyBtn.textContent = "已複製 ✓"; },
+        () => prompt("請手動複製連結：", url)
+      );
+    });
+    row.append(a, copyBtn);
+    card.appendChild(row);
+  };
+  addLinkRow("活動連結", detail);
+  addLinkRow("活動列表連結", list);
+  overlay.appendChild(card);
+  overlay.addEventListener("click", e => { if (e.target === overlay) overlay.remove(); });
+  document.body.appendChild(overlay);
+}
+
 /* ============================================================
    候補名單（一般使用者）
    ============================================================ */
@@ -974,6 +1028,12 @@ async function adminUpdateActivity(fields, requestedBy) {
     { method: "PATCH", auth: true, body: rest });
 }
 
+// 刪除活動（連帶刪報名/候補/付款/造訪紀錄，後端回傳各表刪除列數）
+async function adminDeleteActivity(activityId, requestedBy) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}`,
+    { method: "DELETE", auth: true });
+}
+
 async function adminGetWaitlistCount(activityId, requestedBy) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/waitlist-count`, { auth: true });
 }
@@ -1109,63 +1169,60 @@ async function sharePaymentNotice(activity) {
    上車（出發）報到
    ============================================================ */
 async function apiCreateCheckinRound(activityId, checkinType, busCount, busLabelStyle, startTime, staggerMinutes, earlyMinutes, afterMinutes, expectedCounts, requestedBy, publicStatus) {
-  return apiPost("createCheckinRound", { activityId, checkinType, busCount, busLabelStyle, startTime, staggerMinutes, earlyMinutes, afterMinutes, expectedCounts, requestedBy, publicStatus: !!publicStatus });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/checkin-rounds`, { method: "POST", auth: true,
+    body: { checkinType, busCount, busLabelStyle, startTime, staggerMinutes, earlyMinutes, afterMinutes, expectedCounts, publicStatus: !!publicStatus } });
 }
 
 // 「登記情形」是否開放所有人看（公開表 checkin-settings）
 async function fetchCheckinPublic(activityId, roundNumber) {
-  const all = await fetchPublicJson("checkin-settings");
-  const v = all && all[`${activityId}:${roundNumber}`];
-  return !!(v && v.publicStatus);
+  const round = await fetchCheckinRoundFile(activityId, roundNumber);
+  return !!(round && round.publicStatus);
 }
 async function apiSetCheckinPublic(requestedBy, activityId, roundNumber, publicStatus) {
-  const res = await apiPost("setCheckinPublic", { requestedBy, activityId, roundNumber, publicStatus });
-  try { localStorage.removeItem("pub:checkin-settings"); } catch (e) {}
-  getPublicVersions(true);
-  return res;
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/checkin-rounds/${encodeURIComponent(roundNumber)}/public`,
+    { method: "PUT", auth: true, body: { publicStatus } });
 }
 
 async function apiGetCheckinRound(activityId, roundNumber) {
-  return apiGet("checkinRound", { activityId, roundNumber });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/checkin-rounds/${encodeURIComponent(roundNumber)}`);
 }
 
 async function apiGetFirstCheckinBusConfig(activityId) {
-  return apiGet("firstCheckinBusConfig", { activityId });
+  try { return await cfApi(`/api/activities/${encodeURIComponent(activityId)}/first-bus-config`); }
+  catch (e) { if (e.status === 404) return null; throw e; }
 }
 
 // 讀公開試算表上的（原本是 GitHub 上的）「第一次車輛設定」快照（不含個資，純靜態檔案，沒有 GAS 冷啟動）；
 // 讀不到就回傳 null，呼叫端會退回本機快取，再退回打 GAS。
 async function fetchFirstBusConfigFile(activityId) {
-  const all = await fetchPublicJson("first-bus-config");
-  return all ? (all[activityId] || null) : null;
+  try { return await apiGetFirstCheckinBusConfig(activityId); } catch (e) { return null; }
 }
 
 // 讀 GitHub 上「某一輪報到調查」的完整設定快照（不含個資，純靜態檔案，沒有 GAS 冷啟動）；
 // 讀不到就回傳 null，呼叫端會退回打 GAS。這是「本機 → GitHub → GAS」優先順序的第二層，
 // 讓「同一輪但不同車、不同裝置」第一次打開也能秒開，不用侷限在本機快取有沒有存過。
 async function fetchCheckinRoundFile(activityId, roundNumber) {
-  const all = await fetchPublicJson("checkin-rounds");
-  return all ? (all[`${activityId}:${roundNumber}`] || null) : null;
+  try { return await apiGetCheckinRound(activityId, roundNumber); } catch (e) { return null; }
 }
 
 async function apiGetCheckinStatus(requestedBy, activityId, roundNumber) {
-  return apiGet("checkinStatus", { requestedBy, activityId, roundNumber });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/checkin-rounds/${encodeURIComponent(roundNumber)}/status`, { auth: true });
 }
 
 async function apiSubmitCheckin(payload) {
-  return apiPost("submitCheckin", payload);
+  return cfApi(`/api/activities/${encodeURIComponent(payload.activityId)}/checkins`, { method: "POST", auth: true, body: payload });
 }
 
 async function apiGetMyCheckin(activityId, roundNumber, userId) {
-  return apiGet("myCheckin", { activityId, roundNumber, userId });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/checkins/me?round=${encodeURIComponent(roundNumber)}`, { auth: true });
 }
 
 async function apiSubmitDelay(payload) {
-  return apiPost("submitDelay", payload);
+  return cfApi(`/api/activities/${encodeURIComponent(payload.activityId)}/delays`, { method: "POST", auth: true, body: payload });
 }
 
 async function apiGetMyRosterNumber(activityId, busLabel, userId) {
-  const res = await apiGet("myRosterNumber", { activityId, busLabel, userId });
+  const res = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/me/roster-number?bus=${encodeURIComponent(busLabel || "")}`, { auth: true });
   return res ? res.rosterNumber : null;
 }
 
@@ -1182,48 +1239,20 @@ async function checkinUserCode(userId) {
 // 查詢 checkin-log；filters 例如 { activityId, round } 或 { activityId, u }。
 // 讀不到回傳 null（呼叫端退回 GAS）；查得到但沒資料回傳 []。
 async function fetchCheckinLog(filters) {
-  if (!CONFIG.PUBLIC_SHEET_ID) return null;
-  const esc = v => String(v).replace(/'/g, "");
-  const where = [];
-  if (filters.activityId) where.push(`D = '${esc(filters.activityId)}'`);
-  if (filters.round) where.push(`A = '${esc(filters.activityId)}:${esc(filters.round)}'`);
-  if (filters.u) where.push(`E = '${esc(filters.u)}'`);
-  const tq = "select C" + (where.length ? " where " + where.join(" and ") : "");
-  const url = `https://docs.google.com/spreadsheets/d/${CONFIG.PUBLIC_SHEET_ID}/gviz/tq` +
-    `?tqx=out:json&headers=1&sheet=checkin-log&tq=${encodeURIComponent(tq)}&_t=${Date.now()}`;
   try {
-    const res = await fetch(url, { cache: "no-store" });
-    if (!res.ok) return null;
-    const data = parseGvizResponse(await res.text());
-    if (data.status === "error" || !data.table) return null;
-    const cols = data.table.cols.map(c => String(c.label || "").trim());
-    if (cols[0] !== "json") return null; // 分頁不存在時 gviz 可能回傳別的分頁
-    return (data.table.rows || []).map(r => {
-      const v = r.c && r.c[0] && r.c[0].v;
-      try { return v ? JSON.parse(v) : null; } catch (e) { return null; }
-    }).filter(Boolean);
+    const qs = filters.u ? `?u=${encodeURIComponent(filters.u)}` : "";
+    return await cfApi(`/api/activities/${encodeURIComponent(filters.activityId)}/checkin-log${qs}`, { auth: true });
   } catch (e) {
     console.warn("讀取 checkin-log 失敗", e);
     return null;
   }
 }
 
-// 管理者頁面用：先看公開表上這個活動報到紀錄的版本號，本機暫存不比較舊就不重新下載。
-// 回傳 { entries, version, fromCache }；公開表讀不到回傳 null
 async function loadCheckinLogVersioned(activityId) {
-  const key = "checkin-log:" + activityId;
-  const versions = await getPublicVersions(true); // 每次都看最新版本表（很小）
-  const cacheKey = "pub:" + key;
-  let cached = null;
-  try { cached = JSON.parse(localStorage.getItem(cacheKey) || "null"); } catch (e) {}
-  const v = versions ? Number(versions[key] || 0) : null;
-  if (v != null && cached && Array.isArray(cached.entries) && Number(cached.v) >= v) {
-    return { entries: cached.entries, version: v, fromCache: true };
-  }
   const entries = await fetchCheckinLog({ activityId });
   if (entries === null) return null;
-  if (v != null) { try { localStorage.setItem(cacheKey, JSON.stringify({ v, entries })); } catch (e) {} }
-  return { entries, version: v, fromCache: false };
+  const version = entries.reduce((m, e) => Math.max(m, Number(e.t) || 0), 0);
+  return { entries, version, fromCache: false };
 }
 
 // 報到次數可能被重複使用（主表刪掉舊的第 2 次，又建立新的第 2 次）：
@@ -1321,22 +1350,14 @@ const ROSTER_AI_PROMPT = "請辨識我上傳的報到名單圖片（可能有好
 
 // 這個活動各車的乘客名單：{ A: { bus, title, leaderNo, passengers: [...] }, B: ... }；讀不到回傳 null
 async function fetchRosters(activityId) {
-  const all = await fetchPublicJson("rosters");
-  if (!all) return null;
-  const out = {};
-  Object.keys(all).forEach(k => {
-    const i = k.indexOf(":");
-    if (k.slice(0, i) === String(activityId)) out[k.slice(i + 1)] = all[k];
-  });
-  return out;
+  try {
+    return await cfApi(`/api/activities/${encodeURIComponent(activityId)}/rosters`, { auth: true });
+  } catch (e) { return null; }
 }
 
 async function apiSaveRoster(requestedBy, requestedByName, activityId, buses) {
-  const res = await apiPost("saveRoster", { requestedBy, requestedByName, activityId, buses });
-  // 存檔後清掉本機的名單暫存與版本表，下一次讀取就會拿到剛存的內容
-  try { localStorage.removeItem("pub:rosters"); } catch (e) {}
-  getPublicVersions(true);
-  return res;
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/rosters`,
+    { method: "PUT", auth: true, body: { buses, displayName: requestedByName } });
 }
 
 // 依項次排序，不搭車的人放最後
@@ -1728,16 +1749,16 @@ function openSongLookup() {
 }
 
 async function apiGetCheckinNames(requestedBy, activityId) {
-  return apiGet("checkinNames", { requestedBy, activityId });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/checkin-names`, { auth: true });
 }
 
 // 讓 GAS 保持熱啟動（報到進行中由管理者頁面定時呼叫；GAS 收到 ping 什麼都不讀直接回傳）
 function pingGas() {
-  fetch(`${CONFIG.API_BASE}?action=ping&_t=${Date.now()}`, { cache: "no-store" }).catch(() => {});
+  // 報到已搬 Cloudflare，不需再暖 GAS；保留函式相容舊頁面呼叫
 }
 
 async function apiGetMissingRoster(requestedBy, activityId, roundNumber) {
-  return apiGet("missingRoster", { requestedBy, activityId, roundNumber });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/checkin-rounds/${encodeURIComponent(roundNumber)}/missing`, { auth: true });
 }
 
 // 用文字訊息（不是 flex）透過 LINE 的好友/群組選擇器傳送出去，讓管理者可以指定
@@ -1757,8 +1778,7 @@ async function shareTextToTarget(text) {
 // 讀公開試算表上的（原本是 GitHub 上的）登記情形快照（data/checkin-status.json），純靜態檔案、沒有 GAS 冷啟動，
 // 給「登記情形」頁面第一次載入時秒開用；讀不到就回傳 null，呼叫端會退回打 GAS。
 async function fetchCheckinStatusFile(activityId, roundNumber) {
-  const all = await fetchPublicJson("checkin-status");
-  return all ? (all[`${activityId}:${roundNumber}`] || null) : null;
+  return null; // 登記情形改直接讀 /api checkin-log，不再讀公開表快照
 }
 
 // 讀公開試算表上的（原本是 GitHub 上的）支付登記快照（純靜態檔案，沒有 GAS 冷啟動），給「匯款通知管理」頁面
