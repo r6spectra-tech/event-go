@@ -32,8 +32,8 @@ window.PAGES["detail"] = {
         if(myStatus.joined){
           return `
           <p class="join-note">您已經參加這個活動了！</p>
-          ${a.groupUrl
-            ? `<a class="btn btn-teal btn-block" href="${a.groupUrl}" target="_blank" rel="noopener">加入揪團群組 →</a>`
+          ${(myStatus.groupUrl || a.groupUrl)
+            ? `<a class="btn btn-teal btn-block" href="${myStatus.groupUrl || a.groupUrl}" target="_blank" rel="noopener">加入揪團群組 →</a>`
             : `<p class="join-note">主辦人尚未提供群組連結，請透過主辦人 LINE 聯繫。</p>`}`;
         }
         return `
@@ -47,11 +47,12 @@ window.PAGES["detail"] = {
       if(myStatus.waitlistStatus === "waiting" || myStatus.waitlistStatus === "notified"){
         return `<p class="join-note">您已經在候補名單中，請耐心等候 LINE 通知（記得先加官方帳號好友，不然收不到通知）。</p>`;
       }
-      if(myStatus.waitlistStatus === "expired"){
-        return `<p class="join-note">您先前收到的候補通知已逾期，如果還想候補請直接聯繫主辦人。</p>`;
-      }
-      if(myStatus.waitlistStatus === "cancelled"){
-        return `<p class="join-note">您先前已選擇不加入這個活動的候補。如果想更改決定，請直接聯繫主辦人。</p>`;
+      if(myStatus.waitlistStatus === "expired" || myStatus.waitlistStatus === "cancelled"){
+        const why = myStatus.waitlistStatus === "expired"
+          ? "您先前收到的候補通知已逾期。" : "您先前已選擇不加入這個活動的候補。";
+        return `<p class="join-note">${why}如果還想參加，可以重新加入候補名單排隊。</p>
+        <button class="btn btn-stamp btn-block" id="waitlistBtn" style="margin-top:10px;">重新加入候補名單</button>
+        <p class="join-note" id="waitlistStatus"></p>`;
       }
       return `
         <p class="join-note">此活動人數已滿（${a.joined}/${a.capacity}），可加入候補名單排隊。有名額釋出時，
@@ -145,10 +146,28 @@ window.PAGES["detail"] = {
       document.getElementById("openRsvpBtn").addEventListener("click", ()=> openRsvpModal(a));
     }
 
-    function openRsvpModal(a){
-      document.getElementById("rsvpModalBody").innerHTML = joinBlock(a);
+    // 定案設計：detail 首屏不查個人狀態/即時名額，點「查看報名情形」才打 my-status
+    // （公開詳情可 edge 快取，個人狀態 private,no-store）。失敗顯示重試。
+    async function openRsvpModal(a){
+      const body = document.getElementById("rsvpModalBody");
       document.getElementById("rsvpModal").style.display = "flex";
-      wireJoinButtons(a);
+      body.innerHTML = `<p class="join-note">讀取報名情形中…</p>`;
+      try{
+        const status = await getMyActivityStatus(a.id);
+        a.myStatus = status;
+        // 以 my-status 的即時數字為準（公開快取的人數可能稍舊）
+        a.joined = status.joinedCount;
+        a.capacity = status.capacity;
+        a.isFull = status.full;
+        a.waitlistOpen = status.waitlistOpen;
+        body.innerHTML = joinBlock(a);
+        wireJoinButtons(a);
+      }catch(e){
+        console.warn("讀取個人狀態失敗", e);
+        body.innerHTML = `<p class="join-note">讀取失敗：${e.message || e}</p>
+          <button class="btn btn-teal btn-block" id="rsvpRetryBtn">重新讀取</button>`;
+        document.getElementById("rsvpRetryBtn").addEventListener("click", ()=> openRsvpModal(a));
+      }
     }
 
     function closeRsvpModal(){
@@ -175,6 +194,12 @@ window.PAGES["detail"] = {
             `;
           }catch(e){
             console.error(e);
+            if(e.status === 409){
+              // 剛好被搶完：重新讀報名情形，畫面會切到候補流程
+              resultEl.innerHTML = `<p class="join-note">${e.message}，正在更新報名情形…</p>`;
+              openRsvpModal(a);
+              return;
+            }
             resultEl.innerHTML = `<p class="join-note">報名失敗：${e.message}</p>`;
             joinBtn.disabled = false;
             joinBtn.textContent = "參加活動";
@@ -310,15 +335,7 @@ window.PAGES["detail"] = {
       render(a);
 
       if(profile){
-        getMyActivityStatus(a.id).then(status => {
-          a.myStatus = status;
-          const modal = document.getElementById("rsvpModal");
-          if(modal && modal.style.display !== "none"){
-            document.getElementById("rsvpModalBody").innerHTML = joinBlock(a);
-            wireJoinButtons(a);
-          }
-        }).catch(e => console.warn("讀取個人狀態失敗", e));
-
+        // 個人狀態不在首屏抓（點「查看報名情形」才查）；管理員工具列仍排背景
         scheduleIdle(() => loadManagerToolbar(a, profile.userId));
       }
     }
