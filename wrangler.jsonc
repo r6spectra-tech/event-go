@@ -1,31 +1,36 @@
 {
-  // event-go Cloudflare Worker（搬遷第一期骨架，cloudflare 分支）
-  // 部署：Cloudflare Workers Builds 連 GitHub repo，Deploy command = npx wrangler deploy
+  // event-go Cloudflare Worker（第一期 API）
+  // 部署：Cloudflare Workers Builds 連 GitHub repo（main），Deploy command = npx wrangler deploy
   "name": "event-go",
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
 
-  // 前端靜態檔就在 repo 根目錄（與 GitHub Pages 相同結構）。
-  // 不該公開的檔案由 .assetsignore 排除（src/、migrations/、docs/、設定檔）。
+  // 前端靜態檔就在 repo 根目錄；不該公開的檔案由 .assetsignore 排除。
   "assets": {
     "directory": ".",
     "binding": "ASSETS",
-    // 只有 /api/* 先進 Worker，其餘直接由靜態資產服務（可被 edge 快取）。
     "run_worker_first": ["/api/*"]
   },
 
+  // D1：先在 Cloudflare 後台建好名為 event-go 的 D1，
+  // 把 database_id 換成後台顯示的 ID 再上傳這個檔案，否則部署會失敗。
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "event-go",
+      "database_id": "fc4fb0d4-ef31-4a6d-ab8c-834d0e609394",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Runtime 變數與 secrets 在 Cloudflare 後台設定（LINE_LOGIN_CHANNEL_ID、
+  // LINE_CHANNEL_ACCESS_TOKEN 等），keep_vars 讓部署不覆蓋後台的值。
+  "keep_vars": true,
+
   "observability": { "enabled": true }
 
-  // TODO（建好 D1 後加在這裡，binding 名稱固定用 DB）：
-  // "d1_databases": [
-  //   {
-  //     "binding": "DB",
-  //     "database_name": "event-go",
-  //     "database_id": "<在 Cloudflare 後台建立 D1 後填入>",
-  //     "migrations_dir": "migrations"
-  //   }
-  // ]
-  //
-  // Secrets（在 Cloudflare 後台 Worker → Settings → Variables and Secrets 設定，
-  // 不要寫進 repo）：LINE_CHANNEL_ACCESS_TOKEN、LINE_LOGIN_CHANNEL_ID
+  // Secret（在 Cloudflare 後台 Worker → Settings → Variables and Secrets 設定，
+  // runtime 變數、不是 build 變數，不要寫進 repo）：
+  //   LINE_CHANNEL_ACCESS_TOKEN（Messaging API 推播用）
+  // 本地測試專用 ALLOW_DEV_AUTH 絕對不要設在正式環境。
 }
