@@ -7,7 +7,7 @@
    目前有引用的檔案：index.html／detail.html／confirm.html／me.html／share.html／
    admin/edit-activity.html／admin/managers.html／admin/new-activity.html／
    admin/visit-log.html／admin/waitlist.html（共 10 個） */
-const ASSETS_VERSION = "20261216-42";
+const ASSETS_VERSION = "20261216-43";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -831,7 +831,20 @@ async function fetchNextActivityId() {
 }
 
 async function fetchCoverImages() {
-  return cfApi("/api/cover-images");
+  // 加時間戳避開 edge 快取（s-maxage=60），縮圖增刪修後選圖處即時看到
+  return cfApi("/api/cover-images?t=" + Date.now());
+}
+
+async function adminAddCoverImage(url) {
+  return cfApi("/api/cover-images", { method: "POST", auth: true, body: { url } });
+}
+
+async function adminUpdateCoverImage(oldUrl, newUrl) {
+  return cfApi("/api/cover-images", { method: "PATCH", auth: true, body: { oldUrl, newUrl } });
+}
+
+async function adminDeleteCoverImage(url) {
+  return cfApi("/api/cover-images", { method: "DELETE", auth: true, body: { url } });
 }
 
 function pickRandom(arr, n) {

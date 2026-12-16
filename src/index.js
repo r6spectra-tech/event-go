@@ -1032,6 +1032,37 @@ export default {
         const res = await env.DB.prepare("DELETE FROM managers WHERE user_id=?").bind(target).run();
         return json(res.meta.changes === 1 ? { ok: true } : { ok: true, already: true });
       }
+      // ===== 縮圖管理（cover_images 只有 url 欄位，不改 schema）=====
+      if (path === "/api/cover-images" && ["POST", "PATCH", "DELETE"].includes(method)) {
+        const validCoverUrl = (u) => {
+          const v = s(u).trim();
+          return /^https:\/\/[^\s]+\.(png|jpe?g|gif|webp)(\?[^\s]*)?$/i.test(v) ? v : null;
+        };
+        if (method === "POST") {
+          const url2 = validCoverUrl(body.url);
+          if (!url2) throw new ApiError(400, "請輸入 https 開頭的圖片網址（png/jpg/gif/webp）");
+          const dup = await env.DB.prepare("SELECT 1 AS x FROM cover_images WHERE url=?").bind(url2).first();
+          if (dup) throw new ApiError(409, "這張縮圖已經在列表裡了");
+          await env.DB.prepare("INSERT INTO cover_images (url) VALUES (?)").bind(url2).run();
+          return json({ ok: true, url: url2 });
+        }
+        if (method === "PATCH") {
+          const oldUrl = s(body.oldUrl).trim();
+          const newUrl = validCoverUrl(body.newUrl);
+          if (!oldUrl || !newUrl) throw new ApiError(400, "請輸入 https 開頭的圖片網址（png/jpg/gif/webp）");
+          if (oldUrl === newUrl) return json({ ok: true, url: newUrl });
+          const dup = await env.DB.prepare("SELECT 1 AS x FROM cover_images WHERE url=?").bind(newUrl).first();
+          if (dup) throw new ApiError(409, "這張縮圖已經在列表裡了");
+          const res = await env.DB.prepare("UPDATE cover_images SET url=? WHERE url=?").bind(newUrl, oldUrl).run();
+          if (res.meta.changes !== 1) throw new ApiError(404, "找不到這張縮圖");
+          return json({ ok: true, url: newUrl });
+        }
+        const target = s(body.url || url.searchParams.get("url")).trim();
+        if (!target) throw new ApiError(400, "缺少 url");
+        const res = await env.DB.prepare("DELETE FROM cover_images WHERE url=?").bind(target).run();
+        if (res.meta.changes !== 1) throw new ApiError(404, "找不到這張縮圖");
+        return json({ ok: true });
+      }
       if (method === "POST" && path === "/api/organizer-presets") {
         if (!body.name && !body.lineUrl) throw new ApiError(400, "請至少填寫名稱或連結");
         await env.DB.prepare("INSERT INTO organizer_presets (name,line_url) VALUES (?,?)")
