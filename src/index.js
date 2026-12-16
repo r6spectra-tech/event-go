@@ -15,7 +15,7 @@
 //
 // 快取分層（定案）：公開列表/詳情可 edge 快取；個人/管理端點 private,no-store。
 // detail 首屏不查個人狀態，使用者點「查看報名情形」才打 my-status。
-// 點歌維持 GAS+gviz，不在此實作；報到/名單為第二期。
+// 點歌維持 GAS+gviz，不在此實作；第二期報到/乘車名單/遲到回報已搬入。
 
 const CACHE_PUBLIC_LIST = "public, s-maxage=60, stale-while-revalidate=300";
 const CACHE_PUBLIC_DETAIL = "public, s-maxage=120, stale-while-revalidate=600";
@@ -170,6 +170,55 @@ async function pushFlex(env, userId, bubble, altText) {
   return { ok: resp.ok, status: resp.status };
 }
 
+
+// ---------- 第二期：報到／乘車名單／遲到 ----------
+async function checkinUserCode(userId) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("event-go:" + String(userId)));
+  const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return "h" + hex.slice(0, 16);
+}
+function busLabelsFor(count, style) {
+  const n = Math.max(1, Math.min(9, Number(count) || 1));
+  const letters = ["A","B","C","D","E","F","G","H","I"];
+  return Array.from({length:n},(_,i)=> style === "123" ? String(i+1) : letters[i]);
+}
+// GAS resolveCheckinDateTime 移植（台北時區）：HH:MM 若比現在早超過 1 小時視為明天
+function resolveCheckinDateTime(hhmm) {
+  if (!hhmm) return "";
+  const [h,m] = String(hhmm).split(":").map(Number);
+  const today = todayTaipei();
+  let d = new Date(`${today}T${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:00+08:00`);
+  if (d.getTime() < Date.now() - 3600000) d = new Date(d.getTime() + 86400000);
+  return d.toISOString();
+}
+function roundToObj(r) {
+  if (!r) return null;
+  let expected = {};
+  try { expected = JSON.parse(r.expected_counts || "{}") || {}; } catch { expected = {}; }
+  return {
+    activityId: r.activity_id, roundNumber: Number(r.round_number), checkinType: s(r.checkin_type),
+    busCount: Number(r.bus_count) || 1, busLabelStyle: s(r.bus_label_style) || "ABC",
+    busLabels: s(r.bus_labels).split(",").filter(Boolean),
+    startTime: s(r.start_time), endTime: s(r.end_time),
+    staggerMinutes: Number(r.stagger_minutes) || 0, earlyMinutes: Number(r.early_minutes) || 0,
+    expectedCounts: expected, publicStatus: !!r.public_status,
+    createdAt: s(r.created_at), createdBy: s(r.created_by),
+  };
+}
+async function getRoundRow(env, activityId, roundNumber) {
+  return env.DB.prepare("SELECT * FROM checkin_rounds WHERE activity_id=? AND round_number=?")
+    .bind(activityId, Number(roundNumber)).first();
+}
+async function pushText(env, userId, text) {
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN) return { ok:false, skipped:true };
+  const resp = await fetch("https://api.line.me/v2/bot/message/push", {
+    method:"POST",
+    headers:{ "content-type":"application/json", authorization:`Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+    body: JSON.stringify({ to:userId, messages:[{type:"text",text}] }),
+  });
+  return { ok: resp.ok, status: resp.status };
+}
+
 // ---------- 路由 ----------
 export default {
   async fetch(request, env, ctx) {
@@ -184,7 +233,7 @@ export default {
       if (path === "/api/health" && method === "GET") {
         let db = false;
         if (env.DB) { try { await env.DB.prepare("SELECT 1").first(); db = true; } catch { db = false; } }
-        return json({ ok: true, phase: 1, ts: nowIso(), db });
+        return json({ ok: true, phase: 2, ts: nowIso(), db });
       }
       if (!env.DB) throw new ApiError(503, "D1 尚未綁定（binding DB）");
       const body = ["POST", "PUT", "PATCH", "DELETE"].includes(method)
@@ -210,6 +259,22 @@ export default {
         const row = await getActivityRow(env, id);
         if (!row) throw new ApiError(404, "找不到這個活動");
         return json(activityToPublic(row), 200, CACHE_PUBLIC_DETAIL);
+      }
+
+
+      // ===== 第二期公開：報到場次設定（不含個資，可短快取）=====
+      if (method === "GET" && id && seg[3] === "first-bus-config") {
+        const row = await env.DB.prepare(
+          "SELECT bus_count,bus_label_style FROM checkin_rounds WHERE activity_id=? ORDER BY round_number LIMIT 1"
+        ).bind(id).first();
+        if (!row) throw new ApiError(404, "尚無報到調查");
+        return json({ busCount: Number(row.bus_count) || 1, busLabelStyle: s(row.bus_label_style) || "ABC" }, 200, CACHE_PUBLIC_DETAIL);
+      }
+      if (method === "GET" && id && seg[3] === "checkin-rounds" && seg.length === 5) {
+        const row = await getRoundRow(env, id, seg[4]);
+        if (!row) throw new ApiError(404, "找不到這次報到調查");
+        const { createdBy, ...pub } = roundToObj(row);
+        return json(pub, 200, CACHE_PUBLIC_DETAIL);
       }
 
       // 以下全部需驗證身分
@@ -244,8 +309,8 @@ export default {
           env.DB.prepare("SELECT id,title,date_text,event_date,cover_image FROM activities").all(),
         ]);
         const actMap = Object.fromEntries(acts.results.map((a) => [a.id, a]));
-        const seen = new Set(), joinedIds = new Set(), wlMap = {};
-        for (const v of visits.results) { seen.add(v.activity_id); if (v.action === "joined") joinedIds.add(v.activity_id); }
+        const seen = new Set(), joinedIds = new Set(), sharedIds = new Set(), wlMap = {};
+        for (const v of visits.results) { seen.add(v.activity_id); if (v.action === "joined") joinedIds.add(v.activity_id); if (v.action === "shared") sharedIds.add(v.activity_id); }
         for (const r of regs.results) { joinedIds.add(r.activity_id); seen.add(r.activity_id); }
         for (const w of wls.results) { wlMap[w.activity_id] = w.status; if (w.status === "joined") joinedIds.add(w.activity_id); }
         const today = todayTaipei();
@@ -257,7 +322,7 @@ export default {
           result.push({
             activityId: aid, title: s(act.title), date: s(act.date_text), eventDate,
             cover: s(act.cover_image),
-            category: joinedIds.has(aid) ? "joined" : wlMap[aid] ? "waitlisted" : "viewed",
+            category: joinedIds.has(aid) ? "joined" : wlMap[aid] ? "waitlisted" : sharedIds.has(aid) ? "shared" : "viewed",
             waitlistStatus: wlMap[aid] || null,
             expired: /^\d{4}-\d{2}-\d{2}$/.test(eventDate) && eventDate < today,
           });
@@ -392,8 +457,227 @@ export default {
         return json({ ok: true, already: false, status: "pending" });
       }
 
+
+      // ===== 第二期個人：報到／遲到／名單 =====
+      if (method === "POST" && id && seg[3] === "checkins") {
+        if (!body.roundNumber) throw new ApiError(400, "缺少必要欄位");
+        await env.DB.prepare(
+          "INSERT INTO checkins (activity_id,round_number,bus_label,user_id,display_name,roster_number,created_at) VALUES (?,?,?,?,?,?,?)"
+        ).bind(id, Number(body.roundNumber), s(body.busLabel), user.userId, displayName, s(body.rosterNumber), nowIso()).run();
+        return json({ ok: true });
+      }
+      if (method === "POST" && id && seg[3] === "delays") {
+        if (!body.roundNumber) throw new ApiError(400, "缺少必要欄位");
+        const delayMinutes = Number(body.delayMinutes) || 0;
+        await env.DB.prepare(
+          "INSERT INTO checkin_delays (activity_id,round_number,bus_label,user_id,display_name,delay_minutes,roster_number,created_at) VALUES (?,?,?,?,?,?,?,?)"
+        ).bind(id, Number(body.roundNumber), s(body.busLabel), user.userId, displayName, delayMinutes, s(body.rosterNumber), nowIso()).run();
+        // 晚到推播（notifyDelay 移植）：發起人＋車長（以車長項次報到過的人），失敗不影響回報
+        const notified = { sent: [], failed: [] };
+        try {
+          const round = await getRoundRow(env, id, body.roundNumber);
+          const recipients = [];
+          if (round && round.created_by) recipients.push({ role:"發起人", userId: round.created_by });
+          const rosterRow = await env.DB.prepare("SELECT leader_no,passengers FROM rosters WHERE activity_id=? AND bus_label=?")
+            .bind(id, s(body.busLabel)).first();
+          let me = null;
+          if (rosterRow) {
+            const passengers = JSON.parse(rosterRow.passengers || "[]");
+            me = body.rosterNumber ? passengers.find((x) => String(x.no) === String(body.rosterNumber)) : null;
+            if (rosterRow.leader_no) {
+              const leader = await env.DB.prepare(
+                `SELECT user_id FROM checkins WHERE activity_id=? AND bus_label=? AND roster_number=?
+                 ORDER BY created_at DESC LIMIT 1`
+              ).bind(id, s(body.busLabel), String(rosterRow.leader_no)).first();
+              if (leader) recipients.push({ role:"車長", userId: leader.user_id });
+            }
+          }
+          const act = await getActivityRow(env, id);
+          const who = me ? `項次${me.no} ${me.name}${displayName && displayName !== me.name ? `（LINE：${displayName}）` : ""}`
+            : `${body.rosterNumber ? `項次${body.rosterNumber} ` : ""}${displayName || "（未提供名稱）"}`;
+          const hhmm = new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Taipei",hour:"2-digit",minute:"2-digit",hour12:false}).format(new Date());
+          const text = `🚶 晚到通知\n${act ? `${s(act.date_text)}｜${s(act.title)}\n` : ""}第 ${body.roundNumber} 次報到｜${s(body.busLabel) || "?"} 車\n${who}\n預計晚到約 ${delayMinutes} 分鐘\n回報時間 ${hhmm}`;
+          const seen = new Set();
+          for (const r of recipients) {
+            if (!r.userId || seen.has(r.userId) || r.userId === user.userId) continue;
+            seen.add(r.userId);
+            const res = await pushText(env, r.userId, text);
+            (res.ok ? notified.sent : notified.failed).push(r.role);
+          }
+        } catch (e) { console.error("晚到通知失敗", e); }
+        return json({ ok: true, notified });
+      }
+      if (method === "GET" && id && seg[3] === "checkins" && seg[4] === "me") {
+        const row = await env.DB.prepare(
+          `SELECT * FROM checkins WHERE activity_id=? AND round_number=? AND user_id=?
+           ORDER BY created_at DESC LIMIT 1`
+        ).bind(id, Number(url.searchParams.get("round")), user.userId).first();
+        if (!row) return json(null);
+        return json({
+          activityId: row.activity_id, roundNumber: Number(row.round_number), busLabel: s(row.bus_label),
+          userId: row.user_id, displayName: s(row.display_name), rosterNumber: s(row.roster_number),
+          createdAt: formatTaipei(row.created_at),
+        });
+      }
+      if (method === "GET" && id && seg[3] === "me" && seg[4] === "roster-number") {
+        const bus = url.searchParams.get("bus") || "";
+        const row = await env.DB.prepare(
+          `SELECT roster_number FROM checkins WHERE activity_id=? AND user_id=? AND roster_number<>''
+           ${bus ? "AND bus_label=?" : ""} ORDER BY created_at DESC LIMIT 1`
+        ).bind(...(bus ? [id, user.userId, bus] : [id, user.userId])).first();
+        return json({ rosterNumber: row ? s(row.roster_number) : null });
+      }
+      if (method === "GET" && id && seg[3] === "checkin-log") {
+        // 取代公開表 checkin-log gviz：需登入、private；只回雜湊代碼不回 userId/名字
+        const [cs, ds] = await Promise.all([
+          env.DB.prepare("SELECT round_number,bus_label,user_id,roster_number,created_at FROM checkins WHERE activity_id=? ORDER BY created_at").bind(id).all(),
+          env.DB.prepare("SELECT round_number,bus_label,user_id,delay_minutes,roster_number,created_at FROM checkin_delays WHERE activity_id=? ORDER BY created_at").bind(id).all(),
+        ]);
+        const entries = [];
+        for (const r of cs.results) entries.push({
+          type:"checkin", activityId:id, round:String(r.round_number), bus:s(r.bus_label),
+          u: await checkinUserCode(r.user_id), roster:s(r.roster_number), t:new Date(r.created_at).getTime(),
+        });
+        for (const r of ds.results) entries.push({
+          type:"delay", activityId:id, round:String(r.round_number), bus:s(r.bus_label),
+          u: await checkinUserCode(r.user_id), delay:Number(r.delay_minutes)||0, roster:s(r.roster_number),
+          t:new Date(r.created_at).getTime(),
+        });
+        entries.sort((a,b)=>a.t-b.t);
+        const uFilter = url.searchParams.get("u");
+        return json(uFilter ? entries.filter((e)=>e.u===uFilter) : entries);
+      }
+      if (method === "GET" && id && seg[3] === "rosters") {
+        const { results } = await env.DB.prepare("SELECT * FROM rosters WHERE activity_id=?").bind(id).all();
+        const out = {};
+        for (const r of results) {
+          let passengers = [];
+          try { passengers = JSON.parse(r.passengers || "[]"); } catch { passengers = []; }
+          out[s(r.bus_label)] = {
+            bus: s(r.bus_label), title: s(r.title),
+            leaderNo: r.leader_no == null ? null : Number(r.leader_no),
+            passengers, updatedAt: s(r.updated_at), updatedBy: s(r.updated_by),
+          };
+        }
+        return json(out);
+      }
+
       // ===== 管理者 =====
       await requireManager(env, user);
+
+
+      // ===== 第二期管理者 =====
+      if (method === "POST" && id && seg[3] === "checkin-rounds" && seg.length === 4) {
+        if (!body.checkinType) throw new ApiError(400, "缺少必要欄位");
+        const maxRow = await env.DB.prepare(
+          "SELECT COALESCE(MAX(round_number),0) AS m FROM checkin_rounds WHERE activity_id=?"
+        ).bind(id).first();
+        const roundNumber = Number(maxRow.m) + 1;
+        const labels = busLabelsFor(body.busCount, body.busLabelStyle);
+        const startIso = resolveCheckinDateTime(body.startTime);
+        const endIso = new Date(new Date(startIso).getTime() + (Number(body.afterMinutes) || 10) * 60000).toISOString();
+        await env.DB.prepare(
+          `INSERT INTO checkin_rounds (activity_id,round_number,checkin_type,bus_count,bus_label_style,bus_labels,
+             start_time,end_time,stagger_minutes,early_minutes,expected_counts,public_status,created_at,created_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        ).bind(id, roundNumber, s(body.checkinType), Number(body.busCount) || 1, s(body.busLabelStyle),
+          labels.join(","), startIso, endIso, Number(body.staggerMinutes) || 0, Number(body.earlyMinutes) || 0,
+          typeof body.expectedCounts === "string" ? body.expectedCounts : JSON.stringify(body.expectedCounts || {}),
+          body.publicStatus ? 1 : 0, nowIso(), user.userId).run();
+        return json({ ok: true, roundNumber, busLabels: labels, startTime: startIso, endTime: endIso });
+      }
+      if (method === "PUT" && id && seg[3] === "checkin-rounds" && seg[5] === "public") {
+        const res = await env.DB.prepare(
+          "UPDATE checkin_rounds SET public_status=? WHERE activity_id=? AND round_number=?"
+        ).bind(body.publicStatus ? 1 : 0, id, Number(seg[4])).run();
+        if (res.meta.changes !== 1) throw new ApiError(404, "找不到這次報到調查");
+        return json({ ok: true, publicStatus: !!body.publicStatus });
+      }
+      if (method === "GET" && id && seg[3] === "checkin-rounds" && seg[5] === "status") {
+        const round = await getRoundRow(env, id, seg[4]);
+        if (!round) throw new ApiError(404, "找不到這次報到調查");
+        const [cs, ds] = await Promise.all([
+          env.DB.prepare("SELECT * FROM checkins WHERE activity_id=? AND round_number=? ORDER BY created_at").bind(id, Number(seg[4])).all(),
+          env.DB.prepare("SELECT * FROM checkin_delays WHERE activity_id=? AND round_number=? ORDER BY created_at").bind(id, Number(seg[4])).all(),
+        ]);
+        const latest = (rows) => { const m = {}; for (const r of rows) m[r.user_id] = r; return Object.values(m); };
+        const list = latest(cs.results).map((r) => ({
+          activityId:id, roundNumber:Number(r.round_number), busLabel:s(r.bus_label), userId:r.user_id,
+          displayName:s(r.display_name), rosterNumber:s(r.roster_number), createdAt:formatTaipei(r.created_at),
+        }));
+        const byBus = {};
+        for (const o of list) (byBus[o.busLabel || "(未指定車次)"] ||= []).push(o);
+        const delays = latest(ds.results).map((r) => ({
+          activityId:id, roundNumber:Number(r.round_number), busLabel:s(r.bus_label), userId:r.user_id,
+          displayName:s(r.display_name), delayMinutes:Number(r.delay_minutes)||0, createdAt:formatTaipei(r.created_at),
+        }));
+        return json({ total: list.length, byBus, delays });
+      }
+      if (method === "GET" && id && seg[3] === "checkin-names") {
+        const [cs, ds] = await Promise.all([
+          env.DB.prepare("SELECT user_id,display_name FROM checkins WHERE activity_id=?").bind(id).all(),
+          env.DB.prepare("SELECT user_id,display_name FROM checkin_delays WHERE activity_id=?").bind(id).all(),
+        ]);
+        const names = {};
+        for (const r of [...cs.results, ...ds.results]) names[await checkinUserCode(r.user_id)] = s(r.display_name);
+        return json(names);
+      }
+      if (method === "GET" && id && seg[3] === "checkin-rounds" && seg[5] === "missing") {
+        const round = roundToObj(await getRoundRow(env, id, seg[4]));
+        if (!round) throw new ApiError(404, "找不到這次報到調查");
+        const { results } = await env.DB.prepare(
+          "SELECT round_number,bus_label,roster_number,display_name,created_at FROM checkins WHERE activity_id=?"
+        ).bind(id).all();
+        const present = {}, history = {};
+        for (const r of results) {
+          const bus = s(r.bus_label), num = s(r.roster_number).trim();
+          if (!num) continue;
+          if (Number(r.round_number) === Number(seg[4])) (present[bus] ||= new Set()).add(num);
+          history[bus] ||= {};
+          if (!history[bus][num] || r.created_at > history[bus][num].t) history[bus][num] = { name: s(r.display_name), t: r.created_at };
+        }
+        const byBus = {};
+        for (const bus of round.busLabels) {
+          const count = Number(round.expectedCounts[bus]) || 0;
+          if (!count) continue;
+          const missing = [];
+          for (let i = 1; i <= count; i++) {
+            if (present[bus] && present[bus].has(String(i))) continue;
+            missing.push({ rosterNumber: i, displayName: history[bus]?.[String(i)]?.name || "" });
+          }
+          if (missing.length) byBus[bus] = missing;
+        }
+        return json({ byBus });
+      }
+      if (method === "PUT" && id && seg[3] === "rosters") {
+        const buses = body.buses || {};
+        const busKeys = Object.keys(buses);
+        if (!busKeys.length) throw new ApiError(400, "缺少乘客名單");
+        const clean = (v) => s(v).trim();
+        const stmts = [];
+        for (const bus of busKeys) {
+          const b = buses[bus] || {};
+          const passengers = (b.passengers || []).map((x) => ({
+            no: Number(x.no) || 0, name: clean(x.name), note: clean(x.note),
+            leader: !!x.leader, noBus: !!x.noBus,
+            roomNo: x.roomNo == null || x.roomNo === "" ? null : Number(x.roomNo),
+            roomType: x.roomType ? clean(x.roomType) : null,
+            roomSize: Number(x.roomSize) || 0,
+            roommates: Array.isArray(x.roommates) ? x.roommates.map(Number).filter(Boolean) : [],
+          })).filter((x) => x.no > 0 && x.name);
+          if (!passengers.length) throw new ApiError(400, `${bus} 車沒有任何乘客`);
+          const leader = passengers.find((x) => x.leader);
+          stmts.push(env.DB.prepare(
+            `INSERT INTO rosters (activity_id,bus_label,title,leader_no,passengers,updated_at,updated_by)
+             VALUES (?,?,?,?,?,?,?)
+             ON CONFLICT(activity_id,bus_label) DO UPDATE SET title=excluded.title,leader_no=excluded.leader_no,
+               passengers=excluded.passengers,updated_at=excluded.updated_at,updated_by=excluded.updated_by`
+          ).bind(id, clean(bus), clean(b.title), leader ? leader.no : null,
+            JSON.stringify(passengers), nowIso(), displayName));
+        }
+        await env.DB.batch(stmts);
+        return json({ ok: true, buses: busKeys });
+      }
 
       if (method === "GET" && path === "/api/activities/next-id") {
         const { results } = await env.DB.prepare("SELECT id FROM activities").all();
@@ -429,6 +713,35 @@ export default {
         if (res.meta.changes !== 1) throw new ApiError(404, "找不到這個活動代碼");
         ctx.waitUntil(purgeActivityCache(request, id));
         return json({ ok: true });
+      }
+      if (method === "DELETE" && id && seg.length === 3) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動代碼");
+        // 連帶刪除報名/候補/付款/造訪紀錄（registrations、waitlist 有外鍵參照，
+        // 不先刪會刪不掉活動；visits 一併刪避免留下指向不存在活動的孤兒列，
+        // 代價是該活動的閱讀/分享統計一併消失）。batch 為原子操作。
+        const results = await env.DB.batch([
+          env.DB.prepare("DELETE FROM registrations WHERE activity_id=?").bind(id),
+          env.DB.prepare("DELETE FROM waitlist WHERE activity_id=?").bind(id),
+          env.DB.prepare("DELETE FROM payments WHERE activity_id=?").bind(id),
+          env.DB.prepare("DELETE FROM visits WHERE activity_id=?").bind(id),
+          env.DB.prepare("DELETE FROM checkins WHERE activity_id=?").bind(id),
+          env.DB.prepare("DELETE FROM checkin_delays WHERE activity_id=?").bind(id),
+          env.DB.prepare("DELETE FROM checkin_rounds WHERE activity_id=?").bind(id),
+          env.DB.prepare("DELETE FROM rosters WHERE activity_id=?").bind(id),
+          env.DB.prepare("DELETE FROM activities WHERE id=?").bind(id),
+        ]);
+        ctx.waitUntil(purgeActivityCache(request, id));
+        return json({
+          ok: true, id, title: s(act.title),
+          deleted: {
+            registrations: results[0].meta.changes,
+            waitlist: results[1].meta.changes,
+            payments: results[2].meta.changes,
+            visits: results[3].meta.changes,
+            activities: results[8].meta.changes,
+          },
+        });
       }
       if (method === "GET" && id && seg[3] === "registrations") {
         const { results } = await env.DB.prepare(
