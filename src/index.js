@@ -292,8 +292,8 @@ function activityFlexBubble(env, r) {
     body: {
       type: "box", layout: "vertical", spacing: "sm",
       contents: [
-        { type: "text", text: s(r.title) || "旅行活動", weight: "bold", size: "lg", wrap: true },
-        sub ? { type: "text", text: sub, size: "sm", color: "#8a8a8a", wrap: true } : null,
+        { type: "text", text: (s(r.title) || "旅行活動").slice(0, 100), weight: "bold", size: "lg", wrap: true },
+        sub ? { type: "text", text: sub.slice(0, 100), size: "sm", color: "#8a8a8a", wrap: true } : null,
         s(r.price) ? { type: "text", text: `NT$ ${s(r.price)}`, size: "md", color: "#2F7A72", weight: "bold" } : null,
         { type: "text", text: status, size: "sm", color: joined >= capacity && capacity > 0 ? "#D8572A" : "#2F7A72", weight: "bold", margin: "md", wrap: true },
       ].filter(Boolean),
@@ -319,7 +319,9 @@ async function replyLine(env, replyToken, messages) {
     headers: { "content-type": "application/json", authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
     body: JSON.stringify({ replyToken, messages }),
   });
-  return { ok: resp.ok, status: resp.status };
+  const detail = resp.ok ? "" : (await resp.text().catch(() => "")).slice(0, 300);
+  console.log("line reply", resp.status, detail);
+  return { ok: resp.ok, status: resp.status, detail };
 }
 
 async function handleLineWebhook(request, env) {
@@ -331,6 +333,7 @@ async function handleLineWebhook(request, env) {
   // 驗證通過後一律回 200，避免 LINE 重送風暴；個別事件失敗只記錄。
   let payload = {};
   try { payload = JSON.parse(rawBody || "{}"); } catch { return json({ ok: true }); }
+  console.log("line webhook events", (payload.events || []).map((e) => e.type + ":" + (e.message?.type || "")).join(","));
   for (const ev of payload.events || []) {
     try {
       if (ev.type !== "message" || ev.message?.type !== "text") continue;
@@ -347,10 +350,18 @@ async function handleLineWebhook(request, env) {
           { type: "text", text: "目前沒有進行中的活動，敬請期待下一團！\n輸入「阿清旅遊」可隨時查詢最新活動。" },
         ]);
       } else {
-        await replyLine(env, ev.replyToken, [
+        const sent = await replyLine(env, ev.replyToken, [
           { type: "flex", altText: "阿清旅遊・進行中活動",
             contents: { type: "carousel", contents: results.map((r) => activityFlexBubble(env, r)) } },
         ]);
+        if (!sent.ok && !sent.skipped) {
+          // Flex 被 LINE 拒絕時 fallback 純文字，確保指令至少有反應（replyToken 失敗後仍可用一次）
+          const lines = results.map((r, i) => {
+            const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+            return `${i + 1}. ${s(r.title)}\nhttps://liff.line.me/${liffId}/index.html?page=detail&id=${encodeURIComponent(r.id)}`;
+          });
+          await replyLine(env, ev.replyToken, [{ type: "text", text: "阿清旅遊・進行中活動\n" + lines.join("\n") }]);
+        }
       }
     } catch (err) {
       console.error("line webhook event failed", String(err));
