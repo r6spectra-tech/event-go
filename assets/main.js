@@ -7,27 +7,97 @@
    目前有引用的檔案：index.html／detail.html／confirm.html／me.html／share.html／
    admin/edit-activity.html／admin/managers.html／admin/new-activity.html／
    admin/visit-log.html／admin/waitlist.html（共 10 個） */
-const ASSETS_VERSION = "20260728-34";
+const ASSETS_VERSION = "20261216-35";
 
 /* ============================================================
-   設定區：只留「GAS Web App 網址」需要寫死在前端，
-   其餘 LIFF_ID / SHEET_ID / GH_OWNER / GH_REPO 都存在 GAS 指令碼屬性，
-   前端開頁時用 action=config 向 GAS 要。
+   設定區（2026-12-16 改接 Cloudflare 第一期 API）
+   - 核心活動／報名／候補／管理者／付款／造訪：同網域 /api/*（Cloudflare Worker + D1），
+     個人與管理者端點帶 Authorization: Bearer <LINE ID token>，後端驗證身分，
+     不再信任前端傳的 userId（函式簽名保留 userId 參數只是相容舊頁面，不送出）。
+   - GAS 只保留給點歌（song）與第二期上車報到（checkin）：apiGet/apiPost 是 GAS 專用，
+     不要再拿來做核心功能。公開試算表 gviz 同理，只剩點歌／報到在讀。
+   - LIFF_ID 是公開識別碼（原本由 GAS config 提供），改寫死在前端，不再開頁問 GAS。
    ============================================================ */
 const CONFIG = {
+  LIFF_ID: "2008568136-hwE2jXK5",
+  // GAS Web App：僅點歌與第二期報到使用（第一期核心功能已改走 /api）
   API_BASE: "https://script.google.com/macros/s/AKfycbwykjsyZB9JEQsFHDKUJfT5ki4Gh27i5jxVLaLko_zS2MLk7Uv5vSqvz5fxkPgVMPXgOw/exec",
   MAX_SHARE_ITEMS: 5,        // liff.shareTargetPicker 一次最多可帶 5 則訊息
   MAX_CAROUSEL_BUBBLES: 12,  // 單一 flex carousel 最多 12 張卡片
   OA_LINE_URL: "https://lin.ee/jTuF7zN", // LINE 官方帳號加好友連結，候補通知要靠這個才推得到
-  // 公開試算表（活動列表(公開)）：GAS 每次活動有變動就寫進這裡，前端用 gviz/tq 直接讀，不經過 GAS
+  // 公開試算表：只剩點歌（song-log/song-dj/songs）與報到（checkin-*/rosters）還在讀
   PUBLIC_SHEET_ID: "1QNhl-mPQOad6ZXZXysIs5QZO2H8qzKX8-QOo9bIL5Qo",
 };
 
-// 執行期才會拿到的設定值（來自 GAS）
-const RUNTIME = { liffId: null, siteUrl: null, rawBaseUrl: null };
+// 執行期設定：LIFF_ID 寫死；siteUrl 以目前網域為準（workers.dev 或之後的自訂網域都適用）
+const RUNTIME = { liffId: CONFIG.LIFF_ID, siteUrl: null, rawBaseUrl: null };
+
+async function loadConfig() {
+  RUNTIME.liffId = CONFIG.LIFF_ID;
+  RUNTIME.siteUrl = location.origin + location.pathname.replace(/[^/]*$/, "").replace(/admin\/$/, "");
+  return { liffId: RUNTIME.liffId, siteUrl: RUNTIME.siteUrl, rawBaseUrl: null };
+}
 
 /* ============================================================
-   呼叫 GAS Web App
+   Cloudflare /api client
+   ============================================================ */
+async function getIdToken() {
+  // 本地開發專用：localhost 且 localStorage 有 DEV_USER_ID 時改送 X-Dev-User-Id，
+  // 配合 wrangler dev --local 的 ALLOW_DEV_AUTH。正式環境網域不會走這條。
+  if (["localhost", "127.0.0.1"].includes(location.hostname)) {
+    try {
+      const dev = localStorage.getItem("DEV_USER_ID");
+      if (dev) return { devUserId: dev, devName: localStorage.getItem("DEV_DISPLAY_NAME") || "" };
+    } catch (e) {}
+  }
+  const ok = await ensureLiff();
+  if (ok && window.liff && liff.isLoggedIn && liff.isLoggedIn()) {
+    const t = liff.getIDToken && liff.getIDToken();
+    if (t) return { token: t };
+  }
+  return {};
+}
+
+const API_ERROR_TEXT = {
+  401: "登入狀態已失效，請重新開啟頁面再試",
+  403: "此帳號沒有權限執行這個操作",
+  404: "找不到資料",
+  409: "目前狀態不允許這個操作",
+  410: "這筆通知已逾期",
+  503: "伺服器尚未完成設定，請聯繫主辦人",
+};
+
+// cfApi(path, { method, body, auth })：auth=true 才帶 ID token（公開端點不帶，保住 edge 快取）
+async function cfApi(path, opts = {}) {
+  const headers = {};
+  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  if (opts.auth) {
+    const id = await getIdToken();
+    if (id.token) headers["Authorization"] = "Bearer " + id.token;
+    else if (id.devUserId) { headers["X-Dev-User-Id"] = id.devUserId; } // displayName 走 body，header 放中文會被瀏覽器擋
+  }
+  let res;
+  try {
+    res = await fetch(path, {
+      method: opts.method || "GET",
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+  } catch (e) {
+    throw new Error("網路連線失敗，請稍後再試");
+  }
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    const msg = (json && json.error) || API_ERROR_TEXT[res.status] || `請求失敗（${res.status}）`;
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
+  return json;
+}
+
+/* ============================================================
+   呼叫 GAS Web App（僅點歌／第二期報到，不要新增核心功能在這裡）
    ============================================================ */
 async function apiGet(action, params = {}) {
   const qs = new URLSearchParams({ action, ...params }).toString();
@@ -47,28 +117,6 @@ async function apiPost(action, data = {}) {
   const json = await res.json();
   if (json.error) throw new Error(json.error);
   return json;
-}
-
-// 設定值（liffId／siteUrl／rawBaseUrl）本質上是部署時期就固定的常數，不會因為使用者操作
-// 而改變，不需要每次開頁都重新問一次 GAS——這裡快取 24 小時，過期才重新抓一次。
-// 這個快取不受「更新」按鈕影響，也不會因為活動資料的快取被清掉而跟著清掉，是完全獨立的一塊。
-const APP_CONFIG_CACHE_KEY = "app_config";
-const APP_CONFIG_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 小時
-
-async function loadConfig() {
-  const cached = readCache(APP_CONFIG_CACHE_KEY);
-  if (cached && (Date.now() - cached.fetchedAt) < APP_CONFIG_CACHE_TTL_MS) {
-    RUNTIME.liffId = cached.data.liffId;
-    RUNTIME.siteUrl = cached.data.siteUrl;
-    RUNTIME.rawBaseUrl = cached.data.rawBaseUrl;
-    return cached.data;
-  }
-  const cfg = await apiGet("config");
-  RUNTIME.liffId = cfg.liffId;
-  RUNTIME.siteUrl = cfg.siteUrl;
-  RUNTIME.rawBaseUrl = cfg.rawBaseUrl;
-  writeCache(APP_CONFIG_CACHE_KEY, cfg);
-  return cfg;
 }
 
 /* ============================================================
@@ -95,25 +143,12 @@ function parseGvizResponse(text) {
 }
 
 async function fetchPublicActivitiesRaw() {
-  if (!CONFIG.PUBLIC_SHEET_ID) return null;
-  const url = `https://docs.google.com/spreadsheets/d/${CONFIG.PUBLIC_SHEET_ID}/gviz/tq` +
-    `?tqx=out:json&headers=1&sheet=activities&_t=${Date.now()}`; // _t：避開瀏覽器／中間層快取
+  // 公開活動列表改讀 Cloudflare 可快取 API（s-maxage=60），不再讀公開試算表
   try {
-    const res = await fetch(url, { cache: "no-store" });
-    if (!res.ok) return null;
-    const data = parseGvizResponse(await res.text());
-    if (data.status === "error" || !data.table) return null;
-    const cols = data.table.cols.map(c => String(c.label || c.id || "").trim());
-    const jsonCol = cols.indexOf("json");
-    if (jsonCol < 0) return null;
-    const list = (data.table.rows || []).map(r => {
-      const cell = r.c && r.c[jsonCol];
-      if (!cell || cell.v == null) return null;
-      try { return JSON.parse(cell.v); } catch (e) { return null; }
-    }).filter(Boolean);
-    return list.length ? list : null;
+    const list = await cfApi("/api/activities");
+    return Array.isArray(list) ? list : null;
   } catch (e) {
-    console.warn("讀取公開試算表失敗，改用備援資料來源", e);
+    console.warn("讀取活動列表失敗", e);
     return null;
   }
 }
@@ -121,7 +156,11 @@ async function fetchPublicActivitiesRaw() {
 // 讀公開試算表的「key, updatedAt, json」格式分頁（取代原本 GitHub 上的 data/*.json），
 // 回傳 { key: 值 }，格式跟原本的 JSON 檔一樣。讀不到、分頁不存在或是空的都回傳 null，
 // 讓呼叫端退回 GAS（不會把「讀不到」誤判成「沒有資料」）。
+const GVIZ_TABS = ["_versions", "song-dj", "checkin-settings", "checkin-rounds", "checkin-status", "first-bus-config", "rosters"];
 async function fetchPublicJsonRaw(tab) {
+  // 第一期已搬走的分類（managers/id-map/name-map/payment-status/registration-status/
+  // waitlist-status）不再讀公開表，回 null 讓呼叫端走 /api
+  if (!GVIZ_TABS.includes(tab)) return null;
   if (!CONFIG.PUBLIC_SHEET_ID) return null;
   const url = `https://docs.google.com/spreadsheets/d/${CONFIG.PUBLIC_SHEET_ID}/gviz/tq` +
     `?tqx=out:json&headers=1&sheet=${encodeURIComponent(tab)}&_t=${Date.now()}`;
@@ -200,11 +239,9 @@ async function fetchPublicJson(tab) {
   return versionedPublicFetch(tab, () => fetchPublicJsonRaw(tab));
 }
 
-// 「我的活動」：這個人的版本號（公開表上的 key 是 me:<userId雜湊>）；讀不到回傳 null
+// 「我的活動」版本號機制已隨公開表退場：回 null，me 頁每次背景向 /api 取最新
 async function getMyActivitiesVersion(userId) {
-  const [versions, hashed] = await Promise.all([getPublicVersions(true), hashUserId(userId)]);
-  if (!versions || !hashed) return null;
-  return Number(versions["me:" + hashed] || 0);
+  return null;
 }
 
 // 打開活動詳情時，把「看過」直接加進這個人「我的活動」的本機暫存，不用為了一筆觀看紀錄去問 GAS
@@ -232,37 +269,41 @@ async function hashUserId(userId) {
   }
 }
 
-// 讀取順序：公開試算表（最新、最快）→ GitHub 快照（備援）→ GAS。
-// forceRefresh 直接讀 GAS（管理頁用，連過期活動都要）。
+// 活動列表：公開可快取 API。forceRefresh（管理頁/更新鈕）加時間戳避開 edge 快取，
+ // 並在已登入時補上 bankInfo/groupUrl（公開 API 不含這兩欄，管理編輯頁需要原值，
+ // 否則存檔會把匯款資訊與群組連結洗掉；來源是驗證後的 payment 查詢）。
+async function mergePrivateActivityFields(list) {
+  const id = await getIdToken().catch(() => ({}));
+  if (!id.token && !id.devUserId) return list;
+  await Promise.all(list.map(async (a) => {
+    try {
+      const r = await cfApi(`/api/activities/${encodeURIComponent(a.id)}/payment`, { auth: true });
+      a.bankInfo = r.bankInfo || "";
+      a.groupUrl = r.groupUrl || "";
+    } catch (e) { /* 補不到就留空，編輯頁存檔前使用者看得到 */ }
+  }));
+  return list;
+}
+
 async function fetchActivities(forceRefresh) {
-  if (!forceRefresh) {
-    const fromPublic = await fetchPublicActivities();
-    if (fromPublic) return fromPublic.map(normalizeActivity);
-    const fromFile = await fetchActivitiesFile();
-    if (fromFile) return fromFile.map(normalizeActivity);
-  }
-  const params = forceRefresh ? { forceRefresh: "1" } : {};
-  const list = await apiGet("activities", params);
-  return list.map(normalizeActivity);
+  const path = forceRefresh ? `/api/activities?_t=${Date.now()}` : "/api/activities";
+  const list = (await cfApi(path)).map(normalizeActivity);
+  if (forceRefresh) await mergePrivateActivityFields(list);
+  return list;
 }
 
 async function getActivityById(id, forceRefresh) {
-  if (!forceRefresh) {
-    const fromPublic = await fetchPublicActivities();
-    const hit = fromPublic && fromPublic.find(a => String(a.id) === String(id));
-    if (hit) return normalizeActivity(hit);
-    // 公開表只放未過期活動；找不到就往下找 GitHub 快照、再找 GAS
-    const fromFile = await fetchActivitiesFile();
-    if (fromFile) {
-      const found = fromFile.find(a => String(a.id) === String(id));
-      if (found) return normalizeActivity(found);
-      // 快照裡找不到這筆（可能是剛建立、快照還沒來得及更新），退回打 GAS 確認一次，
-      // 不要因為快照沒同步到就直接判斷「這個活動不存在」
-    }
+  const path = `/api/activities/${encodeURIComponent(id)}` + (forceRefresh ? `?_t=${Date.now()}` : "");
+  let raw;
+  try {
+    raw = await cfApi(path);
+  } catch (e) {
+    if (e.status === 404) return null;
+    throw e;
   }
-  const params = forceRefresh ? { id, forceRefresh: "1" } : { id };
-  const a = await apiGet("activity", params);
-  return a ? normalizeActivity(a) : null;
+  const a = normalizeActivity(raw);
+  if (forceRefresh) await mergePrivateActivityFields([a]);
+  return a;
 }
 
 function normalizeActivity(raw) {
@@ -637,41 +678,60 @@ function copyLink(url) {
    候補名單（一般使用者）
    ============================================================ */
 async function joinWaitlist(activityId) {
-  const { userId, displayName } = await requireLogin();
-  return apiPost("joinWaitlist", { activityId, userId, displayName });
+  const { displayName } = await requireLogin();
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/waitlist`,
+    { method: "POST", auth: true, body: { displayName } });
 }
 
 // confirm.html 用：候補者收到通知後回覆 加入 / 取消
+// 後端只允許 notified 確認且重查名額：409 名額已滿、410 通知逾期，文案由後端回傳
 async function confirmWaitlistDecision(activityId, decision) {
-  const { userId, displayName } = await requireLogin();
-  return apiPost("confirm", { activityId, userId, decision, displayName });
+  const { displayName } = await requireLogin();
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/waitlist/confirm`,
+    { method: "POST", auth: true, body: { decision, displayName } });
 }
 
 async function recordConfirmOpen(activityId) {
   try {
-    const { userId, displayName } = await requireLogin();
-    return await apiPost("recordConfirmOpen", { activityId, userId, displayName });
+    const { displayName } = await requireLogin();
+    return await cfApi("/api/visits", { method: "POST", auth: true,
+      body: { activityId, action: "confirm_open", displayName } });
   } catch (e) {
     console.warn("recordConfirmOpen 略過", e);
   }
 }
 
-// confirm.html 用：開頁時先檢查這個人對這個活動是否已經回覆過，避免重複詢問
+// confirm.html 用：回傳 { status } 相容舊形狀；已加入時順便把群組連結放進
+// window.__confirmGroupUrl（公開活動物件不再含 groupUrl）
 async function getMyWaitlistStatus(activityId) {
-  const { userId } = await requireLogin();
-  return apiGet("waitlistStatus", { activityId, userId });
+  await requireLogin();
+  const st = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/my-status`, { auth: true });
+  if (st.joined) {
+    try {
+      const r = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/payment`, { auth: true });
+      window.__confirmGroupUrl = r.groupUrl || "";
+    } catch (e) {}
+  }
+  return { status: st.joined ? "joined" : st.waitlistStatus };
 }
 
-// detail.html 用：這個人對這個活動目前的狀態（已參加 / 候補中…），避免同一個人重複點「參加活動」
+// detail 用：點「查看報名情形」才呼叫。回傳 my-status 並在已加入時附 groupUrl
 async function getMyActivityStatus(activityId) {
-  const { userId } = await requireLogin();
-  return apiGet("myActivityStatus", { activityId, userId });
+  await requireLogin();
+  const st = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/my-status`, { auth: true });
+  if (st.joined) {
+    try {
+      const r = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/payment`, { auth: true });
+      st.groupUrl = r.groupUrl || "";
+    } catch (e) {}
+  }
+  return st;
 }
 
-// me.html（個人頁面）用：這個人打開過／候補過／參加過的所有活動
+// me.html（個人頁面）用
 async function getMyActivities() {
-  const { userId } = await requireLogin();
-  return apiGet("myActivities", { userId });
+  await requireLogin();
+  return cfApi("/api/me/activities", { auth: true });
 }
 
 /* ============================================================
@@ -679,13 +739,13 @@ async function getMyActivities() {
    ============================================================ */
 async function recordVisit(activityId, referrer) {
   try {
-    const { userId, displayName } = await requireLogin();
-    const payload = { activityId, userId, displayName };
+    const { displayName } = await requireLogin();
+    const body = { activityId, action: "open", displayName };
     if (referrer && referrer.refUserId) {
-      payload.refUserId = referrer.refUserId;
-      payload.refDisplayName = referrer.refDisplayName || "";
+      body.refUserId = referrer.refUserId;
+      body.refDisplayName = referrer.refDisplayName || "";
     }
-    return await apiPost("recordVisit", payload);
+    return await cfApi("/api/visits", { method: "POST", auth: true, body });
   } catch (e) {
     console.warn("recordVisit 略過（未登入或環境不支援）", e);
   }
@@ -693,24 +753,27 @@ async function recordVisit(activityId, referrer) {
 
 async function recordShare(activityId, userId, displayName) {
   try {
-    return await apiPost("recordShare", { activityId, userId, displayName });
+    return await cfApi("/api/visits", { method: "POST", auth: true,
+      body: { activityId, action: "shared", displayName } });
   } catch (e) {
     console.warn("recordShare 失敗", e);
   }
 }
 
 async function joinActivity(activityId) {
-  const { userId, displayName } = await requireLogin();
-  return apiPost("joinActivity", { activityId, userId, displayName });
+  const { displayName } = await requireLogin();
+  // 409 = 名額已滿（後端條件式 INSERT 防超賣），錯誤文案直接顯示給使用者
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/join`,
+    { method: "POST", auth: true, body: { displayName } });
 }
 
 async function fetchNextActivityId() {
-  const res = await apiGet("nextActivityId");
+  const res = await cfApi("/api/activities/next-id", { auth: true });
   return res.id;
 }
 
 async function fetchCoverImages() {
-  return apiGet("coverImages");
+  return cfApi("/api/cover-images");
 }
 
 function pickRandom(arr, n) {
@@ -846,28 +909,13 @@ function setupRefreshButton(btnEl, timeLabelEl, fetchedAt, onRefresh) {
    管理者申請 / 檢查（一般使用者）
    ============================================================ */
 async function applyManager() {
-  const { userId, displayName } = await requireLogin();
-  return apiPost("applyManager", { userId, displayName });
+  const { displayName } = await requireLogin();
+  return cfApi("/api/manager/apply", { method: "POST", auth: true, body: { displayName } });
 }
 
-// 讀公開試算表上的（原本是 GitHub 上的）輕量管理者名單檔；讀不到（還沒設定 GH_TOKEN、檔案還不存在、或網路問題）
-// 都回傳 null，讓呼叫端知道要退回原本呼叫 GAS 的方式，不當作真正的錯誤。
-async function fetchManagersFile() {
-  return fetchPublicJson("managers"); // { approved: [雜湊], pending: [雜湊] } 或 null
-}
-
-// 直接讀 GitHub 上的名單檔（純靜態檔案，沒有 GAS 冷啟動，也不需要另外快取），
-// 讀不到才退回原本呼叫 GAS 的 isManager action——確保沒設定 GH_TOKEN 時系統照樣能運作。
-// 回傳格式跟原本的 apiGet("isManager", ...) 完全一樣（{status: "approved"|"pending"|null}），
-// 呼叫端（guardManagerPage／setupManagerArea）不用跟著改。
+// 管理者名單不再放公開表：直接問 /api（需 ID token）。userId 參數保留相容舊呼叫端。
 async function checkIsManager(userId) {
-  const [file, hashed] = await Promise.all([fetchManagersFile(), hashUserId(userId)]);
-  if (file && hashed) {
-    if (Array.isArray(file.approved) && file.approved.includes(hashed)) return { status: "approved" };
-    if (Array.isArray(file.pending) && file.pending.includes(hashed)) return { status: "pending" };
-    return { status: null };
-  }
-  return apiGet("isManager", { userId });
+  return cfApi("/api/me/manager", { auth: true });
 }
 
 // 管理頁共用的守門邏輯：確認 LINE 登入 → 確認是核准管理者，就直接放行，
@@ -904,90 +952,83 @@ async function guardManagerPage(mountEl, renderContent) {
    managers 分頁手動新增一列、status 填 approved 來「開國」。
    ============================================================ */
 async function adminGetWaitlist(activityId, requestedBy) {
-  return apiGet("waitlist", { activityId, requestedBy });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/waitlist`, { auth: true });
 }
 
 async function adminGetAllWaitlist(requestedBy) {
-  return apiGet("allWaitlist", { requestedBy });
+  return cfApi("/api/waitlist", { auth: true });
 }
 
 async function adminNotify(activityId, targetUserId, requestedBy, requestedByName) {
-  return apiPost("notify", { activityId, targetUserId, requestedBy, requestedByName });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/waitlist/notify`,
+    { method: "POST", auth: true, body: { targetUserId } });
 }
 
 async function adminCreateActivity(fields, requestedBy) {
-  return apiPost("createActivity", { ...fields, requestedBy });
+  return cfApi("/api/activities", { method: "POST", auth: true, body: fields });
 }
 
 async function adminUpdateActivity(fields, requestedBy) {
-  return apiPost("updateActivity", { ...fields, requestedBy });
+  const { id, ...rest } = fields;
+  return cfApi(`/api/activities/${encodeURIComponent(id)}`,
+    { method: "PATCH", auth: true, body: rest });
 }
 
 async function adminGetWaitlistCount(activityId, requestedBy) {
-  return apiGet("waitlistCount", { activityId, requestedBy });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/waitlist-count`, { auth: true });
 }
 
 async function fetchOrganizerPresets() {
-  return apiGet("organizerPresets");
+  return cfApi("/api/organizer-presets");
 }
 
 async function addOrganizerPreset(name, lineUrl, requestedBy) {
-  return apiPost("addOrganizerPreset", { name, lineUrl, requestedBy });
+  return cfApi("/api/organizer-presets", { method: "POST", auth: true, body: { name, lineUrl } });
 }
 
 async function adminGetManagers(requestedBy) {
-  return apiGet("managers", { requestedBy });
+  return cfApi("/api/managers", { auth: true });
 }
 
+// 後端只有單一活動的 visits；不指定活動時逐活動合併（管理者低頻使用）
 async function adminGetVisitLog(requestedBy, activityId) {
-  const params = { requestedBy };
-  if (activityId) params.activityId = activityId;
-  return apiGet("visitLog", params);
+  if (activityId) {
+    return cfApi(`/api/activities/${encodeURIComponent(activityId)}/visits`, { auth: true });
+  }
+  const acts = await fetchActivities();
+  const logs = await Promise.all(acts.map(a =>
+    cfApi(`/api/activities/${encodeURIComponent(a.id)}/visits`, { auth: true }).catch(() => [])));
+  return logs.flat().sort((x, y) => (y.rawTime || 0) - (x.rawTime || 0));
 }
 
 async function adminDecideManager(userId, decision, requestedBy) {
-  return apiPost("decideManager", { userId, decision, requestedBy });
+  return cfApi("/api/managers", { method: "PATCH", auth: true, body: { userId, decision } });
 }
 
 async function adminDeleteManager(userId, requestedBy) {
-  return apiPost("deleteManager", { userId, requestedBy });
+  return cfApi("/api/managers", { method: "DELETE", auth: true, body: { userId } });
 }
 
+// 公開表同步已退場：保留函式讓舊按鈕不報錯，實際不需同步
 async function adminSyncManagersFile(requestedBy) {
-  return apiPost("syncManagersFile", { requestedBy });
+  return { ok: true, skipped: true };
 }
 
 async function adminSyncActivitiesFile(requestedBy) {
-  return apiPost("syncActivitiesFile", { requestedBy });
+  return { ok: true, skipped: true };
 }
 
 // 管理員功能表的「🔄 立即同步所有活動」：任何頁面的按鈕只要加上 class="js-sync-all" 就會生效。
 // 會讓 GAS 重讀 Sheet、整份重寫公開試算表與 GitHub 備援快照，失敗時直接顯示原因。
 const SYNC_ALL_LABEL = "🔄 立即同步所有活動";
 async function syncAllActivitiesFromMenu(btn) {
-  if (!confirm("把 Sheet 上所有活動與報到調查重新發布到公開表。\n\n平常不用按；直接改過 Sheet 想馬上生效，或懷疑資料沒同步時再用。\n\n要繼續嗎？")) return;
-  const profile = await getCurrentProfileIfAvailable();
-  if (!profile) { alert("請先用 LINE 登入"); return; }
-  btn.disabled = true;
-  btn.textContent = "同步中…";
+  // Cloudflare 版資料即時讀 D1，沒有公開表要同步；只清本機暫存讓列表/詳情重讀
   try {
-    const res = await adminSyncActivitiesFile(profile.userId);
-    // 清掉這支手機上的活動暫存，回到列表／詳情就會讀到剛發布的最新資料
-    try {
-      Object.keys(localStorage).forEach(k => {
-        if (k === cacheKey("activities_list") || k.indexOf(cacheKey("activity:")) === 0) localStorage.removeItem(k);
-      });
-    } catch (e) {}
-    alert(`同步完成${res && res.count != null ? `：公開表共 ${res.count} 筆未過期活動` : ""}` +
-      (res && res.rounds != null ? `、${res.rounds} 次報到調查` : "") +
-      (res && res.removedLog ? `（移除 ${res.removedLog} 筆已刪除報到的紀錄）` : "") +
-      (res && res.githubWarning ? `\n\n⚠️ ${res.githubWarning}（不影響前端顯示）` : ""));
-  } catch (e) {
-    alert("同步失敗：" + e.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = SYNC_ALL_LABEL;
-  }
+    Object.keys(localStorage).forEach(k => {
+      if (k === cacheKey("activities_list") || k.indexOf(cacheKey("activity:")) === 0) localStorage.removeItem(k);
+    });
+  } catch (e) {}
+  alert("已清除本機暫存。活動資料現在即時讀取，不需要同步。");
 }
 document.addEventListener("click", e => {
   const btn = e.target.closest && e.target.closest(".js-sync-all");
@@ -998,15 +1039,27 @@ document.addEventListener("click", e => {
    支付登記（匯款/LINE Pay/現金）
    ============================================================ */
 async function apiGetMyPayment(activityId, userId) {
-  return apiGet("myPayment", { activityId, userId });
+  const r = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/payment`, { auth: true });
+  return r.payment || null;
+}
+
+// register.html payInfo 用：公開活動物件不含 bankInfo，驗證後補上
+async function fillPaymentInfo(activity) {
+  try {
+    const r = await cfApi(`/api/activities/${encodeURIComponent(activity.id)}/payment`, { auth: true });
+    activity.bankInfo = r.bankInfo || "";
+    activity.groupUrl = r.groupUrl || "";
+  } catch (e) { console.warn("讀取匯款資訊失敗", e); }
+  return activity;
 }
 
 async function apiGetPayments(requestedBy, activityId) {
-  return apiGet("payments", { requestedBy, activityId });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/payments`, { auth: true });
 }
 
 async function apiSubmitPayment(activityId, userId, displayName, method, last4) {
-  return apiPost("submitPayment", { activityId, userId, displayName, method, last4 });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/payment`,
+    { method: "PUT", auth: true, body: { displayName, method, last4 } });
 }
 
 // register.html 用，跟 detailUrl() 同樣邏輯（liff.line.me 帶路徑格式，已經實測過可以正常運作）
@@ -1728,7 +1781,7 @@ async function fetchRegistrationStatusFile(activityId) {
 }
 
 async function apiGetRegistrations(requestedBy, activityId) {
-  return apiGet("registrations", { requestedBy, activityId });
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/registrations`, { auth: true });
 }
 
 // 讀公開試算表上的（原本是 GitHub 上的）「userId → serial」對照表，給「我的活動」用來找出自己的 serial 是什麼
