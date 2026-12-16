@@ -1,96 +1,551 @@
-// event-go Cloudflare Worker 入口（搬遷第一期骨架）
+// event-go Cloudflare Worker（第一期：核心活動／報名／候補／管理者／付款／造訪）
 //
-// 現況：路由骨架。/api/health 可用；第一期端點先回 501 not_implemented 佔位，
-// 之後逐支接上 D1（binding 名稱 DB）與 LINE ID token 驗證。
-// 非 /api 路徑交給 static assets（wrangler.jsonc 的 run_worker_first 只攔 /api/*，
-// 這裡的 fallback 是保險）。
+// 行為基準：現行 GAS Code.txt（2026-12-15 版）。與 GAS 的刻意差異：
+// 1. 身分改由 LINE ID token 後端驗證（Authorization: Bearer <idToken>），
+//    不再信任前端傳的 userId。displayName 以 token 的 name claim 為準，
+//    body.displayName 只作 fallback。
+// 2. joined 一律 COUNT(registrations)，不存計數器。
+// 3. confirm（候補確認）只允許 notified 狀態，且確認當下重查名額
+//    （GAS 版 waiting 也可確認、且不重查名額）——待使用者確認的修法。
+// 4. 候補 expired/cancelled 後可重新排隊（重置為 waiting）
+//    （GAS 版回 already 不重排）——待使用者確認的修法。
+// 5. 公開 API 不含 bankInfo/groupUrl；groupUrl 只在 join/confirm 成功、
+//    payment 查詢（已驗證）時回傳。bankInfo 只在 payment 查詢回傳。
+// 6. 錯誤回 { error: "訊息" } 並帶 HTTP status（GAS 版一律 200）。
 //
-// 快取分層（定案）：
-// - 公開活動列表/內容可 edge 快取，內容不含 bank_info / group_url / 個人狀態。
-// - 個人狀態（my-status 等）一律 private, no-store，且只在使用者點
-//   「查看報名情形」後才由前端呼叫，detail 首屏不查。
-// - 報名寫入當下在 D1 條件式檢查名額，快取內容不決定是否超賣。
+// 快取分層（定案）：公開列表/詳情可 edge 快取；個人/管理端點 private,no-store。
+// detail 首屏不查個人狀態，使用者點「查看報名情形」才打 my-status。
+// 點歌維持 GAS+gviz，不在此實作；報到/名單為第二期。
 
 const CACHE_PUBLIC_LIST = "public, s-maxage=60, stale-while-revalidate=300";
 const CACHE_PUBLIC_DETAIL = "public, s-maxage=120, stale-while-revalidate=600";
 const CACHE_PRIVATE = "private, no-store";
+const NOTIFY_EXPIRE_HOURS = 24;
 
-// 第一期端點表（依《第一期對照表》action → 端點）。
-// auth: "public" 可快取；"user" 需 LINE ID token；"manager" 另需 managers.status=approved。
-const ROUTES = [
-  // 公開、可快取
-  { method: "GET", pattern: /^\/api\/activities$/, name: "GET /api/activities", auth: "public", cache: CACHE_PUBLIC_LIST },
-  { method: "GET", pattern: /^\/api\/activities\/next-id$/, name: "GET /api/activities/next-id", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "GET", pattern: /^\/api\/activities\/([^/]+)$/, name: "GET /api/activities/:id", auth: "public", cache: CACHE_PUBLIC_DETAIL },
-  { method: "GET", pattern: /^\/api\/cover-images$/, name: "GET /api/cover-images", auth: "public", cache: CACHE_PUBLIC_LIST },
-  { method: "GET", pattern: /^\/api\/organizer-presets$/, name: "GET /api/organizer-presets", auth: "public", cache: CACHE_PUBLIC_LIST },
-
-  // 需 LINE ID token、no-store
-  { method: "GET", pattern: /^\/api\/activities\/([^/]+)\/my-status$/, name: "GET /api/activities/:id/my-status", auth: "user", cache: CACHE_PRIVATE },
-  { method: "GET", pattern: /^\/api\/me\/activities$/, name: "GET /api/me/activities", auth: "user", cache: CACHE_PRIVATE },
-  { method: "POST", pattern: /^\/api\/activities\/([^/]+)\/join$/, name: "POST /api/activities/:id/join", auth: "user", cache: CACHE_PRIVATE },
-  { method: "POST", pattern: /^\/api\/activities\/([^/]+)\/waitlist$/, name: "POST /api/activities/:id/waitlist", auth: "user", cache: CACHE_PRIVATE },
-  { method: "POST", pattern: /^\/api\/activities\/([^/]+)\/waitlist\/confirm$/, name: "POST /api/activities/:id/waitlist/confirm", auth: "user", cache: CACHE_PRIVATE },
-  { method: "GET", pattern: /^\/api\/activities\/([^/]+)\/payment$/, name: "GET /api/activities/:id/payment", auth: "user", cache: CACHE_PRIVATE },
-  { method: "PUT", pattern: /^\/api\/activities\/([^/]+)\/payment$/, name: "PUT /api/activities/:id/payment", auth: "user", cache: CACHE_PRIVATE },
-  { method: "POST", pattern: /^\/api\/visits$/, name: "POST /api/visits", auth: "user", cache: CACHE_PRIVATE },
-  { method: "GET", pattern: /^\/api\/me\/manager$/, name: "GET /api/me/manager", auth: "user", cache: CACHE_PRIVATE },
-  { method: "POST", pattern: /^\/api\/manager\/apply$/, name: "POST /api/manager/apply", auth: "user", cache: CACHE_PRIVATE },
-
-  // 管理者（token 驗證 + managers.status=approved）
-  { method: "POST", pattern: /^\/api\/activities$/, name: "POST /api/activities", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "PATCH", pattern: /^\/api\/activities\/([^/]+)$/, name: "PATCH /api/activities/:id", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "GET", pattern: /^\/api\/activities\/([^/]+)\/registrations$/, name: "GET /api/activities/:id/registrations", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "GET", pattern: /^\/api\/activities\/([^/]+)\/waitlist$/, name: "GET /api/activities/:id/waitlist", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "GET", pattern: /^\/api\/waitlist$/, name: "GET /api/waitlist", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "POST", pattern: /^\/api\/activities\/([^/]+)\/waitlist\/notify$/, name: "POST /api/activities/:id/waitlist/notify", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "GET", pattern: /^\/api\/activities\/([^/]+)\/payments$/, name: "GET /api/activities/:id/payments", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "GET", pattern: /^\/api\/activities\/([^/]+)\/visits$/, name: "GET /api/activities/:id/visits", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "GET", pattern: /^\/api\/managers$/, name: "GET /api/managers", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "PATCH", pattern: /^\/api\/managers$/, name: "PATCH /api/managers", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "DELETE", pattern: /^\/api\/managers$/, name: "DELETE /api/managers", auth: "manager", cache: CACHE_PRIVATE },
-  { method: "POST", pattern: /^\/api\/organizer-presets$/, name: "POST /api/organizer-presets", auth: "manager", cache: CACHE_PRIVATE },
-];
-
-function json(body, status, cacheControl) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": cacheControl || CACHE_PRIVATE,
-    },
-  });
+class ApiError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
 }
 
+function json(body, status = 200, cache = CACHE_PRIVATE) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": cache },
+  });
+}
+const nowIso = () => new Date().toISOString();
+const s = (v) => (v === null || v === undefined ? "" : String(v));
+
+// GAS formatTaipei：yyyy/M/d HH:mm:ss（台北）
+function formatTaipei(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return s(iso);
+  const p = Object.fromEntries(
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Taipei", year: "numeric", month: "numeric", day: "numeric",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    }).formatToParts(d).map((x) => [x.type, x.value])
+  );
+  return `${p.year}/${Number(p.month)}/${Number(p.day)} ${p.hour}:${p.minute}:${p.second}`;
+}
+function todayTaipei() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei" }).format(new Date());
+}
+
+// ---------- 身分驗證 ----------
+// 正式：POST https://api.line.me/oauth2/v2.1/verify（id_token + client_id）
+// 本地煙霧測試專用：env.ALLOW_DEV_AUTH==="1" 時接受 X-Dev-User-Id header，
+// 正式環境絕對不要設定 ALLOW_DEV_AUTH。
+async function authenticate(request, env) {
+  if (env.ALLOW_DEV_AUTH === "1") {
+    const devId = request.headers.get("x-dev-user-id");
+    if (devId) return { userId: devId, displayName: request.headers.get("x-dev-display-name") || "" };
+  }
+  const auth = request.headers.get("authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!token) throw new ApiError(401, "缺少 LINE ID token");
+  if (!env.LINE_LOGIN_CHANNEL_ID) throw new ApiError(503, "尚未設定 LINE_LOGIN_CHANNEL_ID");
+  const resp = await fetch("https://api.line.me/oauth2/v2.1/verify", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ id_token: token, client_id: env.LINE_LOGIN_CHANNEL_ID }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.sub) throw new ApiError(401, "LINE ID token 驗證失敗");
+  return { userId: data.sub, displayName: data.name || "" };
+}
+
+async function requireManager(env, user) {
+  const row = await env.DB.prepare("SELECT status FROM managers WHERE user_id=?").bind(user.userId).first();
+  if (!row || row.status !== "approved") throw new ApiError(403, "此帳號沒有管理權限");
+}
+
+// ---------- 活動物件（形狀貼近 GAS rowObjToActivity） ----------
+function activityToPublic(r) {
+  let itineraryDays = [];
+  try { itineraryDays = JSON.parse(r.itinerary_days || "[]"); } catch { itineraryDays = []; }
+  if (!Array.isArray(itineraryDays)) itineraryDays = [];
+  while (itineraryDays.length < 10) itineraryDays.push("");
+  return {
+    id: s(r.id), title: s(r.title), cover: s(r.cover_image), area: s(r.area),
+    date: s(r.date_text), eventDate: s(r.event_date).slice(0, 10), price: s(r.price),
+    capacity: Number(r.capacity) || 0, joined: Number(r.joined) || 0,
+    waitlistOpen: s(r.waitlist_status).trim().toLowerCase() !== "closed",
+    notes: s(r.notes), itinerary: s(r.itinerary), days: Number(r.days) || 0,
+    itineraryDays, youtubeLinks: s(r.youtube_links), mapLinks: s(r.map_links),
+    organizerName: s(r.organizer_name), organizerLineUrl: s(r.organizer_line_url),
+    // bankInfo / groupUrl 刻意不進公開物件
+  };
+}
+const ACTIVITY_SELECT = `SELECT a.*, (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) AS joined
+  FROM activities a`;
+async function getActivityRow(env, id) {
+  return env.DB.prepare(`${ACTIVITY_SELECT} WHERE a.id=?`).bind(id).first();
+}
+
+// 前端/GAS 兩種欄名都接受：camelCase（前端物件）與 snake_case（Sheet 表頭）
+const FIELD_MAP = {
+  title: "title", cover: "cover_image", cover_image: "cover_image", area: "area",
+  date: "date_text", date_text: "date_text", eventDate: "event_date", event_date: "event_date",
+  price: "price", capacity: "capacity", waitlist_status: "waitlist_status",
+  notes: "notes", itinerary: "itinerary", days: "days",
+  youtubeLinks: "youtube_links", youtube_links: "youtube_links",
+  mapLinks: "map_links", map_links: "map_links",
+  organizerName: "organizer_name", organizer_name: "organizer_name",
+  organizerLineUrl: "organizer_line_url", organizer_line_url: "organizer_line_url",
+  groupUrl: "group_url", group_url: "group_url", bankInfo: "bank_info", bank_info: "bank_info",
+};
+function activityFieldsFromBody(body) {
+  const out = {};
+  for (const [k, col] of Object.entries(FIELD_MAP)) {
+    if (body[k] !== undefined) out[col] = body[k];
+  }
+  if (body.waitlistOpen !== undefined) out.waitlist_status = body.waitlistOpen ? "open" : "closed";
+  let days = null;
+  if (Array.isArray(body.itineraryDays)) days = body.itineraryDays;
+  else if (body.itinerary_day1 !== undefined) days = [1,2,3,4,5,6,7,8,9,10].map((n) => body["itinerary_day" + n] || "");
+  if (days) out.itinerary_days = JSON.stringify(days.map((x) => s(x)));
+  if (out.capacity !== undefined) out.capacity = Number(out.capacity) || 0;
+  if (out.days !== undefined) out.days = Number(out.days) || 0;
+  if (out.event_date !== undefined) out.event_date = s(out.event_date).slice(0, 10);
+  return out;
+}
+async function purgeActivityCache(request, id) {
+  try {
+    const origin = new URL(request.url).origin;
+    await caches.default.delete(`${origin}/api/activities`);
+    if (id) await caches.default.delete(`${origin}/api/activities/${encodeURIComponent(id)}`);
+  } catch { /* 快取清除失敗不擋主流程，靠 s-maxage 自然過期 */ }
+}
+
+// ---------- 候補逾期懶判定（maybeExpireWaitlistRow 移植） ----------
+async function expireWaitlist(env, activityId, userId) {
+  const cutoff = new Date(Date.now() - NOTIFY_EXPIRE_HOURS * 3600000).toISOString();
+  const where = activityId
+    ? "activity_id=? AND user_id=? AND status='notified' AND notified_at IS NOT NULL AND notified_at<?"
+    : "status='notified' AND notified_at IS NOT NULL AND notified_at<?";
+  const binds = activityId ? [activityId, userId, cutoff] : [cutoff];
+  const stale = await env.DB.prepare(`SELECT activity_id,user_id,display_name FROM waitlist WHERE ${where}`)
+    .bind(...binds).all();
+  for (const r of stale.results || []) {
+    await env.DB.prepare("UPDATE waitlist SET status='expired' WHERE activity_id=? AND user_id=? AND status='notified'")
+      .bind(r.activity_id, r.user_id).run();
+    await logVisit(env, { activityId: r.activity_id, userId: r.user_id, displayName: r.display_name, action: "waitlist_expired" });
+  }
+}
+async function logVisit(env, { activityId, userId, displayName, action, refUserId, refDisplayName }) {
+  await env.DB.prepare(
+    "INSERT INTO visits (ts,user_id,display_name,activity_id,action,ref_user_id,ref_display_name) VALUES (?,?,?,?,?,?,?)"
+  ).bind(nowIso(), userId || null, displayName || "", activityId || null, action, refUserId || "", refDisplayName || "").run();
+}
+
+// ---------- LINE 推播（pushFlex 移植） ----------
+async function pushFlex(env, userId, bubble, altText) {
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN) return { ok: false, skipped: true, error: "尚未設定 LINE_CHANNEL_ACCESS_TOKEN" };
+  const resp = await fetch("https://api.line.me/v2/bot/message/push", {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+    body: JSON.stringify({ to: userId, messages: [{ type: "flex", altText, contents: bubble }] }),
+  });
+  return { ok: resp.ok, status: resp.status };
+}
+
+// ---------- 路由 ----------
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
-
+    const method = request.method;
     if (!path.startsWith("/api/")) {
-      // 理論上 run_worker_first 只攔 /api/*，這裡是保險 fallback。
       if (env.ASSETS) return env.ASSETS.fetch(request);
       return new Response("Not found", { status: 404 });
     }
-
-    if (path === "/api/health" && request.method === "GET") {
-      return json(
-        { ok: true, phase: 1, ts: new Date().toISOString(), db: Boolean(env.DB) },
-        200,
-        CACHE_PRIVATE
-      );
-    }
-
-    for (const route of ROUTES) {
-      if (route.method === request.method && route.pattern.test(path)) {
-        return json(
-          { error: "not_implemented", endpoint: route.name, auth: route.auth },
-          501,
-          route.cache
-        );
+    try {
+      if (path === "/api/health" && method === "GET") {
+        let db = false;
+        if (env.DB) { try { await env.DB.prepare("SELECT 1").first(); db = true; } catch { db = false; } }
+        return json({ ok: true, phase: 1, ts: nowIso(), db });
       }
-    }
+      if (!env.DB) throw new ApiError(503, "D1 尚未綁定（binding DB）");
+      const body = ["POST", "PUT", "PATCH", "DELETE"].includes(method)
+        ? await request.json().catch(() => ({})) : {};
+      const seg = path.split("/").filter(Boolean); // ["api", ...]
+      const id = seg[1] === "activities" && seg[2] ? decodeURIComponent(seg[2]) : null;
 
-    return json({ error: "not_found", path }, 404, CACHE_PRIVATE);
+      // ===== 公開 =====
+      if (method === "GET" && path === "/api/activities") {
+        const { results } = await env.DB.prepare(`${ACTIVITY_SELECT} ORDER BY a.event_date, a.id`).all();
+        return json(results.map(activityToPublic), 200, CACHE_PUBLIC_LIST);
+      }
+      if (method === "GET" && path === "/api/cover-images") {
+        const { results } = await env.DB.prepare("SELECT url FROM cover_images").all();
+        return json(results.map((r) => s(r.url).trim()).filter((u) => /^https?:\/\//.test(u)), 200, CACHE_PUBLIC_LIST);
+      }
+      if (method === "GET" && path === "/api/organizer-presets") {
+        const { results } = await env.DB.prepare("SELECT name,line_url FROM organizer_presets").all();
+        return json(results.map((r) => ({ name: s(r.name).trim(), lineUrl: s(r.line_url).trim() }))
+          .filter((p) => p.name || p.lineUrl), 200, CACHE_PUBLIC_LIST);
+      }
+      if (method === "GET" && id && seg.length === 3 && id !== "next-id") {
+        const row = await getActivityRow(env, id);
+        if (!row) throw new ApiError(404, "找不到這個活動");
+        return json(activityToPublic(row), 200, CACHE_PUBLIC_DETAIL);
+      }
+
+      // 以下全部需驗證身分
+      const user = await authenticate(request, env);
+      const displayName = user.displayName || s(body.displayName);
+
+      // ===== 個人 =====
+      if (method === "GET" && id && seg[3] === "my-status") {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        await expireWaitlist(env, id, user.userId);
+        const reg = await env.DB.prepare("SELECT 1 AS x FROM registrations WHERE activity_id=? AND user_id=?")
+          .bind(id, user.userId).first();
+        const wl = await env.DB.prepare("SELECT status FROM waitlist WHERE activity_id=? AND user_id=?")
+          .bind(id, user.userId).first();
+        const waitlistStatus = wl ? wl.status : null;
+        const joined = Boolean(reg) || waitlistStatus === "joined";
+        const capacity = Number(act.capacity) || 0;
+        const joinedCount = Number(act.joined) || 0;
+        return json({
+          joined, waitlistStatus, capacity, joinedCount,
+          waitlistOpen: s(act.waitlist_status).trim().toLowerCase() !== "closed",
+          full: capacity > 0 && joinedCount >= capacity,
+        });
+      }
+      if (method === "GET" && path === "/api/me/activities") {
+        await expireWaitlist(env, null, null);
+        const [visits, regs, wls, acts] = await Promise.all([
+          env.DB.prepare("SELECT DISTINCT activity_id,action FROM visits WHERE user_id=?").bind(user.userId).all(),
+          env.DB.prepare("SELECT activity_id FROM registrations WHERE user_id=?").bind(user.userId).all(),
+          env.DB.prepare("SELECT activity_id,status FROM waitlist WHERE user_id=?").bind(user.userId).all(),
+          env.DB.prepare("SELECT id,title,date_text,event_date,cover_image FROM activities").all(),
+        ]);
+        const actMap = Object.fromEntries(acts.results.map((a) => [a.id, a]));
+        const seen = new Set(), joinedIds = new Set(), wlMap = {};
+        for (const v of visits.results) { seen.add(v.activity_id); if (v.action === "joined") joinedIds.add(v.activity_id); }
+        for (const r of regs.results) { joinedIds.add(r.activity_id); seen.add(r.activity_id); }
+        for (const w of wls.results) { wlMap[w.activity_id] = w.status; if (w.status === "joined") joinedIds.add(w.activity_id); }
+        const today = todayTaipei();
+        const result = [];
+        for (const aid of new Set([...seen, ...Object.keys(wlMap)])) {
+          const act = actMap[aid];
+          if (!act) continue;
+          const eventDate = s(act.event_date).slice(0, 10);
+          result.push({
+            activityId: aid, title: s(act.title), date: s(act.date_text), eventDate,
+            cover: s(act.cover_image),
+            category: joinedIds.has(aid) ? "joined" : wlMap[aid] ? "waitlisted" : "viewed",
+            waitlistStatus: wlMap[aid] || null,
+            expired: /^\d{4}-\d{2}-\d{2}$/.test(eventDate) && eventDate < today,
+          });
+        }
+        return json(result);
+      }
+      if (method === "POST" && id && seg[3] === "join") {
+        // 條件式 INSERT 防超賣：capacity=0 不限（GAS 規則）；單一 SQL 原子檢查+寫入
+        const ins = await env.DB.prepare(
+          `INSERT INTO registrations (activity_id,user_id,display_name,source,created_at)
+           SELECT a.id,?,?, 'direct',? FROM activities a
+           WHERE a.id=? AND (a.capacity=0 OR (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) < a.capacity)
+           ON CONFLICT(activity_id,user_id) DO NOTHING`
+        ).bind(user.userId, displayName, nowIso(), id).run();
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        if (ins.meta.changes === 1) {
+          await logVisit(env, { activityId: id, userId: user.userId, displayName, action: "joined" });
+          ctx.waitUntil(purgeActivityCache(request, id));
+          return json({ ok: true, already: false, groupUrl: s(act.group_url) });
+        }
+        const reg = await env.DB.prepare("SELECT 1 AS x FROM registrations WHERE activity_id=? AND user_id=?")
+          .bind(id, user.userId).first();
+        if (reg) return json({ ok: true, already: true, groupUrl: s(act.group_url) });
+        throw new ApiError(409, "活動名額已滿，請改為加入候補名單");
+      }
+      if (method === "POST" && id && seg[3] === "waitlist" && seg.length === 4) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        await expireWaitlist(env, id, user.userId);
+        const reg = await env.DB.prepare("SELECT 1 AS x FROM registrations WHERE activity_id=? AND user_id=?")
+          .bind(id, user.userId).first();
+        if (reg) return json({ ok: true, already: true, status: "joined" });
+        const wl = await env.DB.prepare("SELECT status FROM waitlist WHERE activity_id=? AND user_id=?")
+          .bind(id, user.userId).first();
+        if (wl && ["waiting", "notified", "joined"].includes(wl.status)) {
+          return json({ ok: true, already: true, status: wl.status });
+        }
+        if (wl) { // expired/cancelled 可重新排（修法，待確認）
+          await env.DB.prepare(
+            "UPDATE waitlist SET status='waiting',display_name=?,created_at=?,notified_at=NULL,responded_at=NULL WHERE activity_id=? AND user_id=?"
+          ).bind(displayName, nowIso(), id, user.userId).run();
+        } else {
+          await env.DB.prepare(
+            "INSERT INTO waitlist (activity_id,user_id,display_name,status,created_at) VALUES (?,?,?,'waiting',?)"
+          ).bind(id, user.userId, displayName, nowIso()).run();
+        }
+        await logVisit(env, { activityId: id, userId: user.userId, displayName, action: "waitlisted" });
+        return json({ ok: true, already: false, status: "waiting" });
+      }
+      if (method === "POST" && id && seg[3] === "waitlist" && seg[4] === "confirm") {
+        const decision = body.decision === "cancel" ? "cancel" : "join";
+        await expireWaitlist(env, id, user.userId);
+        const wl = await env.DB.prepare("SELECT status FROM waitlist WHERE activity_id=? AND user_id=?")
+          .bind(id, user.userId).first();
+        if (!wl) throw new ApiError(404, "找不到候補紀錄，請先加入候補名單");
+        if (wl.status === "expired") throw new ApiError(410, "此次通知已逾24小時，名額可能已釋出給其他人，請聯繫主辦人");
+        if (wl.status === "joined" || wl.status === "cancelled") throw new ApiError(409, "您已經回覆過了");
+        if (wl.status !== "notified") throw new ApiError(409, "尚未收到遞補通知，無法確認加入"); // 修法，待確認
+        if (decision === "cancel") {
+          await env.DB.prepare("UPDATE waitlist SET status='cancelled',responded_at=? WHERE activity_id=? AND user_id=? AND status='notified'")
+            .bind(nowIso(), id, user.userId).run();
+          await logVisit(env, { activityId: id, userId: user.userId, displayName, action: "waitlist_confirmed_cancel" });
+          return json({ ok: true, groupUrl: null });
+        }
+        // 確認當下重查名額（修法，待確認）：條件式 INSERT，滿了不改候補狀態
+        const ins = await env.DB.prepare(
+          `INSERT INTO registrations (activity_id,user_id,display_name,source,created_at)
+           SELECT a.id,?,?, 'waitlist',? FROM activities a
+           WHERE a.id=? AND (a.capacity=0 OR (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) < a.capacity)
+           ON CONFLICT(activity_id,user_id) DO NOTHING`
+        ).bind(user.userId, displayName, nowIso(), id).run();
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        if (ins.meta.changes !== 1) {
+          const reg = await env.DB.prepare("SELECT 1 AS x FROM registrations WHERE activity_id=? AND user_id=?")
+            .bind(id, user.userId).first();
+          if (!reg) throw new ApiError(409, "名額已滿，請聯繫主辦人");
+        }
+        await env.DB.prepare("UPDATE waitlist SET status='joined',responded_at=? WHERE activity_id=? AND user_id=?")
+          .bind(nowIso(), id, user.userId).run();
+        await logVisit(env, { activityId: id, userId: user.userId, displayName, action: "waitlist_confirmed_join" });
+        ctx.waitUntil(purgeActivityCache(request, id));
+        return json({ ok: true, groupUrl: s(act.group_url) });
+      }
+      if (id && seg[3] === "payment" && (method === "GET" || method === "PUT")) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        if (method === "PUT") {
+          if (!body.method) throw new ApiError(400, "缺少必要欄位");
+          const existing = await env.DB.prepare("SELECT 1 AS x FROM payments WHERE activity_id=? AND user_id=?")
+            .bind(id, user.userId).first();
+          await env.DB.prepare(
+            `INSERT INTO payments (activity_id,user_id,display_name,method,last4,created_at,updated_at)
+             VALUES (?,?,?,?,?,?,?)
+             ON CONFLICT(activity_id,user_id) DO UPDATE SET display_name=excluded.display_name,
+               method=excluded.method,last4=excluded.last4,updated_at=excluded.updated_at`
+          ).bind(id, user.userId, displayName, s(body.method), s(body.last4), nowIso(), nowIso()).run();
+          return json({ ok: true, already: Boolean(existing) });
+        }
+        const p = await env.DB.prepare("SELECT * FROM payments WHERE activity_id=? AND user_id=?")
+          .bind(id, user.userId).first();
+        return json({
+          ok: true,
+          payment: p ? {
+            activityId: p.activity_id, userId: p.user_id, displayName: s(p.display_name),
+            method: p.method, last4: s(p.last4),
+            createdAt: formatTaipei(p.created_at), updatedAt: formatTaipei(p.updated_at),
+          } : null,
+          bankInfo: s(act.bank_info), groupUrl: s(act.group_url),
+        });
+      }
+      if (method === "POST" && path === "/api/visits") {
+        const action = s(body.action || "open");
+        if (!["open", "shared", "confirm_open"].includes(action)) throw new ApiError(400, "不支援的 action");
+        if (!body.activityId) throw new ApiError(400, "缺少 activityId");
+        await logVisit(env, {
+          activityId: s(body.activityId), userId: user.userId, displayName, action,
+          refUserId: s(body.refUserId), refDisplayName: s(body.refDisplayName),
+        });
+        return json({ ok: true });
+      }
+      if (method === "GET" && path === "/api/me/manager") {
+        const row = await env.DB.prepare("SELECT status FROM managers WHERE user_id=?").bind(user.userId).first();
+        return json({ status: row ? row.status : null });
+      }
+      if (method === "POST" && path === "/api/manager/apply") {
+        const row = await env.DB.prepare("SELECT status FROM managers WHERE user_id=?").bind(user.userId).first();
+        if (row) return json({ ok: true, already: true, status: row.status });
+        await env.DB.prepare("INSERT INTO managers (user_id,display_name,status,applied_at) VALUES (?,?, 'pending',?)")
+          .bind(user.userId, displayName, nowIso()).run();
+        return json({ ok: true, already: false, status: "pending" });
+      }
+
+      // ===== 管理者 =====
+      await requireManager(env, user);
+
+      if (method === "GET" && path === "/api/activities/next-id") {
+        const { results } = await env.DB.prepare("SELECT id FROM activities").all();
+        let max = 0;
+        for (const r of results) {
+          const m = s(r.id).match(/^trip(\d+)$/i);
+          if (m) max = Math.max(max, parseInt(m[1], 10));
+        }
+        return json({ id: `trip${String(max + 1).padStart(3, "0")}` });
+      }
+      if (method === "POST" && path === "/api/activities") {
+        const newId = s(body.id).trim();
+        if (!newId) throw new ApiError(400, "缺少活動代碼 id");
+        const fields = activityFieldsFromBody(body);
+        const cols = ["id", ...Object.keys(fields), "created_at", "updated_at"];
+        try {
+          await env.DB.prepare(`INSERT INTO activities (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`)
+            .bind(newId, ...Object.values(fields), nowIso(), nowIso()).run();
+        } catch (e) {
+          if (String(e).includes("UNIQUE")) throw new ApiError(409, "活動代碼已存在");
+          throw e;
+        }
+        ctx.waitUntil(purgeActivityCache(request, newId));
+        return json({ ok: true, id: newId });
+      }
+      if (method === "PATCH" && id && seg.length === 3) {
+        const fields = activityFieldsFromBody(body);
+        const keys = Object.keys(fields);
+        if (!keys.length) throw new ApiError(400, "沒有可更新的欄位");
+        const res = await env.DB.prepare(
+          `UPDATE activities SET ${keys.map((k) => `${k}=?`).join(",")},updated_at=? WHERE id=?`
+        ).bind(...Object.values(fields), nowIso(), id).run();
+        if (res.meta.changes !== 1) throw new ApiError(404, "找不到這個活動代碼");
+        ctx.waitUntil(purgeActivityCache(request, id));
+        return json({ ok: true });
+      }
+      if (method === "GET" && id && seg[3] === "registrations") {
+        const { results } = await env.DB.prepare(
+          "SELECT user_id,display_name,source,created_at FROM registrations WHERE activity_id=? ORDER BY created_at DESC"
+        ).bind(id).all();
+        return json(results.map((r) => ({
+          userId: r.user_id, displayName: s(r.display_name), source: r.source, joinedAt: formatTaipei(r.created_at),
+        })));
+      }
+      if (method === "GET" && ((id && seg[3] === "waitlist" && seg.length === 4) || path === "/api/waitlist")) {
+        await expireWaitlist(env, null, null);
+        const q = id
+          ? env.DB.prepare("SELECT * FROM waitlist WHERE activity_id=? ORDER BY created_at").bind(id)
+          : env.DB.prepare("SELECT * FROM waitlist ORDER BY activity_id,created_at");
+        const { results } = await q.all();
+        return json(results.map((r) => ({
+          activityId: r.activity_id, userId: r.user_id, displayName: s(r.display_name), status: r.status,
+          createdAt: formatTaipei(r.created_at), notifiedAt: formatTaipei(r.notified_at),
+          respondedAt: formatTaipei(r.responded_at),
+        })));
+      }
+      if (method === "GET" && id && seg[3] === "waitlist-count") {
+        await expireWaitlist(env, null, null);
+        const row = await env.DB.prepare(
+          "SELECT COUNT(*) AS c FROM waitlist WHERE activity_id=? AND status IN ('waiting','notified')"
+        ).bind(id).first();
+        return json({ count: Number(row.c) || 0 });
+      }
+      if (method === "POST" && id && seg[3] === "waitlist" && seg[4] === "notify") {
+        const targetUserId = s(body.targetUserId);
+        if (!targetUserId) throw new ApiError(400, "缺少 targetUserId");
+        const wl = await env.DB.prepare("SELECT display_name FROM waitlist WHERE activity_id=? AND user_id=?")
+          .bind(id, targetUserId).first();
+        if (!wl) throw new ApiError(404, "找不到候補紀錄");
+        await env.DB.prepare("UPDATE waitlist SET status='notified',notified_at=? WHERE activity_id=? AND user_id=?")
+          .bind(nowIso(), id, targetUserId).run();
+        await logVisit(env, {
+          activityId: id, userId: user.userId, displayName, action: "notified",
+          refUserId: targetUserId, refDisplayName: wl.display_name,
+        });
+        const act = await getActivityRow(env, id);
+        const titleWithDate = act ? `${s(act.date_text)}｜${s(act.title)}` : id;
+        const site = (env.SITE_URL || url.origin).replace(/\/$/, "");
+        const confirmUrl = `${site}/confirm.html?activityId=${encodeURIComponent(id)}`;
+        const push = await pushFlex(env, targetUserId, {
+          type: "bubble",
+          body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+            { type: "text", text: "名額釋出通知", weight: "bold", size: "lg" },
+            { type: "text", text: `「${titleWithDate}」目前已有名額釋出`, wrap: true },
+            { type: "text", text: "請點下方按鈕回覆是否加入", size: "sm", color: "#888888", wrap: true },
+            { type: "text", text: `請於 ${NOTIFY_EXPIRE_HOURS} 小時內回覆，逾時視為放棄名額`, size: "xs", color: "#D8572A", wrap: true, margin: "md" },
+          ]},
+          footer: { type: "box", layout: "vertical", contents: [
+            { type: "button", style: "primary", color: "#17233D",
+              action: { type: "uri", label: "回覆是否加入", uri: confirmUrl } },
+          ]},
+        }, `「${titleWithDate}」名額釋出通知，請於${NOTIFY_EXPIRE_HOURS}小時內點擊回覆`);
+        return json({ ok: true, push });
+      }
+      if (method === "GET" && id && seg[3] === "payments") {
+        const { results } = await env.DB.prepare(
+          "SELECT * FROM payments WHERE activity_id=? ORDER BY created_at DESC"
+        ).bind(id).all();
+        return json(results.map((r) => ({
+          activityId: r.activity_id, userId: r.user_id, displayName: s(r.display_name),
+          method: r.method, last4: s(r.last4),
+          createdAt: formatTaipei(r.created_at), updatedAt: formatTaipei(r.updated_at),
+        })));
+      }
+      if (method === "GET" && id && seg[3] === "visits") {
+        const { results } = await env.DB.prepare(
+          `SELECT v.*,a.title AS act_title,a.date_text AS act_date FROM visits v
+           LEFT JOIN activities a ON a.id=v.activity_id WHERE v.activity_id=? ORDER BY v.ts DESC LIMIT 1000`
+        ).bind(id).all();
+        return json(results.map((r) => ({
+          timestamp: formatTaipei(r.ts), rawTime: new Date(r.ts).getTime() || 0,
+          userId: r.user_id, displayName: s(r.display_name), activityId: r.activity_id,
+          activityTitle: r.act_title || r.activity_id, activityDate: s(r.act_date),
+          action: r.action, refUserId: s(r.ref_user_id), refDisplayName: s(r.ref_display_name),
+        })));
+      }
+      if (method === "GET" && path === "/api/managers") {
+        const { results } = await env.DB.prepare("SELECT * FROM managers ORDER BY applied_at").all();
+        return json(results.map((r) => ({
+          userId: r.user_id, displayName: s(r.display_name), status: r.status,
+          appliedAt: formatTaipei(r.applied_at), decidedAt: formatTaipei(r.decided_at),
+        })));
+      }
+      if (method === "PATCH" && path === "/api/managers") {
+        const decision = s(body.decision || body.status);
+        if (!body.userId || !["pending", "approved", "rejected"].includes(decision)) {
+          throw new ApiError(400, "缺少 userId 或 decision 不正確");
+        }
+        const res = await env.DB.prepare("UPDATE managers SET status=?,decided_at=? WHERE user_id=?")
+          .bind(decision, nowIso(), s(body.userId)).run();
+        if (res.meta.changes !== 1) throw new ApiError(404, "找不到這個申請紀錄");
+        return json({ ok: true });
+      }
+      if (method === "DELETE" && path === "/api/managers") {
+        const target = s(body.userId || url.searchParams.get("userId"));
+        if (!target) throw new ApiError(400, "缺少 userId");
+        if (target === user.userId) throw new ApiError(400, "不能刪除自己的管理者身分");
+        const res = await env.DB.prepare("DELETE FROM managers WHERE user_id=?").bind(target).run();
+        return json(res.meta.changes === 1 ? { ok: true } : { ok: true, already: true });
+      }
+      if (method === "POST" && path === "/api/organizer-presets") {
+        if (!body.name && !body.lineUrl) throw new ApiError(400, "請至少填寫名稱或連結");
+        await env.DB.prepare("INSERT INTO organizer_presets (name,line_url) VALUES (?,?)")
+          .bind(s(body.name), s(body.lineUrl)).run();
+        return json({ ok: true });
+      }
+
+      throw new ApiError(404, "not_found");
+    } catch (err) {
+      if (err instanceof ApiError) return json({ error: err.message }, err.status);
+      console.error(err);
+      return json({ error: String(err && err.message || err) }, 500);
+    }
   },
 };
