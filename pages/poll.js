@@ -111,7 +111,9 @@ window.PAGES["poll"] = {
     function render() {
       const { poll, activity, entries, events } = data;
       document.title = poll.title;
-      const kind = poll.linkUrl ? pollLinkKind(poll.linkUrl) : null;
+      const links = pollLinks(poll);
+      const linkChips = links.map((u) => { const k = pollLinkKind(u);
+        return `<a class="chip-link" href="${escHtml(u)}" target="_blank" rel="noopener">${k.icon} ${k.label} 連結</a>`; }).join("");
       // 名單與分隔列依時間交錯：分隔列排在當時已參加者之後、之後參加者之前
       const timeline = [
         ...entries.map((e) => ({ ts: e.createdTs, order: 0, html: entryRow(e) })),
@@ -123,12 +125,24 @@ window.PAGES["poll"] = {
         <p class="poll-act">${escHtml(activity.date)}｜${escHtml(activity.title)}</p>` : ""}
         <p class="poll-head-title">🗳️ ${escHtml(poll.title)}
           <span class="poll-badge poll-badge-${poll.status}">${pollStatusLabel(poll.status)}</span></p>
-        ${kind ? `<div class="chip-row"><a class="chip-link" href="${escHtml(poll.linkUrl)}" target="_blank" rel="noopener">${kind.icon} ${kind.label} 連結</a></div>` : ""}
+        ${linkChips ? `<div class="chip-row">${linkChips}</div>` : ""}
         <p class="poll-total">共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}</p>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <button type="button" class="btn btn-teal" id="pollShareBtn" style="flex:1;">分享給好友</button>
-          ${canManage ? `<button type="button" class="btn btn-ghost poll-danger" id="pollDeleteBtn">刪除調查</button>` : ""}
+          ${canManage ? `<button type="button" class="btn btn-ghost" id="pollEditBtn">✏️ 修改調查</button>
+          <button type="button" class="btn btn-ghost poll-danger" id="pollDeleteBtn">刪除調查</button>` : ""}
         </div>
+        ${canManage ? `<div id="pollEditForm" style="display:none;text-align:left;margin-top:14px;">
+          <label style="display:block;font-size:.85rem;font-weight:700;margin:0 0 6px;">調查標題</label>
+          <input id="pollEditTitle" type="text" maxlength="100" style="width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;">
+          <label style="display:block;font-size:.85rem;font-weight:700;margin:12px 0 0;">連結（IG／YouTube／Map，可多個）</label>
+          <div id="pollEditLinks">${pollLinkFieldsHtml()}</div>
+          <div style="display:flex;gap:10px;margin-top:14px;">
+            <button type="button" class="btn btn-teal" id="pollEditSave" style="flex:1;">儲存修改</button>
+            <button type="button" class="btn btn-ghost" id="pollEditCancel">取消</button>
+          </div>
+          <p class="poll-join-msg" id="pollEditMsg"></p>
+        </div>` : ""}
         ${canManage ? `<div class="poll-status-switch" id="pollStatusSwitch">
           ${[["open", "調查中"], ["ended", "結束調查"], ["booked", "已訂位"]].map(([v, label]) =>
             `<button type="button" data-status="${v}" class="${poll.status === v ? "on" : ""}">${label}</button>`).join("")}
@@ -144,6 +158,28 @@ window.PAGES["poll"] = {
       if (cancelBtn) cancelBtn.addEventListener("click", onCancel);
       const delBtn = document.getElementById("pollDeleteBtn");
       if (delBtn) delBtn.addEventListener("click", onDelete);
+      const editBtn = document.getElementById("pollEditBtn");
+      if (editBtn) editBtn.addEventListener("click", () => {
+        const form = document.getElementById("pollEditForm");
+        form.style.display = "block";
+        document.getElementById("pollEditTitle").value = poll.title;
+        const getLinks = wirePollLinkFields(document.getElementById("pollEditLinks"), links);
+        document.getElementById("pollEditCancel").onclick = () => { form.style.display = "none"; };
+        document.getElementById("pollEditSave").onclick = async (ev) => {
+          const title = document.getElementById("pollEditTitle").value.trim();
+          const msg = document.getElementById("pollEditMsg");
+          if (!title) { msg.textContent = "請輸入調查標題"; return; }
+          ev.target.disabled = true;
+          try {
+            await updatePoll(pollId, title, getLinks());
+            await reload();
+          } catch (e) {
+            msg.textContent = "修改失敗：" + (e.message || e);
+            ev.target.disabled = false;
+          }
+        };
+        form.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
       const sw = document.getElementById("pollStatusSwitch");
       if (sw) sw.querySelectorAll("[data-status]").forEach((btn) =>
         btn.addEventListener("click", () => onStatus(btn.dataset.status, btn)));

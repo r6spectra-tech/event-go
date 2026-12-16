@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 9 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 6 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261216-45";
+const ASSETS_VERSION = "20261217-46";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -829,9 +829,51 @@ function pollUrl(poll) {
 async function fetchPolls(activityId) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/polls`, { auth: true });
 }
-async function createPoll(activityId, title, linkUrl, displayName) {
+// 調查多連結：後端回 linkUrls 陣列；舊資料/舊快取只有 linkUrl 時相容成單元素
+function pollLinks(poll) {
+  if (poll && Array.isArray(poll.linkUrls)) return poll.linkUrls.filter(Boolean);
+  return poll && poll.linkUrl ? [poll.linkUrl] : [];
+}
+async function createPoll(activityId, title, linkUrls, displayName) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/polls`,
-    { method: "POST", auth: true, body: { title, linkUrl, displayName } });
+    { method: "POST", auth: true, body: { title, linkUrls, displayName } });
+}
+async function updatePoll(pollId, title, linkUrls) {
+  return cfApi(`/api/polls/${encodeURIComponent(pollId)}`,
+    { method: "PATCH", auth: true, body: { title, linkUrls } });
+}
+// 連結欄位組（發起/修改共用）：每列一個連結輸入＋辨識圖示＋刪除，旁邊「＋」新增一列
+function pollLinkFieldsHtml() {
+  return `<div class="poll-link-fields"></div>
+    <button type="button" class="btn btn-ghost poll-link-add" style="margin-top:8px;">＋ 新增連結</button>`;
+}
+function wirePollLinkFields(container, initialLinks) {
+  const box = container.querySelector(".poll-link-fields");
+  const addBtn = container.querySelector(".poll-link-add");
+  function addRow(value) {
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:8px;align-items:center;margin-top:8px;";
+    row.innerHTML = `<span class="poll-link-icon" style="flex:0 0 auto;font-size:1.05rem;">🔗</span>
+      <input type="url" placeholder="https://…" style="flex:1;min-width:0;">
+      <button type="button" class="btn btn-ghost poll-link-del" style="flex:0 0 auto;padding:8px 12px;" aria-label="刪除這個連結">✕</button>`;
+    const input = row.querySelector("input");
+    const icon = row.querySelector(".poll-link-icon");
+    input.value = value || "";
+    const paint = () => { icon.textContent = input.value.trim() ? pollLinkKind(input.value.trim()).icon : "🔗"; };
+    input.addEventListener("input", paint);
+    paint();
+    row.querySelector(".poll-link-del").addEventListener("click", () => {
+      if (box.children.length <= 1) { input.value = ""; paint(); return; }
+      row.remove();
+    });
+    box.appendChild(row);
+    return input;
+  }
+  box.innerHTML = "";
+  const init = (initialLinks && initialLinks.length) ? initialLinks : [""];
+  init.forEach((u) => addRow(u));
+  addBtn.onclick = () => { const input = addRow(""); input.focus(); };
+  return () => Array.from(box.querySelectorAll("input")).map((i) => i.value.trim()).filter(Boolean);
 }
 async function fetchPoll(pollId) {
   return cfApi(`/api/polls/${encodeURIComponent(pollId)}`, { auth: true });
@@ -859,7 +901,8 @@ async function sharePoll(activity, poll) {
     copyLink(pollUrl(poll));
     return;
   }
-  const kind = poll.linkUrl ? pollLinkKind(poll.linkUrl) : null;
+  const links = pollLinks(poll);
+  const kind = links.length ? pollLinkKind(links[0]) : null;
   const bubble = {
     type: "bubble",
     body: { type: "box", layout: "vertical", spacing: "sm", contents: [
@@ -867,7 +910,7 @@ async function sharePoll(activity, poll) {
       { type: "text", text: `🗳️ ${flexText(poll.title, "活動調查", 100)}`, weight: "bold", size: "lg", wrap: true },
       { type: "text", text: `${pollStatusLabel(poll.status)}・目前共 ${poll.total || 0} 人（${poll.groups || 0} 組）`,
         size: "sm", color: "#2F7A72", weight: "bold", margin: "md", wrap: true },
-      kind ? { type: "text", text: `${kind.icon} 附${kind.label}連結，點開名單頁可看`, size: "xs", color: "#888888", wrap: true } : null,
+      kind ? { type: "text", text: `${kind.icon} 附${links.length > 1 ? links.length + " 個" : kind.label}連結，點開名單頁可看`, size: "xs", color: "#888888", wrap: true } : null,
     ].filter(Boolean) },
     footer: { type: "box", layout: "vertical", contents: [
       { type: "button", style: "primary", color: "#17233D", height: "sm",

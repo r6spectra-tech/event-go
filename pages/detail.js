@@ -174,13 +174,16 @@ window.PAGES["detail"] = {
       }
       if(!polls.length){ section.innerHTML = ""; return; }
       section.innerHTML = `<span class="section-label">活動調查</span>` + polls.map(poll => {
-        const kind = poll.linkUrl ? pollLinkKind(poll.linkUrl) : null;
+        const links = pollLinks(poll);
+        const linkChips = links.map(u => { const k = pollLinkKind(u);
+          return `<a class="chip-link" href="${escHtml(u)}" target="_blank" rel="noopener">${k.icon} ${k.label}</a>`; }).join("");
         return `<div class="poll-card">
           <div class="poll-card-head">
             <span class="poll-title">🗳️ ${escHtml(poll.title)}</span>
             <span class="poll-badge poll-badge-${poll.status}">${pollStatusLabel(poll.status)}</span>
           </div>
-          <p class="poll-meta">共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}${kind ? `・${kind.icon} ${kind.label}` : ""}</p>
+          <p class="poll-meta">共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}</p>
+          ${linkChips ? `<div class="chip-row">${linkChips}</div>` : ""}
           <div class="poll-actions">
             <button type="button" class="btn btn-teal" data-poll-open="${poll.id}">查看調查名單</button>
             <button type="button" class="btn btn-ghost" data-poll-share="${poll.id}">分享給好友</button>
@@ -213,9 +216,8 @@ window.PAGES["detail"] = {
           <div class="poll-form" style="text-align:left;">
             <label for="pollTitleInput">調查標題</label>
             <input id="pollTitleInput" type="text" maxlength="100" placeholder="例如：第二天午餐吃這家要訂位，要的 +1">
-            <label for="pollLinkInput">連結（選填，IG／YouTube／Map）</label>
-            <input id="pollLinkInput" type="url" placeholder="https://…">
-            <p class="poll-link-kind" id="pollLinkKind"></p>
+            <label>連結（選填，IG／YouTube／Map，可多個）</label>
+            <div id="pollLinkFields">${pollLinkFieldsHtml()}</div>
             <button type="button" class="btn btn-teal btn-block" id="pollCreateSubmit" style="margin-top:14px;">發起調查</button>
             <p class="join-note" id="pollCreateMsg"></p>
           </div>
@@ -229,25 +231,18 @@ window.PAGES["detail"] = {
     function openPollCreate(a, profile){
       const modal = ensurePollCreateModal();
       const titleInput = document.getElementById("pollTitleInput");
-      const linkInput = document.getElementById("pollLinkInput");
-      const kindEl = document.getElementById("pollLinkKind");
       const msgEl = document.getElementById("pollCreateMsg");
       const submitBtn = document.getElementById("pollCreateSubmit");
-      titleInput.value = ""; linkInput.value = ""; kindEl.textContent = ""; msgEl.textContent = "";
+      titleInput.value = ""; msgEl.textContent = "";
+      const getLinks = wirePollLinkFields(document.getElementById("pollLinkFields"), []);
       modal.style.display = "flex";
-      linkInput.oninput = ()=>{
-        const v = linkInput.value.trim();
-        if(!v){ kindEl.textContent = ""; return; }
-        const kind = pollLinkKind(v);
-        kindEl.textContent = `已辨識 ${kind.icon} ${kind.label} ✓`;
-      };
       submitBtn.onclick = async ()=>{
         const title = titleInput.value.trim();
         if(!title){ msgEl.textContent = "請輸入調查標題"; return; }
         submitBtn.disabled = true;
         submitBtn.textContent = "發起中…";
         try{
-          const res = await createPoll(a.id, title, linkInput.value.trim(), profile && profile.displayName);
+          const res = await createPoll(a.id, title, getLinks(), profile && profile.displayName);
           modal.style.display = "none";
           goPage("poll", { pollId: res.pollId, activityId: a.id });
         }catch(e){

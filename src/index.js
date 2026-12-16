@@ -393,9 +393,33 @@ async function pollQuery(fn) {
 async function tryAuthenticate(request, env) {
   try { return await authenticate(request, env); } catch { return null; }
 }
+// 多連結：link_url 欄位存 JSON 陣列字串；舊資料是單一 URL 字串，解析時相容成單元素陣列（免 migration）
+function parsePollLinks(raw) {
+  const v = s(raw).trim();
+  if (!v) return [];
+  if (v.startsWith("[")) {
+    try {
+      const arr = JSON.parse(v);
+      if (Array.isArray(arr)) return arr.map((x) => s(x).trim()).filter(Boolean).slice(0, 10);
+    } catch { /* 不是合法 JSON 就當單一連結 */ }
+  }
+  return [v];
+}
+function normalizePollLinks(body) {
+  let links = [];
+  if (Array.isArray(body.linkUrls)) links = body.linkUrls.map((x) => s(x).trim()).filter(Boolean);
+  else if (s(body.linkUrl).trim()) links = [s(body.linkUrl).trim()];
+  links = [...new Set(links)].slice(0, 10);
+  for (const u of links) {
+    if (u.length > 1000 || !/^https?:\/\//i.test(u)) throw new ApiError(400, "連結請以 http:// 或 https:// 開頭");
+  }
+  return links;
+}
 function pollToObj(r, extra = {}) {
+  const linkUrls = parsePollLinks(r.link_url);
   return {
-    id: Number(r.id), activityId: r.activity_id, title: s(r.title), linkUrl: s(r.link_url),
+    id: Number(r.id), activityId: r.activity_id, title: s(r.title),
+    linkUrls, linkUrl: linkUrls[0] || "",
     status: POLL_STATUSES.includes(r.status) ? r.status : "open",
     createdByName: s(r.created_by_name), createdAt: formatTaipei(r.created_at),
     endedAt: formatTaipei(r.ended_at), endedTotal: r.ended_total == null ? null : Number(r.ended_total),
@@ -1232,12 +1256,22 @@ export default {
         if (!act) throw new ApiError(404, "找不到這個活動");
         const title = s(body.title).trim().slice(0, 100);
         if (!title) throw new ApiError(400, "請輸入調查標題");
-        const linkUrl = s(body.linkUrl).trim().slice(0, 1000);
-        if (linkUrl && !/^https?:\/\//i.test(linkUrl)) throw new ApiError(400, "連結請以 http:// 或 https:// 開頭");
+        const linkUrls = normalizePollLinks(body);
         const ins = await pollQuery(() => env.DB.prepare(
           "INSERT INTO polls (activity_id,title,link_url,status,created_by,created_by_name,created_at) VALUES (?,?,?,'open',?,?,?)"
-        ).bind(id, title, linkUrl, user.userId, displayName, nowIso()).run());
+        ).bind(id, title, JSON.stringify(linkUrls), user.userId, displayName, nowIso()).run());
         return json({ ok: true, pollId: Number(ins.meta.last_row_id) });
+      }
+      if (pollId && method === "PATCH" && seg.length === 3) {
+        const poll = await getPollRow(env, pollId);
+        if (!poll) throw new ApiError(404, "找不到這個調查");
+        // 已通過 requireManager；發起人本身也是管理者，管理者皆可修改
+        const title = s(body.title).trim().slice(0, 100);
+        if (!title) throw new ApiError(400, "請輸入調查標題");
+        const linkUrls = normalizePollLinks(body);
+        await pollQuery(() => env.DB.prepare("UPDATE polls SET title=?,link_url=? WHERE id=?")
+          .bind(title, JSON.stringify(linkUrls), pollId).run());
+        return json({ ok: true, pollId, title, linkUrls });
       }
       if (pollId && method === "PATCH" && seg[3] === "status") {
         const poll = await getPollRow(env, pollId);
