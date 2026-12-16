@@ -370,6 +370,49 @@ async function handleLineWebhook(request, env) {
   return json({ ok: true });
 }
 
+
+// ---------- 活動調查（poll） ----------
+// detail 齒輪（管理者）發起，detail 摘要卡 → 獨立清單頁 ?page=poll。
+// +N = 含自己共 N 人；取消紀錄保留（status=cancelled、名字在、不編號），
+// 取消後再參加是新的一列；結束調查/已訂位在 poll_events 留分隔列紀錄，
+// 之後參加者編號續排在分隔線下；狀態切回調查中，分隔列保留為歷史。
+// 資料表由 migrations/0004_polls.sql 建立；表未建時 poll 端點回 503，不影響其他功能。
+const POLL_STATUSES = ["open", "ended", "booked"];
+
+function pollTableMissing(err) {
+  return /no such table: (polls|poll_entries|poll_events)/.test(String(err && err.message || err));
+}
+async function pollQuery(fn) {
+  try { return await fn(); }
+  catch (err) {
+    if (pollTableMissing(err)) throw new ApiError(503, "調查功能尚未啟用（資料表未建立，請先執行 import-poll SQL）");
+    throw err;
+  }
+}
+// 摘要列表可匿名讀（公開摘要），有帶 token 就順便回我已 +N；token 失效不擋公開讀取
+async function tryAuthenticate(request, env) {
+  try { return await authenticate(request, env); } catch { return null; }
+}
+function pollToObj(r, extra = {}) {
+  return {
+    id: Number(r.id), activityId: r.activity_id, title: s(r.title), linkUrl: s(r.link_url),
+    status: POLL_STATUSES.includes(r.status) ? r.status : "open",
+    createdByName: s(r.created_by_name), createdAt: formatTaipei(r.created_at),
+    endedAt: formatTaipei(r.ended_at), endedTotal: r.ended_total == null ? null : Number(r.ended_total),
+    bookedAt: formatTaipei(r.booked_at), bookedTotal: r.booked_total == null ? null : Number(r.booked_total),
+    ...extra,
+  };
+}
+async function pollTotals(env, pollId) {
+  const row = await env.DB.prepare(
+    "SELECT COALESCE(SUM(qty),0) AS total, COUNT(*) AS groups FROM poll_entries WHERE poll_id=? AND status='active'"
+  ).bind(pollId).first();
+  return { total: Number(row.total) || 0, groups: Number(row.groups) || 0 };
+}
+async function getPollRow(env, pollId) {
+  return pollQuery(() => env.DB.prepare("SELECT * FROM polls WHERE id=?").bind(Number(pollId)).first());
+}
+
 // ---------- 路由 ----------
 export default {
   async fetch(request, env, ctx) {
@@ -429,6 +472,29 @@ export default {
         if (!row) throw new ApiError(404, "找不到這次報到調查");
         const { createdBy, ...pub } = roundToObj(row);
         return json(pub, 200, CACHE_PUBLIC_DETAIL);
+      }
+
+
+      // 調查摘要列表：公開可讀（含總人數），有登入順便回我已 +N
+      if (method === "GET" && id && seg[3] === "polls" && seg.length === 4) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const viewer = await tryAuthenticate(request, env);
+        const { results } = await pollQuery(() =>
+          env.DB.prepare("SELECT * FROM polls WHERE activity_id=? ORDER BY created_at DESC, id DESC").bind(id).all());
+        const out = [];
+        for (const r of results) {
+          const totals = await pollTotals(env, r.id);
+          let myQty = null;
+          if (viewer) {
+            const mine = await env.DB.prepare(
+              "SELECT qty FROM poll_entries WHERE poll_id=? AND user_id=? AND status='active' ORDER BY created_at DESC, id DESC LIMIT 1"
+            ).bind(r.id, viewer.userId).first();
+            if (mine) myQty = Number(mine.qty) || 1;
+          }
+          out.push(pollToObj(r, { ...totals, myQty, isCreator: Boolean(viewer && viewer.userId === r.created_by) }));
+        }
+        return json(out);
       }
 
       // 以下全部需驗證身分
@@ -718,6 +784,84 @@ export default {
         return json(out);
       }
 
+
+      // ===== 活動調查：名單／參加／取消（需登入，未報名活動也可 +1）=====
+      const pollId = seg[1] === "polls" && seg[2] ? Number(seg[2]) : null;
+      if (pollId && method === "GET" && seg.length === 3) {
+        const poll = await getPollRow(env, pollId);
+        if (!poll) throw new ApiError(404, "找不到這個調查");
+        const act = await getActivityRow(env, poll.activity_id);
+        const [{ results: entries }, { results: events }] = await Promise.all([
+          env.DB.prepare("SELECT * FROM poll_entries WHERE poll_id=? ORDER BY created_at, id").bind(pollId).all(),
+          env.DB.prepare("SELECT * FROM poll_events WHERE poll_id=? ORDER BY created_at, id").bind(pollId).all(),
+        ]);
+        const firstEndedAt = (events.find((e) => e.type === "ended") || {}).created_at || null;
+        const cancelledByUser = {};
+        for (const e of entries) {
+          if (e.status === "cancelled") cancelledByUser[e.user_id] = e;
+        }
+        let seq = 0;
+        const entryObjs = entries.map((e) => {
+          const active = e.status === "active";
+          const prevCancel = active ? cancelledByUser[e.user_id] : null;
+          return {
+            id: Number(e.id), seq: active ? ++seq : null,
+            displayName: s(e.display_name), qty: Number(e.qty) || 1,
+            noteNames: s(e.note_names), status: e.status,
+            isMine: e.user_id === user.userId,
+            isCreator: e.user_id === poll.created_by,
+            afterEnd: Boolean(firstEndedAt && e.created_at > firstEndedAt),
+            createdAt: formatTaipei(e.created_at), createdTs: new Date(e.created_at).getTime() || 0,
+            cancelledAt: formatTaipei(e.cancelled_at),
+            rejoinedFrom: prevCancel && prevCancel.created_at < e.created_at
+              ? formatTaipei(prevCancel.cancelled_at || prevCancel.created_at) : null,
+          };
+        });
+        const totals = await pollTotals(env, pollId);
+        const mine = entryObjs.filter((e) => e.isMine && e.status === "active").pop() || null;
+        return json({
+          poll: pollToObj(poll, { ...totals, myQty: mine ? mine.qty : null, isCreator: user.userId === poll.created_by }),
+          activity: act ? { id: act.id, title: s(act.title), date: s(act.date_text), cover: s(act.cover_image) } : null,
+          entries: entryObjs,
+          events: events.map((e) => ({
+            id: Number(e.id), type: e.type,
+            total: e.total == null ? null : Number(e.total),
+            groups: e.groups == null ? null : Number(e.groups),
+            createdAt: formatTaipei(e.created_at), createdTs: new Date(e.created_at).getTime() || 0,
+          })),
+        });
+      }
+      if (pollId && method === "POST" && seg[3] === "join") {
+        const poll = await getPollRow(env, pollId);
+        if (!poll) throw new ApiError(404, "找不到這個調查");
+        const qty = Number(body.qty);
+        if (!Number.isInteger(qty) || qty < 1 || qty > 4) throw new ApiError(400, "人數請選 +1 到 +4");
+        const noteNames = qty >= 2 ? s(body.noteNames).trim().slice(0, 100) : "";
+        const existing = await env.DB.prepare(
+          "SELECT id FROM poll_entries WHERE poll_id=? AND user_id=? AND status='active' ORDER BY created_at DESC, id DESC LIMIT 1"
+        ).bind(pollId, user.userId).first();
+        if (existing) {
+          // 改 +N：更新自己那列，編號位置不變
+          await env.DB.prepare(
+            "UPDATE poll_entries SET qty=?,note_names=?,display_name=?,updated_at=? WHERE id=?"
+          ).bind(qty, noteNames, displayName, nowIso(), existing.id).run();
+          return json({ ok: true, updated: true, entryId: Number(existing.id), qty });
+        }
+        const ins = await env.DB.prepare(
+          "INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,status,created_at,updated_at) VALUES (?,?,?,?,?,'active',?,?)"
+        ).bind(pollId, user.userId, displayName, qty, noteNames, nowIso(), nowIso()).run();
+        return json({ ok: true, updated: false, entryId: Number(ins.meta.last_row_id), qty });
+      }
+      if (pollId && method === "POST" && seg[3] === "cancel") {
+        const poll = await getPollRow(env, pollId);
+        if (!poll) throw new ApiError(404, "找不到這個調查");
+        const res = await env.DB.prepare(
+          "UPDATE poll_entries SET status='cancelled',cancelled_at=?,updated_at=? WHERE poll_id=? AND user_id=? AND status='active'"
+        ).bind(nowIso(), nowIso(), pollId, user.userId).run();
+        if (res.meta.changes < 1) throw new ApiError(409, "目前沒有可取消的參加紀錄");
+        return json({ ok: true, cancelledAt: formatTaipei(nowIso()) });
+      }
+
       // ===== 管理者 =====
       await requireManager(env, user);
 
@@ -902,6 +1046,13 @@ export default {
       if (method === "DELETE" && id && seg.length === 3) {
         const act = await getActivityRow(env, id);
         if (!act) throw new ApiError(404, "找不到這個活動代碼");
+        try {
+          await env.DB.batch([
+            env.DB.prepare("DELETE FROM poll_entries WHERE poll_id IN (SELECT id FROM polls WHERE activity_id=?)").bind(id),
+            env.DB.prepare("DELETE FROM poll_events WHERE poll_id IN (SELECT id FROM polls WHERE activity_id=?)").bind(id),
+            env.DB.prepare("DELETE FROM polls WHERE activity_id=?").bind(id),
+          ]);
+        } catch (e) { if (!pollTableMissing(e)) throw e; }
         // 連帶刪除報名/候補/付款/造訪紀錄（registrations、waitlist 有外鍵參照，
         // 不先刪會刪不掉活動；visits 一併刪避免留下指向不存在活動的孤兒列，
         // 代價是該活動的閱讀/分享統計一併消失）。batch 為原子操作。
@@ -1073,6 +1224,58 @@ export default {
         const res = await env.DB.prepare("DELETE FROM cover_images WHERE url=?").bind(target).run();
         if (res.meta.changes !== 1) throw new ApiError(404, "找不到這張縮圖");
         return json({ ok: true });
+      }
+
+      // ===== 活動調查：發起／改狀態／刪除（管理者；改狀態與刪除限發起人或管理者）=====
+      if (method === "POST" && id && seg[3] === "polls" && seg.length === 4) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const title = s(body.title).trim().slice(0, 100);
+        if (!title) throw new ApiError(400, "請輸入調查標題");
+        const linkUrl = s(body.linkUrl).trim().slice(0, 1000);
+        if (linkUrl && !/^https?:\/\//i.test(linkUrl)) throw new ApiError(400, "連結請以 http:// 或 https:// 開頭");
+        const ins = await pollQuery(() => env.DB.prepare(
+          "INSERT INTO polls (activity_id,title,link_url,status,created_by,created_by_name,created_at) VALUES (?,?,?,'open',?,?,?)"
+        ).bind(id, title, linkUrl, user.userId, displayName, nowIso()).run());
+        return json({ ok: true, pollId: Number(ins.meta.last_row_id) });
+      }
+      if (pollId && method === "PATCH" && seg[3] === "status") {
+        const poll = await getPollRow(env, pollId);
+        if (!poll) throw new ApiError(404, "找不到這個調查");
+        // 已通過 requireManager；發起人本身也是管理者，這裡再確認身分屬於發起人或管理者
+        const status = s(body.status);
+        if (!POLL_STATUSES.includes(status)) throw new ApiError(400, "狀態不正確");
+        if (status === poll.status) return json({ ok: true, status, unchanged: true });
+        const totals = await pollTotals(env, pollId);
+        const stmts = [];
+        if (status === "ended") {
+          stmts.push(env.DB.prepare("UPDATE polls SET status='ended',ended_at=?,ended_total=? WHERE id=?")
+            .bind(nowIso(), totals.total, pollId));
+          stmts.push(env.DB.prepare(
+            "INSERT INTO poll_events (poll_id,type,total,groups,created_at,created_by) VALUES (?,'ended',?,?,?,?)"
+          ).bind(pollId, totals.total, totals.groups, nowIso(), user.userId));
+        } else if (status === "booked") {
+          stmts.push(env.DB.prepare("UPDATE polls SET status='booked',booked_at=?,booked_total=? WHERE id=?")
+            .bind(nowIso(), totals.total, pollId));
+          stmts.push(env.DB.prepare(
+            "INSERT INTO poll_events (poll_id,type,total,groups,created_at,created_by) VALUES (?,'booked',?,?,?,?)"
+          ).bind(pollId, totals.total, totals.groups, nowIso(), user.userId));
+        } else {
+          // 切回調查中：分隔列保留為歷史紀錄，不刪 poll_events
+          stmts.push(env.DB.prepare("UPDATE polls SET status='open' WHERE id=?").bind(pollId));
+        }
+        await env.DB.batch(stmts);
+        return json({ ok: true, status, ...totals });
+      }
+      if (pollId && method === "DELETE" && seg.length === 3) {
+        const poll = await getPollRow(env, pollId);
+        if (!poll) throw new ApiError(404, "找不到這個調查");
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM poll_entries WHERE poll_id=?").bind(pollId),
+          env.DB.prepare("DELETE FROM poll_events WHERE poll_id=?").bind(pollId),
+          env.DB.prepare("DELETE FROM polls WHERE id=?").bind(pollId),
+        ]);
+        return json({ ok: true, pollId, title: s(poll.title) });
       }
       if (method === "POST" && path === "/api/organizer-presets") {
         if (!body.name && !body.lineUrl) throw new ApiError(400, "請至少填寫名稱或連結");

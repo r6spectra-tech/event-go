@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
-   這個常數的數字往上跳，並用 terser -c -m 重新打包進 9 個 HTML 的內嵌 script
+   這個常數的數字往上跳，並用 terser -c -m 重新打包進 9 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 6 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261216-44";
+const ASSETS_VERSION = "20261216-45";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -801,6 +801,84 @@ async function adminUpdateCoverImage(oldUrl, newUrl) {
 
 async function adminDeleteCoverImage(url) {
   return cfApi("/api/cover-images", { method: "DELETE", auth: true, body: { url } });
+}
+
+
+/* ============================================================
+   活動調查（poll）：detail 摘要卡 → ?page=poll 清單頁
+   +N = 含自己共 N 人；分享卡點開直接進清單頁，未報名活動也可 +1（需登入）
+   ============================================================ */
+function escHtml(v) {
+  return String(v == null ? "" : v).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+const POLL_STATUS_LABEL = { open: "調查中", ended: "已結束調查", booked: "已訂位" };
+function pollStatusLabel(status) { return POLL_STATUS_LABEL[status] || "調查中"; }
+// 連結自動辨識：IG／YouTube／Google Map／Apple Map，其他 🔗
+function pollLinkKind(url) {
+  const u = String(url || "");
+  if (/instagram\.com/i.test(u)) return { icon: "📷", label: "Instagram" };
+  if (/youtube\.com|youtu\.be/i.test(u)) return { icon: "▶️", label: "YouTube" };
+  if (/maps\.app\.goo\.gl|google\.[^/]+\/maps|maps\.google\./i.test(u)) return { icon: "📍", label: "Google Map" };
+  if (/maps\.apple\.com/i.test(u)) return { icon: "🗺️", label: "Apple Map" };
+  return { icon: "🔗", label: "連結" };
+}
+function pollUrl(poll) {
+  return `https://liff.line.me/${RUNTIME.liffId}/index.html?page=poll&pollId=${encodeURIComponent(poll.id)}&activityId=${encodeURIComponent(poll.activityId)}`;
+}
+async function fetchPolls(activityId) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/polls`, { auth: true });
+}
+async function createPoll(activityId, title, linkUrl, displayName) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/polls`,
+    { method: "POST", auth: true, body: { title, linkUrl, displayName } });
+}
+async function fetchPoll(pollId) {
+  return cfApi(`/api/polls/${encodeURIComponent(pollId)}`, { auth: true });
+}
+async function joinPoll(pollId, qty, noteNames, displayName) {
+  return cfApi(`/api/polls/${encodeURIComponent(pollId)}/join`,
+    { method: "POST", auth: true, body: { qty, noteNames, displayName } });
+}
+async function cancelPollEntry(pollId) {
+  return cfApi(`/api/polls/${encodeURIComponent(pollId)}/cancel`, { method: "POST", auth: true, body: {} });
+}
+async function setPollStatus(pollId, status) {
+  return cfApi(`/api/polls/${encodeURIComponent(pollId)}/status`,
+    { method: "PATCH", auth: true, body: { status } });
+}
+async function deletePoll(pollId) {
+  return cfApi(`/api/polls/${encodeURIComponent(pollId)}`, { method: "DELETE", auth: true, body: {} });
+}
+// 分享調查給指定好友（shareTargetPicker Flex 卡，好友點卡直接進名單頁 +1）
+async function sharePoll(activity, poll) {
+  const ok = await ensureLiff();
+  if (ok && reopenInLiffIfNeeded(`index.html?page=poll&pollId=${encodeURIComponent(poll.id)}&activityId=${encodeURIComponent(poll.activityId)}`)) return;
+  if (!ok || !liff.isApiAvailable("shareTargetPicker")) {
+    alert("目前環境不支援 LINE 分享，改為複製連結。");
+    copyLink(pollUrl(poll));
+    return;
+  }
+  const kind = poll.linkUrl ? pollLinkKind(poll.linkUrl) : null;
+  const bubble = {
+    type: "bubble",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "text", text: flexText(activity && activity.title, "旅行活動", 100), size: "sm", color: "#8a8a8a", wrap: true },
+      { type: "text", text: `🗳️ ${flexText(poll.title, "活動調查", 100)}`, weight: "bold", size: "lg", wrap: true },
+      { type: "text", text: `${pollStatusLabel(poll.status)}・目前共 ${poll.total || 0} 人（${poll.groups || 0} 組）`,
+        size: "sm", color: "#2F7A72", weight: "bold", margin: "md", wrap: true },
+      kind ? { type: "text", text: `${kind.icon} 附${kind.label}連結，點開名單頁可看`, size: "xs", color: "#888888", wrap: true } : null,
+    ].filter(Boolean) },
+    footer: { type: "box", layout: "vertical", contents: [
+      { type: "button", style: "primary", color: "#17233D", height: "sm",
+        action: { type: "uri", label: "查看調查名單", uri: pollUrl(poll) } },
+    ] },
+  };
+  try {
+    await liff.shareTargetPicker([
+      { type: "flex", altText: flexText(`【活動調查】${poll.title}`, "活動調查", 400), contents: bubble },
+    ]);
+  } catch (e) { reportShareError(e); }
 }
 
 function pickRandom(arr, n) {

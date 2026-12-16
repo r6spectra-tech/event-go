@@ -5,7 +5,17 @@
 window.PAGES = window.PAGES || {};
 window.PAGES["detail"] = {
   title: "活動詳情",
-  style: ".skl{border-radius:14px;background:linear-gradient(100deg,#e8e4d8 40%,#f4f0e4 50%,#e8e4d8 60%);background-size:200% 100%;animation:skl 1.2s infinite}@keyframes skl{to{background-position:-200% 0}}.skl-hero{height:200px;margin-bottom:16px}.skl-line{height:18px;margin:10px 0}",
+  style: ".skl{border-radius:14px;background:linear-gradient(100deg,#e8e4d8 40%,#f4f0e4 50%,#e8e4d8 60%);background-size:200% 100%;animation:skl 1.2s infinite}@keyframes skl{to{background-position:-200% 0}}.skl-hero{height:200px;margin-bottom:16px}.skl-line{height:18px;margin:10px 0}"
+    + ".poll-card{border:1.5px solid #17233D;border-radius:14px;padding:14px 16px;margin:12px 0;background:#fff}"
+    + ".poll-card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}"
+    + ".poll-title{font-weight:700;font-size:1.02rem}"
+    + ".poll-badge{font-size:.72rem;font-weight:700;border-radius:999px;padding:2px 9px;color:#fff;background:#2F7A72}"
+    + ".poll-badge-ended{background:#D8572A}.poll-badge-booked{background:#17233D}"
+    + ".poll-meta{color:#555;font-size:.88rem;margin:8px 0}"
+    + ".poll-actions{display:flex;gap:10px;flex-wrap:wrap}.poll-actions .btn{flex:1}"
+    + ".poll-form label{display:block;font-size:.85rem;font-weight:700;margin:12px 0 6px}"
+    + ".poll-form input{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem}"
+    + ".poll-link-kind{font-size:.82rem;color:#2F7A72;margin-top:6px;min-height:1.1em}",
   html: "<div class=\"topbar topbar-compact\">\n  <div>\n    <span class=\"eyebrow\">Itinerary</span>\n  </div>\n</div>\n\n<div class=\"cache-bar\">\n  <span id=\"cacheTimeLabel\">頁面更新時間：尚未讀取</span>\n  <span id=\"cacheStatusMsg\" class=\"cache-status-msg\"></span>\n  <button class=\"btn btn-ghost\" id=\"refreshBtn\">更新</button>\n</div>\n\n<div class=\"detail-wrap\" id=\"content\" aria-busy=\"true\">\n  <div class=\"skl skl-hero\"></div><div class=\"skl skl-line\" style=\"width:70%\"></div><div class=\"skl skl-line\"></div><div class=\"skl skl-line\" style=\"width:85%\"></div>\n</div>\n\n<div id=\"rsvpModal\" class=\"modal-overlay\" style=\"display:none;\">\n  <div class=\"modal-card modal-card-half\">\n    <button type=\"button\" class=\"modal-close\" id=\"rsvpModalClose\">✕</button>\n    <p class=\"big\" style=\"text-align:left;\">報名情形</p>\n    <div id=\"rsvpModalBody\" style=\"text-align:left;\"></div>\n  </div>\n</div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
   mount: function (root, document) {
     // YouTube / Google Map 都用同一種「文字 chip，點了才跳轉」的呈現方式，多筆就並排、超出邊界自動換行
@@ -123,6 +133,8 @@ window.PAGES["detail"] = {
         ${videoBlock(a)}
         ${mapBlock(a)}
 
+        <div id="pollSection"></div>
+
         <div class="footer-card">
           <div class="organizer-row">
             <div class="organizer-avatar"></div>
@@ -144,6 +156,107 @@ window.PAGES["detail"] = {
       `;
       document.getElementById("shareBtn").addEventListener("click", ()=> shareOne(a));
       document.getElementById("openRsvpBtn").addEventListener("click", ()=> openRsvpModal(a));
+      loadPolls(a);
+    }
+
+
+    // 調查摘要卡：首屏後非同步載入，不擋 detail 內容；沒有調查或功能未啟用（503）就不顯示區塊
+    async function loadPolls(a){
+      const section = document.getElementById("pollSection");
+      if(!section) return;
+      let polls;
+      try{
+        polls = await fetchPolls(a.id);
+      }catch(e){
+        console.warn("調查列表載入失敗", e);
+        section.innerHTML = "";
+        return;
+      }
+      if(!polls.length){ section.innerHTML = ""; return; }
+      section.innerHTML = `<span class="section-label">活動調查</span>` + polls.map(poll => {
+        const kind = poll.linkUrl ? pollLinkKind(poll.linkUrl) : null;
+        return `<div class="poll-card">
+          <div class="poll-card-head">
+            <span class="poll-title">🗳️ ${escHtml(poll.title)}</span>
+            <span class="poll-badge poll-badge-${poll.status}">${pollStatusLabel(poll.status)}</span>
+          </div>
+          <p class="poll-meta">共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}${kind ? `・${kind.icon} ${kind.label}` : ""}</p>
+          <div class="poll-actions">
+            <button type="button" class="btn btn-teal" data-poll-open="${poll.id}">查看調查名單</button>
+            <button type="button" class="btn btn-ghost" data-poll-share="${poll.id}">分享給好友</button>
+          </div>
+        </div>`;
+      }).join("");
+      section.querySelectorAll("[data-poll-open]").forEach(btn => {
+        btn.addEventListener("click", ()=> goPage("poll", { pollId: btn.dataset.pollOpen, activityId: a.id }));
+      });
+      section.querySelectorAll("[data-poll-share]").forEach(btn => {
+        btn.addEventListener("click", ()=>{
+          const poll = polls.find(p => String(p.id) === btn.dataset.pollShare);
+          if(poll) sharePoll(a, poll);
+        });
+      });
+    }
+
+    // 齒輪選單「發起本活動的調查」表單（modal 首次開啟時才注入 DOM）
+    function ensurePollCreateModal(){
+      let modal = document.getElementById("pollCreateModal");
+      if(modal) return modal;
+      modal = document.createElement("div");
+      modal.id = "pollCreateModal";
+      modal.className = "modal-overlay";
+      modal.style.display = "none";
+      modal.innerHTML = `
+        <div class="modal-card modal-card-half">
+          <button type="button" class="modal-close" id="pollCreateClose">✕</button>
+          <p class="big" style="text-align:left;">🗳️ 發起本活動的調查</p>
+          <div class="poll-form" style="text-align:left;">
+            <label for="pollTitleInput">調查標題</label>
+            <input id="pollTitleInput" type="text" maxlength="100" placeholder="例如：第二天午餐吃這家要訂位，要的 +1">
+            <label for="pollLinkInput">連結（選填，IG／YouTube／Map）</label>
+            <input id="pollLinkInput" type="url" placeholder="https://…">
+            <p class="poll-link-kind" id="pollLinkKind"></p>
+            <button type="button" class="btn btn-teal btn-block" id="pollCreateSubmit" style="margin-top:14px;">發起調查</button>
+            <p class="join-note" id="pollCreateMsg"></p>
+          </div>
+        </div>`;
+      root.appendChild(modal);
+      document.getElementById("pollCreateClose").addEventListener("click", ()=>{ modal.style.display = "none"; });
+      modal.addEventListener("click", (e)=>{ if(e.target === modal) modal.style.display = "none"; });
+      return modal;
+    }
+
+    function openPollCreate(a, profile){
+      const modal = ensurePollCreateModal();
+      const titleInput = document.getElementById("pollTitleInput");
+      const linkInput = document.getElementById("pollLinkInput");
+      const kindEl = document.getElementById("pollLinkKind");
+      const msgEl = document.getElementById("pollCreateMsg");
+      const submitBtn = document.getElementById("pollCreateSubmit");
+      titleInput.value = ""; linkInput.value = ""; kindEl.textContent = ""; msgEl.textContent = "";
+      modal.style.display = "flex";
+      linkInput.oninput = ()=>{
+        const v = linkInput.value.trim();
+        if(!v){ kindEl.textContent = ""; return; }
+        const kind = pollLinkKind(v);
+        kindEl.textContent = `已辨識 ${kind.icon} ${kind.label} ✓`;
+      };
+      submitBtn.onclick = async ()=>{
+        const title = titleInput.value.trim();
+        if(!title){ msgEl.textContent = "請輸入調查標題"; return; }
+        submitBtn.disabled = true;
+        submitBtn.textContent = "發起中…";
+        try{
+          const res = await createPoll(a.id, title, linkInput.value.trim(), profile && profile.displayName);
+          modal.style.display = "none";
+          goPage("poll", { pollId: res.pollId, activityId: a.id });
+        }catch(e){
+          msgEl.textContent = "發起失敗：" + (e.message || e);
+        }finally{
+          submitBtn.disabled = false;
+          submitBtn.textContent = "發起調查";
+        }
+      };
     }
 
     // 定案設計：detail 首屏不查個人狀態/即時名額，點「查看報名情形」才打 my-status
@@ -233,7 +346,7 @@ window.PAGES["detail"] = {
       }
     }
 
-    async function loadManagerToolbar(a, userId){
+    async function loadManagerToolbar(a, userId, profile){
       const fab = document.getElementById("managerFab");
       const content = document.getElementById("managerPopoverContent");
       if(!fab || !content) return;
@@ -250,10 +363,15 @@ window.PAGES["detail"] = {
             <a class="btn btn-ghost" href="index.html?page=song&activityId=${encodeURIComponent(a.id)}">🎤 車上點歌</a>
             <a class="btn btn-ghost" id="waitlistCountLink" href="admin/waitlist.html?id=${encodeURIComponent(a.id)}">候補 … 人</a>
             <a class="btn btn-ghost" id="visitLogLink" href="admin/visit-log.html?activityId=${encodeURIComponent(a.id)}">閱讀記錄 …</a>
+            <button type="button" class="btn btn-ghost" id="pollCreateBtn">🗳️ 發起本活動的調查</button>
             <button type="button" class="btn waitlist-toggle" id="waitlistToggleBtn"></button>
           </div>
         `;
         fab.style.display = "flex"; // 背景驗證完成、確定是管理者，才把 FAB 顯示出來
+        document.getElementById("pollCreateBtn").addEventListener("click", ()=>{
+          document.getElementById("managerPopover").style.display = "none";
+          openPollCreate(a, profile);
+        });
         try{
           const { count } = await adminGetWaitlistCount(a.id, userId);
           document.getElementById("waitlistCountLink").textContent = `候補 ${count} 人 →`;
@@ -323,7 +441,7 @@ window.PAGES["detail"] = {
 
       if(profile){
         // 個人狀態不在首屏抓（點「查看報名情形」才查）；管理員工具列仍排背景
-        scheduleIdle(() => loadManagerToolbar(a, profile.userId));
+        scheduleIdle(() => loadManagerToolbar(a, profile.userId, profile));
       }
     }
 
