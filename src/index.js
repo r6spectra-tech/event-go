@@ -248,6 +248,117 @@ async function pushText(env, userId, text) {
   return { ok: resp.ok, status: resp.status };
 }
 
+// ---------- LINE webhook：文字指令「阿清旅遊」 ----------
+// 使用者在官方帳號聊天室輸入「阿清旅遊」→ reply 進行中活動 Flex 輪播（最多 5 個，
+// 分享給好友上限 5）。需在 Cloudflare runtime secrets 設 LINE_CHANNEL_SECRET，
+// 並在 LINE Developers 後台把 webhook URL 設為 /api/line/webhook、開啟 Use webhook。
+// 舊 GAS doPost 有分流 body.events 到 handleLineWebhook，但該函式未定義，舊 webhook 本就無效。
+const LIFF_ID_FALLBACK = "2008568136-hwE2jXK5"; // 公開識別碼，同前端 CONFIG.LIFF_ID
+
+async function verifyLineSignature(env, rawBody, signature) {
+  if (!env.LINE_CHANNEL_SECRET || !signature) return false;
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(env.LINE_CHANNEL_SECRET),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(rawBody));
+  const expected = btoa(String.fromCharCode(...new Uint8Array(mac)));
+  if (expected.length !== signature.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ signature.charCodeAt(i);
+  return diff === 0;
+}
+
+function flexCoverUrl(v) {
+  let u = s(v).trim();
+  if (!/^https:\/\//i.test(u)) return "";
+  try { u = encodeURI(decodeURI(u)); } catch { try { u = encodeURI(u); } catch { return ""; } }
+  return u.length <= 2000 ? u : "";
+}
+function activityFlexBubble(env, r) {
+  const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+  const uri = `https://liff.line.me/${liffId}/index.html?page=detail&id=${encodeURIComponent(r.id)}`;
+  const capacity = Number(r.capacity) || 0;
+  const joined = Number(r.joined) || 0;
+  const waitlistOpen = s(r.waitlist_status).trim().toLowerCase() !== "closed";
+  const status = capacity <= 0
+    ? `尚可報名${joined ? `・已報名 ${joined} 人` : ""}`
+    : joined >= capacity
+      ? (waitlistOpen ? `已額滿・候補中 ${joined}/${capacity}` : `已額滿 ${joined}/${capacity}`)
+      : `尚可報名 ${joined}/${capacity}`;
+  const sub = [s(r.area), s(r.date_text)].filter(Boolean).join("｜");
+  const bubble = {
+    type: "bubble",
+    body: {
+      type: "box", layout: "vertical", spacing: "sm",
+      contents: [
+        { type: "text", text: s(r.title) || "旅行活動", weight: "bold", size: "lg", wrap: true },
+        sub ? { type: "text", text: sub, size: "sm", color: "#8a8a8a", wrap: true } : null,
+        s(r.price) ? { type: "text", text: `NT$ ${s(r.price)}`, size: "md", color: "#2F7A72", weight: "bold" } : null,
+        { type: "text", text: status, size: "sm", color: joined >= capacity && capacity > 0 ? "#D8572A" : "#2F7A72", weight: "bold", margin: "md", wrap: true },
+      ].filter(Boolean),
+    },
+    footer: {
+      type: "box", layout: "vertical",
+      contents: [
+        { type: "button", style: "primary", color: "#17233D", height: "sm",
+          action: { type: "uri", label: "查看活動", uri } },
+      ],
+    },
+  };
+  const cover = flexCoverUrl(r.cover_image);
+  if (cover) bubble.hero = { type: "image", url: cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" };
+  return bubble;
+}
+
+async function replyLine(env, replyToken, messages) {
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN || !replyToken) return { ok: false, skipped: true };
+  const base = env.LINE_API_BASE_URL || "https://api.line.me"; // 本地測試 mock 用，正式不設
+  const resp = await fetch(`${base}/v2/bot/message/reply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+    body: JSON.stringify({ replyToken, messages }),
+  });
+  return { ok: resp.ok, status: resp.status };
+}
+
+async function handleLineWebhook(request, env) {
+  const rawBody = await request.text();
+  const signature = request.headers.get("x-line-signature") || "";
+  if (!(await verifyLineSignature(env, rawBody, signature))) {
+    return json({ error: "invalid signature" }, 401);
+  }
+  // 驗證通過後一律回 200，避免 LINE 重送風暴；個別事件失敗只記錄。
+  let payload = {};
+  try { payload = JSON.parse(rawBody || "{}"); } catch { return json({ ok: true }); }
+  for (const ev of payload.events || []) {
+    try {
+      if (ev.type !== "message" || ev.message?.type !== "text") continue;
+      if (s(ev.message.text).trim() !== "阿清旅遊") continue;
+      // 進行中定義同前端 list.js：event_date 今天以前才算過期，沒填日期不算過期；日期近到遠、沒日期排最後。
+      const { results } = await env.DB.prepare(
+        `${ACTIVITY_SELECT}
+         WHERE a.event_date IS NULL OR a.event_date='' OR substr(a.event_date,1,10) >= ?
+         ORDER BY CASE WHEN a.event_date IS NULL OR a.event_date='' THEN 1 ELSE 0 END, a.event_date, a.id
+         LIMIT 5`
+      ).bind(todayTaipei()).all();
+      if (!results.length) {
+        await replyLine(env, ev.replyToken, [
+          { type: "text", text: "目前沒有進行中的活動，敬請期待下一團！\n輸入「阿清旅遊」可隨時查詢最新活動。" },
+        ]);
+      } else {
+        await replyLine(env, ev.replyToken, [
+          { type: "flex", altText: "阿清旅遊・進行中活動",
+            contents: { type: "carousel", contents: results.map((r) => activityFlexBubble(env, r)) } },
+        ]);
+      }
+    } catch (err) {
+      console.error("line webhook event failed", String(err));
+    }
+  }
+  return json({ ok: true });
+}
+
 // ---------- 路由 ----------
 export default {
   async fetch(request, env, ctx) {
@@ -263,6 +374,9 @@ export default {
         let db = false;
         if (env.DB) { try { await env.DB.prepare("SELECT 1").first(); db = true; } catch { db = false; } }
         return json({ ok: true, phase: 2, ts: nowIso(), db });
+      }
+      if (path === "/api/line/webhook" && method === "POST") {
+        return handleLineWebhook(request, env);
       }
       if (!env.DB) throw new ApiError(503, "D1 尚未綁定（binding DB）");
       const body = ["POST", "PUT", "PATCH", "DELETE"].includes(method)
