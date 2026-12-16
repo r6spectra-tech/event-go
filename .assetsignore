@@ -1,0 +1,10 @@
+src/
+migrations/
+docs/
+wrangler.jsonc
+README.md
+.gitignore
+.assetsignore
+.dev.vars
+.wrangler/
+node_modules/
