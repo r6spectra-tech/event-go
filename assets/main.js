@@ -7,7 +7,7 @@
    目前有引用的檔案：index.html／detail.html／confirm.html／me.html／share.html／
    admin/edit-activity.html／admin/managers.html／admin/new-activity.html／
    admin/visit-log.html／admin/waitlist.html（共 10 個） */
-const ASSETS_VERSION = "20261216-40";
+const ASSETS_VERSION = "20261216-41";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1280,6 +1280,25 @@ function fmtCheckinLogTime(t) {
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+// 晚到徽章（橘色）與時間計算：createdAt 可能是 "2026/12/30 07:32:00" 或 epoch t
+function delayBadgeHtml(delay) {
+  if (!delay) return "";
+  const m = Number(delay.delayMinutes) || 0;
+  return `<span style="flex:none;background:#fff3e0;color:#e08a00;border:1px solid #f5c877;border-radius:999px;padding:6px 12px;font-weight:800;font-size:13px;white-space:nowrap;">🚶 晚到 ${m} 分</span>`;
+}
+function delayTimeParts(delay) {
+  if (!delay) return null;
+  let t = Number(delay.t) || 0;
+  if (!t && delay.createdAt) {
+    const m = String(delay.createdAt).match(/(\d{4})\/(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})/);
+    if (m) t = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime();
+  }
+  if (!t) return null;
+  const p = n => String(n).padStart(2, "0");
+  const d = new Date(t), eta = new Date(t + (Number(delay.delayMinutes) || 0) * 60000);
+  return { hhmm: `${p(d.getHours())}:${p(d.getMinutes())}`, eta: `${p(eta.getHours())}:${p(eta.getMinutes())}` };
+}
+
 // 跟 GAS getCheckinStatus 一樣的算法：每人只算最新一筆登記；晚到回報也是每人最新一筆
 function buildCheckinStatusFromLog(entries, roundNumber, names) {
   names = names || {};
@@ -1301,8 +1320,13 @@ function buildCheckinStatusFromLog(entries, roundNumber, names) {
     });
   });
   const delays = latest("delay").map(e => ({
-    u: e.u, busLabel: e.bus, delayMinutes: e.delay, createdAt: fmtCheckinLogTime(e.t), displayName: names[e.u] || "",
+    u: e.u, busLabel: e.bus, delayMinutes: e.delay, rosterNumber: e.roster || "",
+    roundNumber: Number(e.round) || 0, t: Number(e.t) || 0,
+    createdAt: fmtCheckinLogTime(e.t), displayName: names[e.u] || "",
   }));
+  const delayByU = {};
+  delays.forEach(d => { delayByU[d.u] = d; });
+  Object.values(byBus).forEach(list => list.forEach(row => { row.delay = delayByU[row.u] || null; }));
   return { total: checkins.length, byBus, delays };
 }
 
@@ -1313,6 +1337,16 @@ function buildMissingRosterFromLog(entries, round, roundNumber, names, rosters) 
   rosters = rosters || {};
   const expected = round.expectedCounts || {};
   const present = {}, history = {};
+  const delayByBusRoster = {}, delayByU = {};
+  entries.forEach(e => {
+    if (e.type !== "delay" || String(e.round) !== String(roundNumber)) return;
+    const d = { delayMinutes: Number(e.delay) || 0, rosterNumber: e.roster || "", busLabel: e.bus || "",
+      roundNumber: Number(e.round) || 0, t: Number(e.t) || 0, createdAt: fmtCheckinLogTime(e.t) };
+    const key = `${d.busLabel}|${String(d.rosterNumber).trim()}`;
+    if (!delayByBusRoster[key] || d.t > delayByBusRoster[key].t) delayByBusRoster[key] = d;
+    if (!delayByU[e.u] || d.t > delayByU[e.u].t) delayByU[e.u] = d;
+  });
+  const delayFor = (bus, no, u) => delayByBusRoster[`${bus}|${no}`] || (u ? delayByU[u] : null) || null;
   entries.forEach(e => {
     if (e.type !== "checkin") return;
     const bus = String(e.bus || ""), num = String(e.roster || "").trim();
@@ -1328,7 +1362,7 @@ function buildMissingRosterFromLog(entries, round, roundNumber, names, rosters) 
     if (roster && roster.passengers && roster.passengers.length) {
       const missing = sortRosterPassengers(roster.passengers)
         .filter(p => !p.noBus && !(present[bus] && present[bus].has(String(p.no))))
-        .map(p => ({ rosterNumber: p.no, displayName: p.name }));
+        .map(p => ({ rosterNumber: p.no, displayName: p.name, delay: delayFor(bus, p.no, "") }));
       if (missing.length) byBus[bus] = missing;
       return;
     }
@@ -1339,7 +1373,8 @@ function buildMissingRosterFromLog(entries, round, roundNumber, names, rosters) 
       const num = String(i);
       if (present[bus] && present[bus].has(num)) continue;
       const known = (history[bus] || {})[num];
-      missing.push({ rosterNumber: i, u: known ? known.u : "", displayName: known ? (names[known.u] || "") : "" });
+      missing.push({ rosterNumber: i, u: known ? known.u : "", displayName: known ? (names[known.u] || "") : "",
+        delay: delayFor(bus, i, known ? known.u : "") });
     }
     if (missing.length) byBus[bus] = missing;
   });

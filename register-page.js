@@ -92,7 +92,7 @@ function paintRegistrationList(e) {
         e
           .map(
             (e) =>
-              `\n    <div class="waitlist-row">\n      <div>\n        <div class="name">${resolveDisplayName(e, regListNameMap)}</div>\n        <div class="meta">報名時間：${e.joinedAt}</div>\n      </div>\n    </div>\n  `,
+              `\n    <div class="waitlist-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">\n      <div>\n        <div class="name">${resolveDisplayName(e, regListNameMap)}</div>\n        <div class="meta">報名時間：${e.joinedAt}</div>${e.delay ? `<div class="meta" style="color:#e08a00;">🚶 第 ${e.delay.roundNumber} 次報到｜${e.delay.busLabel} 車項次${e.delay.rosterNumber}｜${(delayTimeParts(e.delay) || {}).hhmm || ""} 回報晚到約 ${e.delay.delayMinutes} 分鐘</div>` : ""}\n      </div>${delayBadgeHtml(e.delay)}\n    </div>\n  `,
           )
           .join(""))
     : (t.innerHTML =
@@ -1022,21 +1022,22 @@ async function renderCheckinStatus() {
   function d(e, t) {
     const i = document.getElementById("statusBody");
     if (e && e.total) {
-      const t =
-        e.delays && e.delays.length
-          ? `<div class="waitlist-activity-section" style="border-color:#e08a00;">\n             <p class="waitlist-activity-title" style="background:#fff3e0;">🚶 我在路上（${e.delays.length} 人）</p>\n             ${e.delays.map((e) => `\n               <div class="waitlist-row">\n                 <div>\n                   <div class="name">${resolveDisplayName(e, n)}</div>\n                   <div class="meta">晚到約 ${e.delayMinutes} 分鐘｜回報時間：${e.createdAt}</div>\n                 </div>\n               </div>\n             `).join("")}\n           </div>`
-          : "";
+      const t = "";
       i.innerHTML =
         `<div style="font-weight:700; margin-bottom:10px; font-size: 0.9rem; color: var(--text-secondary);">共 ${e.total} 人已完成報到調查</div>` +
         Object.keys(e.byBus)
           .sort()
           .map((t) => {
-            return `\n          <div class="waitlist-activity-section">\n            <p class="waitlist-activity-title">🚌 ${t} 車（${e.byBus[t].length} 人）</p>\n            ${((i = e.byBus[t]), [...i].sort((e, t) => (Number(e.rosterNumber) || 999999) - (Number(t.rosterNumber) || 999999))).map((e) => `\n              <div class="waitlist-row">\n                <div>\n                  <div class="name">${e.rosterNumber ? `項次${e.rosterNumber}｜` : ""}${resolveDisplayName(e, n)}</div>\n                  <div class="meta">報到調查時間：${e.createdAt}</div>\n                </div>\n              </div>\n            `).join("")}\n          </div>\n        `;
+            return `\n          <div class="waitlist-activity-section">\n            <p class="waitlist-activity-title">🚌 ${t} 車（${e.byBus[t].length} 人）</p>\n            ${((i = e.byBus[t]), [...i].sort((e, t) => (Number(e.rosterNumber) || 999999) - (Number(t.rosterNumber) || 999999))).map((e) => `\n              <div class="waitlist-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">\n                <div>\n                  <div class="name">${e.rosterNumber ? `項次${e.rosterNumber}｜` : ""}${resolveDisplayName(e, n)}</div>\n                  <div class="meta">報到調查時間：${e.createdAt}</div>${e.delay ? `<div class="meta" style="color:#e08a00;">🚶 ${(delayTimeParts(e.delay) || {}).hhmm || ""} 回報晚到約 ${e.delay.delayMinutes} 分鐘</div>` : ""}\n                </div>${delayBadgeHtml(e.delay)}\n              </div>\n            `).join("")}\n          </div>\n        `;
             var i;
           })
           .join("") +
         t;
-    } else
+    } else if (e && e.delays && e.delays.length)
+      i.innerHTML =
+        '<div class="empty" style="border:none;">目前還沒有人登記</div>' +
+        e.delays.map((e) => `\n          <div class="waitlist-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">\n            <div>\n              <div class="name">${e.rosterNumber ? `項次${e.rosterNumber}｜` : ""}${resolveDisplayName(e, n)}</div>\n              <div class="meta" style="color:#e08a00;">🚶 ${(delayTimeParts(e) || {}).hhmm || ""} 回報晚到約 ${e.delayMinutes} 分鐘</div>\n            </div>${delayBadgeHtml(e)}\n          </div>\n        `).join("");
+    else
       i.innerHTML =
         '<div class="empty" style="border:none;">目前還沒有人登記</div>';
   }
@@ -1062,17 +1063,19 @@ async function renderCheckinStatus() {
           const i = e.byBus[n];
           if (!a && n !== s)
             return `<div class="waitlist-activity-section" style="border-color:var(--stamp);">\n            <p class="waitlist-activity-title" style="background:#ffece5;">🚌 ${n} 車（${i.length} 人未報到）</p></div>`;
-          const r = i.map((e) =>
-              e.rosterNumber
+          const r = i.map((e) => {
+              const base = e.rosterNumber
                 ? e.displayName
                   ? `項次${e.rosterNumber} ${e.displayName} 未報到`
                   : `項次${e.rosterNumber} 未報到`
-                : `${e.displayName || "(未提供名稱)"} 未報到`,
-            ),
+                : `${e.displayName || "(未提供名稱)"} 未報到`;
+              const dp = e.delay ? delayTimeParts(e.delay) : null;
+              return e.delay ? `${base}（🚶 ${dp ? dp.hhmm + " " : ""}回報晚到約 ${e.delay.delayMinutes} 分鐘${dp ? "，預計 " + dp.eta + " 到" : ""}）` : base;
+            }),
             o =
               `【${activity.title}】第${t}次上車報到｜${n}車未報到名單\n` +
               r.join("\n");
-          return `\n          <div class="waitlist-activity-section" style="border-color:var(--stamp);">\n            <p class="waitlist-activity-title" style="background:#ffece5;">🚌 ${n} 車（${i.length} 人未報到）</p>\n            ${i.map((e) => `\n              <div class="waitlist-row">\n                <div class="name">${e.rosterNumber ? (e.displayName ? `項次${e.rosterNumber} ${e.displayName} 未報到` : `項次${e.rosterNumber} 未報到`) : `${e.displayName || "(未提供名稱)"} 未報到`}</div>\n              </div>\n            `).join("")}\n            <div style="padding:10px 16px;">\n              <button class="btn btn-teal btn-block sendMissingBtn" data-text="${encodeURIComponent(o)}">📤 透過 LINE 傳送這台車的未報到名單</button>\n            </div>\n          </div>\n        `;
+          return `\n          <div class="waitlist-activity-section" style="border-color:var(--stamp);">\n            <p class="waitlist-activity-title" style="background:#ffece5;">🚌 ${n} 車（${i.length} 人未報到）</p>\n            ${i.map((e) => `\n              <div class="waitlist-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">\n                <div>\n                  <div class="name">${e.rosterNumber ? (e.displayName ? (e.delay ? `項次${e.rosterNumber} ${e.displayName}` : `項次${e.rosterNumber} ${e.displayName} 未報到`) : `項次${e.rosterNumber} 未報到`) : `${e.displayName || "(未提供名稱)"} 未報到`}</div>${e.delay ? `<div class="meta" style="color:#e08a00;">🚶 ${(delayTimeParts(e.delay) || {}).hhmm || ""} 回報晚到約 ${e.delay.delayMinutes} 分鐘｜預計 ${(delayTimeParts(e.delay) || {}).eta || ""} 到</div>` : ""}\n                </div>${delayBadgeHtml(e.delay)}\n              </div>\n            `).join("")}\n            <div style="padding:10px 16px;">\n              <button class="btn btn-teal btn-block sendMissingBtn" data-text="${encodeURIComponent(o)}">📤 透過 LINE 傳送這台車的未報到名單</button>\n            </div>\n          </div>\n        `;
         })
         .join("")),
         document.querySelectorAll(".sendMissingBtn").forEach((e) => {

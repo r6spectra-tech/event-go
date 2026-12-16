@@ -632,15 +632,22 @@ export default {
           env.DB.prepare("SELECT * FROM checkin_delays WHERE activity_id=? AND round_number=? ORDER BY created_at").bind(id, Number(seg[4])).all(),
         ]);
         const latest = (rows) => { const m = {}; for (const r of rows) m[r.user_id] = r; return Object.values(m); };
+        const delayByUser = {};
+        for (const r of latest(ds.results)) delayByUser[r.user_id] = {
+          delayMinutes:Number(r.delay_minutes)||0, rosterNumber:s(r.roster_number),
+          busLabel:s(r.bus_label), roundNumber:Number(r.round_number), createdAt:formatTaipei(r.created_at),
+        };
         const list = latest(cs.results).map((r) => ({
           activityId:id, roundNumber:Number(r.round_number), busLabel:s(r.bus_label), userId:r.user_id,
           displayName:s(r.display_name), rosterNumber:s(r.roster_number), createdAt:formatTaipei(r.created_at),
+          delay: delayByUser[r.user_id] || null,
         }));
         const byBus = {};
         for (const o of list) (byBus[o.busLabel || "(未指定車次)"] ||= []).push(o);
         const delays = latest(ds.results).map((r) => ({
           activityId:id, roundNumber:Number(r.round_number), busLabel:s(r.bus_label), userId:r.user_id,
-          displayName:s(r.display_name), delayMinutes:Number(r.delay_minutes)||0, createdAt:formatTaipei(r.created_at),
+          displayName:s(r.display_name), delayMinutes:Number(r.delay_minutes)||0,
+          rosterNumber:s(r.roster_number), createdAt:formatTaipei(r.created_at),
         }));
         return json({ total: list.length, byBus, delays });
       }
@@ -656,9 +663,22 @@ export default {
       if (method === "GET" && id && seg[3] === "checkin-rounds" && seg[5] === "missing") {
         const round = roundToObj(await getRoundRow(env, id, seg[4]));
         if (!round) throw new ApiError(404, "找不到這次報到調查");
-        const { results } = await env.DB.prepare(
-          "SELECT round_number,bus_label,roster_number,display_name,created_at FROM checkins WHERE activity_id=?"
-        ).bind(id).all();
+        const [{ results }, delayRes] = await Promise.all([
+          env.DB.prepare(
+            "SELECT round_number,bus_label,roster_number,display_name,created_at FROM checkins WHERE activity_id=?"
+          ).bind(id).all(),
+          env.DB.prepare(
+            "SELECT * FROM checkin_delays WHERE activity_id=? AND round_number=? ORDER BY created_at"
+          ).bind(id, Number(seg[4])).all(),
+        ]);
+        const delayByBusRoster = {};
+        for (const r of delayRes.results) {
+          const key = `${s(r.bus_label)}|${s(r.roster_number).trim()}`;
+          delayByBusRoster[key] = {
+            delayMinutes:Number(r.delay_minutes)||0, rosterNumber:s(r.roster_number),
+            busLabel:s(r.bus_label), roundNumber:Number(r.round_number), createdAt:formatTaipei(r.created_at),
+          };
+        }
         const present = {}, history = {};
         for (const r of results) {
           const bus = s(r.bus_label), num = s(r.roster_number).trim();
@@ -674,7 +694,8 @@ export default {
           const missing = [];
           for (let i = 1; i <= count; i++) {
             if (present[bus] && present[bus].has(String(i))) continue;
-            missing.push({ rosterNumber: i, displayName: history[bus]?.[String(i)]?.name || "" });
+            missing.push({ rosterNumber: i, displayName: history[bus]?.[String(i)]?.name || "",
+              delay: delayByBusRoster[`${bus}|${i}`] || null });
           }
           if (missing.length) byBus[bus] = missing;
         }
@@ -783,11 +804,22 @@ export default {
         });
       }
       if (method === "GET" && id && seg[3] === "registrations") {
-        const { results } = await env.DB.prepare(
-          "SELECT user_id,display_name,source,created_at FROM registrations WHERE activity_id=? ORDER BY created_at DESC"
-        ).bind(id).all();
+        const [{ results }, delayRes] = await Promise.all([
+          env.DB.prepare(
+            "SELECT user_id,display_name,source,created_at FROM registrations WHERE activity_id=? ORDER BY created_at DESC"
+          ).bind(id).all(),
+          env.DB.prepare(
+            "SELECT * FROM checkin_delays WHERE activity_id=? ORDER BY created_at"
+          ).bind(id).all(),
+        ]);
+        const delayByUser = {};
+        for (const r of delayRes.results) delayByUser[r.user_id] = {
+          delayMinutes:Number(r.delay_minutes)||0, rosterNumber:s(r.roster_number),
+          busLabel:s(r.bus_label), roundNumber:Number(r.round_number), createdAt:formatTaipei(r.created_at),
+        };
         return json(results.map((r) => ({
           userId: r.user_id, displayName: s(r.display_name), source: r.source, joinedAt: formatTaipei(r.created_at),
+          delay: delayByUser[r.user_id] || null,
         })));
       }
       if (method === "GET" && ((id && seg[3] === "waitlist" && seg.length === 4) || path === "/api/waitlist")) {
