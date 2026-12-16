@@ -7,7 +7,7 @@
    目前有引用的檔案：index.html／detail.html／confirm.html／me.html／share.html／
    admin/edit-activity.html／admin/managers.html／admin/new-activity.html／
    admin/visit-log.html／admin/waitlist.html（共 10 個） */
-const ASSETS_VERSION = "20261216-41";
+const ASSETS_VERSION = "20261216-42";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）

@@ -6,7 +6,7 @@ window.PAGES = window.PAGES || {};
 window.PAGES["list"] = {
   title: "旅行揪團・活動列表",
   style: "",
-  html: "<div class=\"topbar\">\n  <div>\n    <span class=\"eyebrow\">Boarding List</span>\n    <h1 id=\"appTitle\" class=\"clickable-title\">旅行揪團活動 <span class=\"share-hint\">📤</span></h1>\n  </div>\n  <div id=\"managerArea\"></div>\n</div>\n\n<div class=\"share-bar\">\n  已選 <span id=\"selCount\">0</span> / <span id=\"selMax\">5</span>（選 2~5 個活動，會包成一則可左右滑動的訊息分享）\n  <button class=\"btn-teal\" id=\"shareSelectedBtn\" disabled>分享所選</button>\n</div>\n\n<div class=\"sort-bar\">\n  <label for=\"sortSelect\">排序：</label>\n  <select id=\"sortSelect\">\n    <option value=\"date\">依活動日期排序（預設）</option>\n    <option value=\"notFull\">尚未滿人優先</option>\n    <option value=\"waitlistOpen\">額滿但開放候補優先</option>\n  </select>\n</div>\n\n<div class=\"cache-bar\">\n  <span id=\"cacheTimeLabel\">頁面更新時間：尚未讀取</span>\n  <span id=\"cacheStatusMsg\" class=\"cache-status-msg\"></span>\n  <button class=\"btn btn-ghost\" id=\"refreshBtn\">更新</button>\n</div>\n\n<div id=\"grid\" class=\"grid\">\n  <div class=\"spinner-wrap\"><div class=\"spinner\"></div></div>\n</div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
+  html: "<div class=\"topbar\">\n  <div>\n    <span class=\"eyebrow\">Boarding List</span>\n    <h1 id=\"appTitle\" class=\"clickable-title\">旅行揪團活動 <span class=\"share-hint\">📤</span></h1>\n  </div>\n  <div id=\"managerArea\"></div>\n</div>\n\n<div class=\"sort-bar\">\n  <label for=\"sortSelect\">排序：</label>\n  <select id=\"sortSelect\">\n    <option value=\"date\">依活動日期排序（預設）</option>\n    <option value=\"notFull\">尚未滿人優先</option>\n    <option value=\"waitlistOpen\">額滿但開放候補優先</option>\n  </select>\n</div>\n\n<div class=\"cache-bar\">\n  <span id=\"cacheTimeLabel\">頁面更新時間：尚未讀取</span>\n  <span id=\"cacheStatusMsg\" class=\"cache-status-msg\"></span>\n  <button class=\"btn btn-ghost\" id=\"refreshBtn\">更新</button>\n</div>\n\n<div id=\"grid\" class=\"grid\">\n  <div class=\"spinner-wrap\"><div class=\"spinner\"></div></div>\n</div>\n\n<div id=\"shareBar\" style=\"display:none;position:fixed;left:0;right:0;bottom:0;z-index:30;align-items:center;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:#17233D;color:#F6F1E4;box-shadow:0 -6px 20px rgba(23,35,61,.25);font-size:.85rem\">已選 <span id=\"selCount\">0</span>/<span id=\"selMax\">5</span><span id=\"shareHint\"></span><button class=\"btn-teal\" id=\"shareSelectedBtn\" disabled style=\"margin-left:auto\">分享已選活動（0）</button></div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
   mount: function (root, document) {
     const selected = new Map(); // id -> activity
     let allActivities = [];
@@ -79,8 +79,14 @@ window.PAGES["list"] = {
     }
 
     function updateShareBar(){
+      const bar = document.getElementById("shareBar");
+      const btn = document.getElementById("shareSelectedBtn");
       document.getElementById("selCount").textContent = selected.size;
-      document.getElementById("shareSelectedBtn").disabled = selected.size < 2;
+      bar.style.display = selected.size >= 1 ? "flex" : "none";
+      btn.disabled = selected.size < 2;
+      btn.textContent = `分享已選活動（${selected.size}）`;
+      document.getElementById("shareHint").textContent = selected.size === 1 ? "再選 1 個即可分享" : "";
+      document.getElementById("grid").style.paddingBottom = selected.size >= 1 ? "110px" : "";
     }
 
     function renderGrid(){
