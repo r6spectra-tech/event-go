@@ -1,0 +1,1 @@
+ALTER TABLE activities ADD COLUMN baseline_joined INTEGER NOT NULL DEFAULT 0;

@@ -7,7 +7,7 @@
    目前有引用的檔案：index.html／detail.html／confirm.html／me.html／share.html／
    admin/edit-activity.html／admin/managers.html／admin/new-activity.html／
    admin/visit-log.html／admin/waitlist.html（共 10 個） */
-const ASSETS_VERSION = "20261216-38";
+const ASSETS_VERSION = "20261216-39";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -310,6 +310,8 @@ async function getActivityById(id, forceRefresh) {
 function normalizeActivity(raw) {
   const capacity = Number(raw.capacity) || 0;
   const joined = Number(raw.joined) || 0;
+  const baselineJoined = Number(raw.baselineJoined) || 0;
+  const registeredCount = Number(raw.registeredCount) || 0;
   const days = Number(raw.days) || 0;
   const itineraryDaysRaw = Array.isArray(raw.itineraryDays) ? raw.itineraryDays : [];
   return {
@@ -322,6 +324,8 @@ function normalizeActivity(raw) {
     price: raw.price || "",
     capacity,
     joined,
+    baselineJoined,
+    registeredCount,
     isFull: capacity > 0 && joined >= capacity,
     waitlistOpen: raw.waitlistOpen !== false,
     notes: raw.notes || "",

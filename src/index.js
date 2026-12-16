@@ -4,7 +4,8 @@
 // 1. 身分改由 LINE ID token 後端驗證（Authorization: Bearer <idToken>），
 //    不再信任前端傳的 userId。displayName 以 token 的 name claim 為準，
 //    body.displayName 只作 fallback。
-// 2. joined 一律 COUNT(registrations)，不存計數器。
+// 2. joined = baseline_joined（沒透過網頁、直接加群組的人，管理者在編輯頁改總人數換算）
+//    + COUNT(registrations)（網頁報名）。名額判斷同樣把 baseline 算進去。
 // 3. confirm（候補確認）只允許 notified 狀態，且確認當下重查名額
 //    （GAS 版 waiting 也可確認、且不重查名額）——待使用者確認的修法。
 // 4. 候補 expired/cancelled 後可重新排隊（重置為 waiting）
@@ -90,6 +91,8 @@ function activityToPublic(r) {
     id: s(r.id), title: s(r.title), cover: s(r.cover_image), area: s(r.area),
     date: s(r.date_text), eventDate: s(r.event_date).slice(0, 10), price: s(r.price),
     capacity: Number(r.capacity) || 0, joined: Number(r.joined) || 0,
+    baselineJoined: Number(r.baseline_joined) || 0,
+    registeredCount: Number(r.registered_count) || 0,
     waitlistOpen: s(r.waitlist_status).trim().toLowerCase() !== "closed",
     notes: s(r.notes), itinerary: s(r.itinerary), days: Number(r.days) || 0,
     itineraryDays, youtubeLinks: s(r.youtube_links), mapLinks: s(r.map_links),
@@ -97,7 +100,9 @@ function activityToPublic(r) {
     // bankInfo / groupUrl 刻意不進公開物件
   };
 }
-const ACTIVITY_SELECT = `SELECT a.*, (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) AS joined
+const ACTIVITY_SELECT = `SELECT a.*,
+    (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) AS registered_count,
+    COALESCE(a.baseline_joined,0) + (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) AS joined
   FROM activities a`;
 async function getActivityRow(env, id) {
   return env.DB.prepare(`${ACTIVITY_SELECT} WHERE a.id=?`).bind(id).first();
@@ -114,6 +119,7 @@ const FIELD_MAP = {
   organizerName: "organizer_name", organizer_name: "organizer_name",
   organizerLineUrl: "organizer_line_url", organizer_line_url: "organizer_line_url",
   groupUrl: "group_url", group_url: "group_url", bankInfo: "bank_info", bank_info: "bank_info",
+  baselineJoined: "baseline_joined", baseline_joined: "baseline_joined",
 };
 function activityFieldsFromBody(body) {
   const out = {};
@@ -126,9 +132,32 @@ function activityFieldsFromBody(body) {
   else if (body.itinerary_day1 !== undefined) days = [1,2,3,4,5,6,7,8,9,10].map((n) => body["itinerary_day" + n] || "");
   if (days) out.itinerary_days = JSON.stringify(days.map((x) => s(x)));
   if (out.capacity !== undefined) out.capacity = Number(out.capacity) || 0;
+  if (out.baseline_joined !== undefined) {
+    const b = Number(out.baseline_joined);
+    if (!Number.isInteger(b) || b < 0) throw new ApiError(400, "目前報名人數必須是 0 以上的整數");
+    out.baseline_joined = b;
+  }
   if (out.days !== undefined) out.days = Number(out.days) || 0;
   if (out.event_date !== undefined) out.event_date = s(out.event_date).slice(0, 10);
   return out;
+}
+// 編輯頁填的是「目前報名總人數」joined_total，後端換算 baseline = 總人數 - 網頁報名數。
+// 總人數小於網頁報名數時擋下（400），避免把網頁報名的人算不見。
+async function applyJoinedTotal(env, body, fields, activityId) {
+  const raw = body.joined_total !== undefined ? body.joined_total : body.joinedTotal;
+  if (raw === undefined || raw === null || raw === "") return;
+  const total = Number(raw);
+  if (!Number.isInteger(total) || total < 0) throw new ApiError(400, "目前報名人數必須是 0 以上的整數");
+  let registered = 0;
+  if (activityId) {
+    const row = await env.DB.prepare("SELECT COUNT(*) AS c FROM registrations WHERE activity_id=?")
+      .bind(activityId).first();
+    registered = Number(row.c) || 0;
+  }
+  if (total < registered) {
+    throw new ApiError(400, `目前報名人數不能小於網頁報名的人數（已有 ${registered} 人透過網頁報名）`);
+  }
+  fields.baseline_joined = total - registered;
 }
 async function purgeActivityCache(request, id) {
   try {
@@ -296,6 +325,8 @@ export default {
         const joinedCount = Number(act.joined) || 0;
         return json({
           joined, waitlistStatus, capacity, joinedCount,
+          baselineJoined: Number(act.baseline_joined) || 0,
+          registeredCount: Number(act.registered_count) || 0,
           waitlistOpen: s(act.waitlist_status).trim().toLowerCase() !== "closed",
           full: capacity > 0 && joinedCount >= capacity,
         });
@@ -334,7 +365,7 @@ export default {
         const ins = await env.DB.prepare(
           `INSERT INTO registrations (activity_id,user_id,display_name,source,created_at)
            SELECT a.id,?,?, 'direct',? FROM activities a
-           WHERE a.id=? AND (a.capacity=0 OR (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) < a.capacity)
+           WHERE a.id=? AND (a.capacity=0 OR COALESCE(a.baseline_joined,0) + (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) < a.capacity)
            ON CONFLICT(activity_id,user_id) DO NOTHING`
         ).bind(user.userId, displayName, nowIso(), id).run();
         const act = await getActivityRow(env, id);
@@ -392,7 +423,7 @@ export default {
         const ins = await env.DB.prepare(
           `INSERT INTO registrations (activity_id,user_id,display_name,source,created_at)
            SELECT a.id,?,?, 'waitlist',? FROM activities a
-           WHERE a.id=? AND (a.capacity=0 OR (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) < a.capacity)
+           WHERE a.id=? AND (a.capacity=0 OR COALESCE(a.baseline_joined,0) + (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) < a.capacity)
            ON CONFLICT(activity_id,user_id) DO NOTHING`
         ).bind(user.userId, displayName, nowIso(), id).run();
         const act = await getActivityRow(env, id);
@@ -692,6 +723,7 @@ export default {
         const newId = s(body.id).trim();
         if (!newId) throw new ApiError(400, "缺少活動代碼 id");
         const fields = activityFieldsFromBody(body);
+        await applyJoinedTotal(env, body, fields, null);
         const cols = ["id", ...Object.keys(fields), "created_at", "updated_at"];
         try {
           await env.DB.prepare(`INSERT INTO activities (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`)
@@ -701,10 +733,11 @@ export default {
           throw e;
         }
         ctx.waitUntil(purgeActivityCache(request, newId));
-        return json({ ok: true, id: newId });
+        return json({ ok: true, id: newId, joined: fields.baseline_joined || 0, baselineJoined: fields.baseline_joined || 0 });
       }
       if (method === "PATCH" && id && seg.length === 3) {
         const fields = activityFieldsFromBody(body);
+        await applyJoinedTotal(env, body, fields, id);
         const keys = Object.keys(fields);
         if (!keys.length) throw new ApiError(400, "沒有可更新的欄位");
         const res = await env.DB.prepare(
@@ -712,7 +745,13 @@ export default {
         ).bind(...Object.values(fields), nowIso(), id).run();
         if (res.meta.changes !== 1) throw new ApiError(404, "找不到這個活動代碼");
         ctx.waitUntil(purgeActivityCache(request, id));
-        return json({ ok: true });
+        const updated = await getActivityRow(env, id);
+        return json({
+          ok: true,
+          joined: updated ? Number(updated.joined) || 0 : null,
+          baselineJoined: updated ? Number(updated.baseline_joined) || 0 : null,
+          registeredCount: updated ? Number(updated.registered_count) || 0 : null,
+        });
       }
       if (method === "DELETE" && id && seg.length === 3) {
         const act = await getActivityRow(env, id);
