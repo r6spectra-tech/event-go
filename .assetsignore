@@ -9,3 +9,4 @@ README.md
 .wrangler/
 node_modules/
 register-page.js
+cover-images-page.js

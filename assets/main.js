@@ -1,31 +1,25 @@
-/* ASSETS_VERSION 說明：main.js/style.css 一改，記得把下面這個常數的數字往上跳，
-   同時更新所有引用 assets/main.js?v=... 跟 assets/style.css?v=... 的 HTML 檔案裡的查詢參數，
-   否則瀏覽器可能還在用舊版快取，跟新版 HTML 的程式碼對不起來會直接報錯（曾經發生過）。
-   這個常數也同時用來讓 localStorage 裡快取住的「處理過的資料」跟著失效——
-   資料處理邏輯一改版，舊格式的快取資料會被自動當作沒有快取，逼它重新抓、重新處理
-   （trip002 曾經發生過：itinerary 解析邏輯改版，但快取住的還是舊格式資料，直接讀爆）。
-   目前有引用的檔案：index.html／detail.html／confirm.html／me.html／share.html／
-   admin/edit-activity.html／admin/managers.html／admin/new-activity.html／
-   admin/visit-log.html／admin/waitlist.html（共 10 個） */
-const ASSETS_VERSION = "20261216-43";
+/* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
+   這個常數的數字往上跳，並用 terser -c -m 重新打包進 9 個 HTML 的內嵌 script
+   （index／confirm／register＋admin 6 頁），讓各頁內嵌版本一致、方便核對部署。 */
+const ASSETS_VERSION = "20261216-44";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
    - 核心活動／報名／候補／管理者／付款／造訪：同網域 /api/*（Cloudflare Worker + D1），
      個人與管理者端點帶 Authorization: Bearer <LINE ID token>，後端驗證身分，
      不再信任前端傳的 userId（函式簽名保留 userId 參數只是相容舊頁面，不送出）。
-   - GAS 只保留給點歌（song）與第二期上車報到（checkin）：apiGet/apiPost 是 GAS 專用，
-     不要再拿來做核心功能。公開試算表 gviz 同理，只剩點歌／報到在讀。
+   - GAS 只保留給點歌（song）：apiGet/apiPost 是 GAS 專用，不要再拿來做核心功能。
+     公開試算表 gviz 同理，只剩點歌（song-log/song-dj/songs/_versions）在讀。
    - LIFF_ID 是公開識別碼（原本由 GAS config 提供），改寫死在前端，不再開頁問 GAS。
    ============================================================ */
 const CONFIG = {
   LIFF_ID: "2008568136-hwE2jXK5",
-  // GAS Web App：僅點歌與第二期報到使用（第一期核心功能已改走 /api）
+  // GAS Web App：僅點歌使用（核心／報到已改走 /api）
   API_BASE: "https://script.google.com/macros/s/AKfycbwykjsyZB9JEQsFHDKUJfT5ki4Gh27i5jxVLaLko_zS2MLk7Uv5vSqvz5fxkPgVMPXgOw/exec",
   MAX_SHARE_ITEMS: 5,        // liff.shareTargetPicker 一次最多可帶 5 則訊息
   MAX_CAROUSEL_BUBBLES: 12,  // 單一 flex carousel 最多 12 張卡片
   OA_LINE_URL: "https://lin.ee/jTuF7zN", // LINE 官方帳號加好友連結，候補通知要靠這個才推得到
-  // 公開試算表：只剩點歌（song-log/song-dj/songs）與報到（checkin-*/rosters）還在讀
+  // 公開試算表：只剩點歌（song-log/song-dj/songs/_versions）還在讀
   PUBLIC_SHEET_ID: "1QNhl-mPQOad6ZXZXysIs5QZO2H8qzKX8-QOo9bIL5Qo",
 };
 
@@ -77,14 +71,21 @@ async function cfApi(path, opts = {}) {
     else if (id.devUserId) { headers["X-Dev-User-Id"] = id.devUserId; } // displayName 走 body，header 放中文會被瀏覽器擋
   }
   let res;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000); // 弱網掛住時 15 秒明確失敗，不無限轉圈
   try {
     res = await fetch(path, {
       method: opts.method || "GET",
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: ctrl.signal,
     });
   } catch (e) {
-    throw new Error("網路連線失敗，請稍後再試");
+    throw new Error(e && e.name === "AbortError"
+      ? "連線逾時（15 秒），請確認網路後再試"
+      : "網路連線失敗，請稍後再試");
+  } finally {
+    clearTimeout(timer);
   }
   const json = await res.json().catch(() => null);
   if (!res.ok) {
@@ -97,7 +98,7 @@ async function cfApi(path, opts = {}) {
 }
 
 /* ============================================================
-   呼叫 GAS Web App（僅點歌／第二期報到，不要新增核心功能在這裡）
+   呼叫 GAS Web App（僅點歌，不要新增核心功能在這裡）
    ============================================================ */
 async function apiGet(action, params = {}) {
   const qs = new URLSearchParams({ action, ...params }).toString();
@@ -120,19 +121,11 @@ async function apiPost(action, data = {}) {
 }
 
 /* ============================================================
-   活動資料（改由 GAS 提供，GAS 內部才知道 SHEET_ID）
+   活動資料（Cloudflare /api，見 fetchActivities / getActivityById）
    ============================================================ */
-// 讀公開試算表上的（原本是 GitHub 上的）活動內容快照（純靜態檔案，沒有 GAS 冷啟動）；讀不到（還沒設定 GH_TOKEN、
-// 檔案還不存在、或網路問題）都回傳 null，讓呼叫端知道要退回原本呼叫 GAS 的方式。
-async function fetchActivitiesFile() {
-  return null; // 2026-12 起不再讀 GitHub 快照（已停止更新），改由公開試算表 → GAS
-}
-
 /* ------------------------------------------------------------
-   公開試算表（gviz/tq）
-   公開表 activities 分頁只有 3 欄：id、updatedAt、json（整筆活動資料，純文字）。
-   只放「未過期」活動。讀不到（網路問題、還沒設定、表是空的）就回傳 null，
-   讓呼叫端退回 GitHub 快照 → GAS。
+   公開試算表（gviz/tq）：只剩點歌在讀（_versions／song-dj，
+   song-log／songs 走 gvizRows）。讀不到回傳 null。
    ------------------------------------------------------------ */
 // gviz 回傳的不是純 JSON，而是 google.visualization.Query.setResponse({...}); 包起來的字串
 function parseGvizResponse(text) {
@@ -142,24 +135,10 @@ function parseGvizResponse(text) {
   return JSON.parse(text.slice(start, end + 1));
 }
 
-async function fetchPublicActivitiesRaw() {
-  // 公開活動列表改讀 Cloudflare 可快取 API（s-maxage=60），不再讀公開試算表
-  try {
-    const list = await cfApi("/api/activities");
-    return Array.isArray(list) ? list : null;
-  } catch (e) {
-    console.warn("讀取活動列表失敗", e);
-    return null;
-  }
-}
-
-// 讀公開試算表的「key, updatedAt, json」格式分頁（取代原本 GitHub 上的 data/*.json），
-// 回傳 { key: 值 }，格式跟原本的 JSON 檔一樣。讀不到、分頁不存在或是空的都回傳 null，
-// 讓呼叫端退回 GAS（不會把「讀不到」誤判成「沒有資料」）。
-const GVIZ_TABS = ["_versions", "song-dj"]; // 第二期報到/名單已搬 /api，公開表只剩點歌
+// 讀公開試算表的「key, updatedAt, json」格式分頁，回傳 { key: 值 }。
+// 讀不到、分頁不存在或是空的都回傳 null（不會把「讀不到」誤判成「沒有資料」）。
+const GVIZ_TABS = ["_versions", "song-dj"]; // 公開表只剩點歌這兩個 key/json 分頁
 async function fetchPublicJsonRaw(tab) {
-  // 第一期已搬走的分類（managers/id-map/name-map/payment-status/registration-status/
-  // waitlist-status）不再讀公開表，回 null 讓呼叫端走 /api
   if (!GVIZ_TABS.includes(tab)) return null;
   if (!CONFIG.PUBLIC_SHEET_ID) return null;
   const url = `https://docs.google.com/spreadsheets/d/${CONFIG.PUBLIC_SHEET_ID}/gviz/tq` +
@@ -196,8 +175,8 @@ async function fetchPublicJsonRaw(tab) {
 }
 
 /* ------------------------------------------------------------
-   分類版本（公開表 _versions 分頁）
-   每個分類（分頁）各有一個最後更新時間。前端先讀這張小表，跟本機暫存記錄的版本比：
+   點歌分類版本（公開表 _versions 分頁）
+   每個點歌分類各有一個最後更新時間。前端先讀這張小表，跟本機暫存記錄的版本比：
    本機的不比較舊 → 直接用本機暫存，不下載；比較舊或沒有 → 重新下載並記下新版本。
    _versions 讀不到時就照舊每次下載（不用暫存），確保不會卡在舊資料。
    ------------------------------------------------------------ */
@@ -232,41 +211,18 @@ async function versionedPublicFetch(tab, loader) {
   return data;
 }
 
-async function fetchPublicActivities() {
-  // 活動列表已搬到 /api（edge 快取 s-maxage=60），不再讀公開表 _versions 版本
-  return fetchPublicActivitiesRaw();
-}
 async function fetchPublicJson(tab) {
   return versionedPublicFetch(tab, () => fetchPublicJsonRaw(tab));
 }
 
-// 「我的活動」版本號機制已隨公開表退場：回 null，me 頁每次背景向 /api 取最新
-async function getMyActivitiesVersion(userId) {
-  return null;
-}
-
-// 打開活動詳情時，把「看過」直接加進這個人「我的活動」的本機暫存，不用為了一筆觀看紀錄去問 GAS
-function noteViewedInMeCache(userId, a) {
-  if (!userId || !a) return;
-  try {
-    const key = "me:items:" + userId;
-    const c = JSON.parse(localStorage.getItem(key) || "null");
-    if (!c || !Array.isArray(c.items)) return;
-    if (c.items.some(i => String(i.activityId) === String(a.id))) return;
-    c.items.push({ activityId: a.id, title: a.title, date: a.date, eventDate: a.eventDate || "",
-      cover: a.cover || "", category: "viewed", waitlistStatus: null, expired: false });
-    localStorage.setItem(key, JSON.stringify(c));
-  } catch (e) {}
-}
-
-// LINE userId 的 SHA-256 雜湊（跟 GAS 的 hashUserId 一樣），公開表上只放雜湊值
+// LINE userId 的 SHA-256 雜湊；checkin-log 只回雜湊代碼（不回名字），靠它對人
 async function hashUserId(userId) {
   try {
     const bytes = new TextEncoder().encode("event-go:" + String(userId));
     const digest = await crypto.subtle.digest("SHA-256", bytes);
     return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
   } catch (e) {
-    return null; // 不支援就回傳 null，呼叫端退回 GAS
+    return null; // 不支援就回傳 null，呼叫端自行處理
   }
 }
 
@@ -867,17 +823,9 @@ function scheduleIdle(fn){
 }
 
 /* ============================================================
-   前端快取（localStorage）+ GitHub 輕量版本檔比對
-   - 頁面資料存在 localStorage：{ data, remoteVersion, fetchedAt }
-   - remoteVersion 是這筆活動在 GAS 端記錄到 GitHub 的「最後更新時間」戳記
-   - 「更新」按鈕先讀 GitHub 上的 data/last-updated.json（純靜態檔，沒有 GAS 冷啟動），
-     比對這個活動的時間戳記有沒有比本地存的 remoteVersion 新，有變動才呼叫 GAS，
-     沒有變動就直接跳過、不用等冷啟動
+   網址參數解析＋「更新」按鈕
+   （list/detail/me 不再用 localStorage 暫存先畫：直接打 /api，載入中顯示 skeleton）
    ============================================================ */
-function cacheKey(name) {
-  return `cache:${name}`;
-}
-
 // 透過 https://liff.line.me/{liffId}/xxx.html?id=yyy 這種網址帶路徑+參數時，LINE 不一定會把
 // ?id=yyy 直接透傳給我們的頁面，有時候會包成一個 liff.state 參數（例如 ?liff.state=%3Fid%3Dyyy），
 // LIFF SDK 不會自動幫忙解開，要自己手動解析。這支函式優先解開 liff.state，解不到才退回直接讀
@@ -894,36 +842,6 @@ function getRealQueryParams() {
   return params;
 }
 
-function readCache(name) {
-  try {
-    const raw = localStorage.getItem(cacheKey(name));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    // 如果這筆快取是舊版 main.js 處理過的資料，直接當作沒有快取，強制重新抓一次、
-    // 用「目前」的程式碼重新處理。這是為了避免：程式碼改了資料的處理/解析邏輯
-    // （例如 itinerary 那次多網址解析改版），但瀏覽器裡快取住的還是舊格式資料，
-    // 新版程式碼讀舊格式資料時整個炸掉的狀況（trip002 曾經發生過）。
-    if (parsed.codeVersion !== ASSETS_VERSION) return null;
-    return parsed;
-  } catch (e) {
-    return null;
-  }
-}
-
-function writeCache(name, data, remoteVersion) {
-  try {
-    localStorage.setItem(cacheKey(name), JSON.stringify({
-      data, remoteVersion: remoteVersion || null, fetchedAt: Date.now(), codeVersion: ASSETS_VERSION,
-    }));
-  } catch (e) { /* storage 滿了或被禁用，忽略即可，退化成每次都重新抓 */ }
-}
-
-// 讀公開試算表上的（原本是 GitHub 上的）輕量版本檔，回傳 { activityId: ISO時間字串, ... }；讀不到就回傳空物件
-// （檔案還不存在、或還沒設定 GH_TOKEN 導致從沒寫過，都算正常情況，不當作錯誤）
-async function fetchLastUpdatedMap() {
-  return {}; // 2026-12 起不再使用 GitHub 版本檔
-}
-
 function formatCacheTime(ts) {
   if (!ts) return "尚未讀取";
   const d = new Date(ts);
@@ -932,9 +850,9 @@ function formatCacheTime(ts) {
   return `${y}/${m}/${day} ${hh}:${mm}`;
 }
 
-const REFRESH_COOLDOWN_SEC = 60;
+const REFRESH_COOLDOWN_SEC = 5; // 公開 API 有 edge 快取，連按成本低，只防連點
 
-// 幫「更新」按鈕接上：點擊→執行 onRefresh()→按鈕變灰倒數 60 秒→恢復可點
+// 幫「更新」按鈕接上：點擊→執行 onRefresh()→按鈕變灰倒數 5 秒→恢復可點
 // timeLabelEl 會被更新成「本頁面最後編輯時間：yyyy/M/d HH:mm」
 function setupRefreshButton(btnEl, timeLabelEl, fetchedAt, onRefresh) {
   let timer = null;
@@ -970,6 +888,8 @@ function setupRefreshButton(btnEl, timeLabelEl, fetchedAt, onRefresh) {
     try {
       const newFetchedAt = await onRefresh();
       if (newFetchedAt) paintTime(newFetchedAt);
+    } catch (e) {
+      alert("更新失敗：" + (e.message || e));
     } finally {
       startCooldown();
     }
@@ -984,7 +904,7 @@ async function applyManager() {
   return cfApi("/api/manager/apply", { method: "POST", auth: true, body: { displayName } });
 }
 
-// 管理者名單不再放公開表：直接問 /api（需 ID token）。userId 參數保留相容舊呼叫端。
+// 管理者身分直接問 /api（需 ID token）。userId 參數保留相容舊呼叫端。
 async function checkIsManager(userId) {
   return cfApi("/api/me/manager", { auth: true });
 }
@@ -1086,32 +1006,6 @@ async function adminDeleteManager(userId, requestedBy) {
   return cfApi("/api/managers", { method: "DELETE", auth: true, body: { userId } });
 }
 
-// 公開表同步已退場：保留函式讓舊按鈕不報錯，實際不需同步
-async function adminSyncManagersFile(requestedBy) {
-  return { ok: true, skipped: true };
-}
-
-async function adminSyncActivitiesFile(requestedBy) {
-  return { ok: true, skipped: true };
-}
-
-// 管理員功能表的「🔄 立即同步所有活動」：任何頁面的按鈕只要加上 class="js-sync-all" 就會生效。
-// 會讓 GAS 重讀 Sheet、整份重寫公開試算表與 GitHub 備援快照，失敗時直接顯示原因。
-const SYNC_ALL_LABEL = "🔄 立即同步所有活動";
-async function syncAllActivitiesFromMenu(btn) {
-  // Cloudflare 版資料即時讀 D1，沒有公開表要同步；只清本機暫存讓列表/詳情重讀
-  try {
-    Object.keys(localStorage).forEach(k => {
-      if (k === cacheKey("activities_list") || k.indexOf(cacheKey("activity:")) === 0) localStorage.removeItem(k);
-    });
-  } catch (e) {}
-  alert("已清除本機暫存。活動資料現在即時讀取，不需要同步。");
-}
-document.addEventListener("click", e => {
-  const btn = e.target.closest && e.target.closest(".js-sync-all");
-  if (btn && !btn.disabled) { e.preventDefault(); syncAllActivitiesFromMenu(btn); }
-});
-
 /* ============================================================
    支付登記（匯款/LINE Pay/現金）
    ============================================================ */
@@ -1190,7 +1084,7 @@ async function apiCreateCheckinRound(activityId, checkinType, busCount, busLabel
     body: { checkinType, busCount, busLabelStyle, startTime, staggerMinutes, earlyMinutes, afterMinutes, expectedCounts, publicStatus: !!publicStatus } });
 }
 
-// 「登記情形」是否開放所有人看（公開表 checkin-settings）
+// 「登記情形」是否開放所有人看（/api 回傳的 round.publicStatus）
 async function fetchCheckinPublic(activityId, roundNumber) {
   const round = await fetchCheckinRoundFile(activityId, roundNumber);
   return !!(round && round.publicStatus);
@@ -1209,15 +1103,12 @@ async function apiGetFirstCheckinBusConfig(activityId) {
   catch (e) { if (e.status === 404) return null; throw e; }
 }
 
-// 讀公開試算表上的（原本是 GitHub 上的）「第一次車輛設定」快照（不含個資，純靜態檔案，沒有 GAS 冷啟動）；
-// 讀不到就回傳 null，呼叫端會退回本機快取，再退回打 GAS。
+// 第一次車輛設定（/api）；讀不到回傳 null，呼叫端退回本機偏好暫存。
 async function fetchFirstBusConfigFile(activityId) {
   try { return await apiGetFirstCheckinBusConfig(activityId); } catch (e) { return null; }
 }
 
-// 讀 GitHub 上「某一輪報到調查」的完整設定快照（不含個資，純靜態檔案，沒有 GAS 冷啟動）；
-// 讀不到就回傳 null，呼叫端會退回打 GAS。這是「本機 → GitHub → GAS」優先順序的第二層，
-// 讓「同一輪但不同車、不同裝置」第一次打開也能秒開，不用侷限在本機快取有沒有存過。
+// 某一輪報到調查的完整設定（/api）；讀不到回傳 null，呼叫端退回本機暫存。
 async function fetchCheckinRoundFile(activityId, roundNumber) {
   try { return await apiGetCheckinRound(activityId, roundNumber); } catch (e) { return null; }
 }
@@ -1244,17 +1135,17 @@ async function apiGetMyRosterNumber(activityId, busLabel, userId) {
 }
 
 /* ------------------------------------------------------------
-   上車報到：公開表 checkin-log（gviz 查詢）
-   每列一筆「上車登記」或「我在路上」：{ type, round, bus, u, roster, delay, t }
-   u 是 userId 雜湊前 16 碼（前面加 h），不含名字；名字只有管理者頁面才向 GAS 拿。
+   上車報到：/api checkin-log
+   每筆一筆「上車登記」或「我在路上」：{ type, round, bus, u, roster, delay, t }
+   u 是 userId 雜湊前 16 碼（前面加 h），不含名字；名字只有管理者向 /api 拿。
    ------------------------------------------------------------ */
 async function checkinUserCode(userId) {
   const h = await hashUserId(userId);
   return h ? "h" + h.slice(0, 16) : null;
 }
 
-// 查詢 checkin-log；filters 例如 { activityId, round } 或 { activityId, u }。
-// 讀不到回傳 null（呼叫端退回 GAS）；查得到但沒資料回傳 []。
+// 查詢 checkin-log；filters 例如 { activityId } 或 { activityId, u }。
+// 讀不到回傳 null；查得到但沒資料回傳 []。
 async function fetchCheckinLog(filters) {
   try {
     const qs = filters.u ? `?u=${encodeURIComponent(filters.u)}` : "";
@@ -1312,7 +1203,7 @@ function delayTimeParts(delay) {
   return { hhmm: `${p(d.getHours())}:${p(d.getMinutes())}`, eta: `${p(eta.getHours())}:${p(eta.getMinutes())}` };
 }
 
-// 跟 GAS getCheckinStatus 一樣的算法：每人只算最新一筆登記；晚到回報也是每人最新一筆
+// 登記情形彙總算法：每人只算最新一筆登記；晚到回報也是每人最新一筆
 function buildCheckinStatusFromLog(entries, roundNumber, names) {
   names = names || {};
   const latest = (type) => {
@@ -1343,7 +1234,7 @@ function buildCheckinStatusFromLog(entries, roundNumber, names) {
   return { total: checkins.length, byBus, delays };
 }
 
-// 跟 GAS getMissingRoster 一樣：1 到各車預期人數之間，這一輪沒出現的項次；
+// 未報到彙總：1 到各車預期人數之間，這一輪沒出現的項次；
 // 名字從這個活動任何一輪「同一台車、同一個項次」最新回報的人去找
 function buildMissingRosterFromLog(entries, round, roundNumber, names, rosters) {
   names = names || {};
@@ -1395,7 +1286,7 @@ function buildMissingRosterFromLog(entries, round, roundNumber, names, rosters) 
 }
 
 /* ------------------------------------------------------------
-   乘客名單（公開表 rosters 分頁，key = 活動代碼:車號）
+   乘客名單（/api rosters，依車號分組）
    ------------------------------------------------------------ */
 // 給其他 AI 辨識名單圖片用的描述詞（匯入頁面有「複製描述詞」按鈕）
 const ROSTER_AI_PROMPT = "請辨識我上傳的報到名單圖片（可能有好幾張），輸出成一份 JSON。規則如下：\n\n【一、車號】\n- 一張圖就是一台車。我可能一次給好幾張（每台車一張），也可能只給其中一張，都照同樣規則輸出。\n- 車號以圖片標題為準：標題裡有「(A車)」「(B車)」這類字樣，就用那個字母或數字。\n- 標題沒有寫車號時，才依我上傳的順序，依序當作 A、B、C 車。\n- 我上傳的順序可能是亂的，輸出時請依車號排序（A、B、C…）。\n\n【二、每一列輸出一位乘客】\n- no：「項次」欄的數字，輸出數字。\n- name：「姓名」欄去掉所有括號之後的文字，前後不要留空白。\n- note：姓名後面所有括號裡的文字，用「、」連接；沒有就輸出 \"\"。\n  括號可能是全形（）或半形()，也可能好幾個連在一起：\n  「歐文(不機)(不船)」→ name「歐文」、note「不機、不船」\n  「阿中(KEVIN友)」→ name「阿中」、note「KEVIN友」\n- leader：「備註」欄寫「車長」的人填 true，其他人填 false。\n- noBus：「項次」那一格是綠色底色的人填 true（代表不搭車），其他人填 false。\n  只看項次格的底色，不要依括號文字自己判斷。\n\n【三、房間（只有圖上有房型時才需要）】\n房型寫在「備註」欄（例如「雙人房」「4 人房」「6 人房」「雙人房（陽台）」「雙床房（好客文旅）」），\n而且常是合併儲存格，跨好幾列。同一個合併儲存格裡的所有人，就是同一間房。\n- 房號由你依序編，每台車各自從 1 開始：每張圖先看左欄由上到下，再看右欄由上到下，\n  每遇到一個新的房型儲存格，房號就加 1。不同車的房號可以重複（A 車第 1 間、B 車第 1 間是不同房間）。\n- 每位乘客加上：\n  roomNo：房號（數字）\n  roomType：房型文字，照圖上原樣\n  roomSize：這間房共有幾列乘客\n  roommates：同房其他人的項次（數字陣列，不含自己）\n- 圖上完全沒有房型時，roomNo、roomType 填 null，roomSize 填 0，roommates 填 []。\n- 例：項次 3、4 同一個「雙人房」，而且是第 2 間房 →\n  項次 3：roomNo 2、roomSize 2、roommates [4]\n  項次 4：roomNo 2、roomSize 2、roommates [3]\n\n【四、注意事項】\n- 照圖上原樣辨識，不要翻譯、不要改字。英文大小寫與空格照抄。\n- 項次如果有跳號（例如 18 之後直接是 20），就照圖上輸出，不要補號，也不要重新編號。\n- 一格裡有兩個人（例如「倫(高雄)+清(加床)」），保留成一筆：\n  name 寫「倫+清」，note 寫「倫:高雄、清:加床」。\n- 空白列不要輸出。\n- 看不清楚的字照最可能的辨識結果填寫，並在該筆加上 \"uncertain\": true。\n\n【五、輸出格式】只輸出 JSON，不要加任何說明文字：\n{\n  \"title\": \"活動標題（去掉車號的共同部分，例如「11/22陽光溫泉一日遊」）\",\n  \"buses\": [\n    { \"bus\": \"A\", \"title\": \"這張圖的完整標題\", \"leaderNo\": 1, \"count\": 44 }\n  ],\n  \"rooms\": [\n    { \"roomNo\": 1, \"bus\": \"A\", \"roomType\": \"雙人房\", \"members\": [1, 2] }\n  ],\n  \"passengers\": [\n    { \"bus\": \"A\", \"no\": 1, \"name\": \"獅子丸\", \"note\": \"\", \"leader\": false, \"noBus\": false,\n      \"roomNo\": 1, \"roomType\": \"雙人房\", \"roomSize\": 2, \"roommates\": [2] },\n    { \"bus\": \"A\", \"no\": 9, \"name\": \"歐文\", \"note\": \"不機、不船\", \"leader\": false, \"noBus\": true,\n      \"roomNo\": 5, \"roomType\": \"雙人房（陽台）\", \"roomSize\": 2, \"roommates\": [10] }\n  ]\n}\n沒有房型的活動，rooms 輸出 []。\n\n【六、輸出前請自我檢查】\n1. 每台車的 count，要等於那張圖上有名字的列數，也要等於 passengers 裡那台車的筆數。\n2. leaderNo 要等於那台車 leader 為 true 的人的項次；沒有車長填 null。\n3. rooms 裡每間房的 members，要跟同一台車乘客的 roommates 互相對得起來；\n   每位有房號的乘客都要出現在自己那台車的一間房裡，而且只出現一次。";
@@ -1804,11 +1695,6 @@ async function apiGetCheckinNames(requestedBy, activityId) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/checkin-names`, { auth: true });
 }
 
-// 讓 GAS 保持熱啟動（報到進行中由管理者頁面定時呼叫；GAS 收到 ping 什麼都不讀直接回傳）
-function pingGas() {
-  // 報到已搬 Cloudflare，不需再暖 GAS；保留函式相容舊頁面呼叫
-}
-
 async function apiGetMissingRoster(requestedBy, activityId, roundNumber) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/checkin-rounds/${encodeURIComponent(roundNumber)}/missing`, { auth: true });
 }
@@ -1827,48 +1713,12 @@ async function shareTextToTarget(text) {
   } catch (e) { console.error(e); }
 }
 
-// 讀公開試算表上的（原本是 GitHub 上的）登記情形快照（data/checkin-status.json），純靜態檔案、沒有 GAS 冷啟動，
-// 給「登記情形」頁面第一次載入時秒開用；讀不到就回傳 null，呼叫端會退回打 GAS。
-async function fetchCheckinStatusFile(activityId, roundNumber) {
-  return null; // 登記情形改直接讀 /api checkin-log，不再讀公開表快照
-}
-
-// 讀公開試算表上的（原本是 GitHub 上的）支付登記快照（純靜態檔案，沒有 GAS 冷啟動），給「匯款通知管理」頁面
-// 第一次載入時秒開用；讀不到就回傳 null，呼叫端會退回打 GAS。
-async function fetchPaymentStatusFile(activityId) {
-  const all = await fetchPublicJson("payment-status");
-  return all ? (all[activityId] || null) : null;
-}
-
-// 讀公開試算表上的（原本是 GitHub 上的）候補/報名快照。傳 activityId 只回傳那一筆；不傳就回傳整份檔案
-// （給「我的活動」掃描用，因為要找的是「哪些活動裡有我」，不是特定一個活動）。
-async function fetchWaitlistStatusFile(activityId) {
-  const all = await fetchPublicJson("waitlist-status");
-  return activityId ? (all ? (all[activityId] || null) : null) : (all || {});
-}
-
-async function fetchRegistrationStatusFile(activityId) {
-  const all = await fetchPublicJson("registration-status");
-  return activityId ? (all ? (all[activityId] || null) : null) : (all || {});
-}
-
 async function apiGetRegistrations(requestedBy, activityId) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/registrations`, { auth: true });
 }
 
-// 讀公開試算表上的（原本是 GitHub 上的）「userId → serial」對照表，給「我的活動」用來找出自己的 serial 是什麼
-async function fetchIdMapFile() {
-  return (await fetchPublicJson("id-map")) || {}; // { userId雜湊: serial }
-}
-
-// 讀公開試算表上的（原本是 GitHub 上的）「serial → displayName」對照表；支付/報到的公開快照裡只有 serial，
-// 要靠這份檔案才能在畫面上顯示出名字。讀不到就回傳空物件，畫面會退化成只顯示序號。
-async function fetchNameMapFile() {
-  return (await fetchPublicJson("name-map")) || {}; // { serial: displayName }
-}
-
-// 統一解析「這筆資料要顯示的名字」：真實資料本來就有 displayName 就直接用；
-// 只有 serial（來自去識別化過的公開快照）就查 nameMap，查不到就顯示序號本身。
+// 統一解析「這筆資料要顯示的名字」：有 displayName 就直接用；
+// 只有 serial 就查 nameMap（目前呼叫端都傳空物件），查不到顯示序號本身。
 function resolveDisplayName(entry, nameMap) {
   if (entry.displayName) return entry.displayName;
   if (entry.serial != null) return (nameMap && nameMap[entry.serial]) || `序號 ${entry.serial}`;

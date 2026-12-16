@@ -5,8 +5,8 @@
 window.PAGES = window.PAGES || {};
 window.PAGES["list"] = {
   title: "旅行揪團・活動列表",
-  style: "",
-  html: "<div class=\"topbar\">\n  <div>\n    <span class=\"eyebrow\">Boarding List</span>\n    <h1 id=\"appTitle\" class=\"clickable-title\">旅行揪團活動 <span class=\"share-hint\">📤</span></h1>\n  </div>\n  <div id=\"managerArea\"></div>\n</div>\n\n<div class=\"sort-bar\">\n  <label for=\"sortSelect\">排序：</label>\n  <select id=\"sortSelect\">\n    <option value=\"date\">依活動日期排序（預設）</option>\n    <option value=\"notFull\">尚未滿人優先</option>\n    <option value=\"waitlistOpen\">額滿但開放候補優先</option>\n  </select>\n</div>\n\n<div class=\"cache-bar\">\n  <span id=\"cacheTimeLabel\">頁面更新時間：尚未讀取</span>\n  <span id=\"cacheStatusMsg\" class=\"cache-status-msg\"></span>\n  <button class=\"btn btn-ghost\" id=\"refreshBtn\">更新</button>\n</div>\n\n<div id=\"grid\" class=\"grid\">\n  <div class=\"spinner-wrap\"><div class=\"spinner\"></div></div>\n</div>\n\n<div id=\"shareBar\" style=\"display:none;position:fixed;left:0;right:0;bottom:0;z-index:30;align-items:center;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:#17233D;color:#F6F1E4;box-shadow:0 -6px 20px rgba(23,35,61,.25);font-size:.85rem\">已選 <span id=\"selCount\">0</span>/<span id=\"selMax\">5</span><span id=\"shareHint\"></span><button class=\"btn-teal\" id=\"shareSelectedBtn\" disabled style=\"margin-left:auto\">分享已選活動（0）</button></div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
+  style: ".skl{border-radius:14px;background:linear-gradient(100deg,#e8e4d8 40%,#f4f0e4 50%,#e8e4d8 60%);background-size:200% 100%;animation:skl 1.2s infinite}@keyframes skl{to{background-position:-200% 0}}.skl-card{height:220px}",
+  html: "<div class=\"topbar\">\n  <div>\n    <span class=\"eyebrow\">Boarding List</span>\n    <h1 id=\"appTitle\" class=\"clickable-title\">旅行揪團活動 <span class=\"share-hint\">📤</span></h1>\n  </div>\n  <div id=\"managerArea\"></div>\n</div>\n\n<div class=\"sort-bar\">\n  <label for=\"sortSelect\">排序：</label>\n  <select id=\"sortSelect\">\n    <option value=\"date\">依活動日期排序（預設）</option>\n    <option value=\"notFull\">尚未滿人優先</option>\n    <option value=\"waitlistOpen\">額滿但開放候補優先</option>\n  </select>\n</div>\n\n<div class=\"cache-bar\">\n  <span id=\"cacheTimeLabel\">頁面更新時間：尚未讀取</span>\n  <span id=\"cacheStatusMsg\" class=\"cache-status-msg\"></span>\n  <button class=\"btn btn-ghost\" id=\"refreshBtn\">更新</button>\n</div>\n\n<div id=\"grid\" class=\"grid\" aria-busy=\"true\">\n  <div class=\"skl skl-card\"></div><div class=\"skl skl-card\"></div><div class=\"skl skl-card\"></div>\n</div>\n\n<div id=\"shareBar\" style=\"display:none;position:fixed;left:0;right:0;bottom:0;z-index:30;align-items:center;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:#17233D;color:#F6F1E4;box-shadow:0 -6px 20px rgba(23,35,61,.25);font-size:.85rem\">已選 <span id=\"selCount\">0</span>/<span id=\"selMax\">5</span><span id=\"shareHint\"></span><button class=\"btn-teal\" id=\"shareSelectedBtn\" disabled style=\"margin-left:auto\">分享已選活動（0）</button></div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
   mount: function (root, document) {
     const selected = new Map(); // id -> activity
     let allActivities = [];
@@ -147,7 +147,6 @@ window.PAGES["list"] = {
               <a class="btn btn-ghost" href="admin/visit-log.html">閱讀記錄</a>
               <a class="btn btn-ghost" href="admin/managers.html">管理申請</a>
               <a class="btn btn-ghost" href="admin/cover-images.html">縮圖管理</a>
-              <button type="button" class="btn btn-ghost js-sync-all">🔄 立即同步所有活動</button>
             </div>
           `;
           fab.style.display = "flex";
@@ -169,7 +168,6 @@ window.PAGES["list"] = {
                     <a class="btn btn-ghost" href="admin/visit-log.html">閱讀記錄</a>
                     <a class="btn btn-ghost" href="admin/managers.html">管理申請</a>
               <a class="btn btn-ghost" href="admin/cover-images.html">縮圖管理</a>
-                    <button type="button" class="btn btn-ghost js-sync-all">🔄 立即同步所有活動</button>
                   </div>
                 `;
                 fab.style.display = "flex";
@@ -186,39 +184,12 @@ window.PAGES["list"] = {
       }
     }
 
-    const ACTIVITIES_LIST_CACHE_KEY = "activities_list";
-
-    async function loadActivitiesFromCacheOrFetch(){
-      const cached = readCache(ACTIVITIES_LIST_CACHE_KEY);
-      if(cached){
-        return { activities: cached.data, fetchedAt: cached.fetchedAt, fromCache: true };
-      }
-      const activities = await fetchActivities();
-      writeCache(ACTIVITIES_LIST_CACHE_KEY, activities, null);
-      return { activities, fetchedAt: Date.now(), fromCache: false };
-    }
-
-    // 按「更新」：使用者主動要求重新讀取最新列表，直接打 /api 公開列表
-    // （edge 快取 s-maxage=60；不用 fetchActivities(true)，那會逐筆補 bank/group 私人欄位）。
+    // 按「更新」：直接重打 /api 公開列表（edge 快取 s-maxage=60；
+    // 不用 fetchActivities(true)，那會逐筆補 bank/group 私人欄位）。
     async function refreshActivitiesList(){
-      const cached = readCache(ACTIVITIES_LIST_CACHE_KEY);
-      const fromApi = await fetchPublicActivities();
-      const activities = fromApi ? fromApi.map(normalizeActivity) : await fetchActivities();
-      writeCache(ACTIVITIES_LIST_CACHE_KEY, activities, null);
-      const changed = !cached || JSON.stringify(cached.data) !== JSON.stringify(activities);
+      const activities = await fetchActivities();
+      const changed = JSON.stringify(allActivities) !== JSON.stringify(activities);
       return { changed, activities, fetchedAt: Date.now() };
-    }
-
-    // 背景更新（先顯示快取，再靜默更新）：每次打開都在背景讀一次 /api 活動列表，
-    // 跟快取內容不同（新活動、名額變動、內容修改）就更新畫面和快取；一樣就什麼都不動。
-    async function revalidateInBackground(onChanged){
-      try{
-        const fresh = await fetchActivities();
-        if(JSON.stringify(fresh) !== JSON.stringify(allActivities)){
-          writeCache(ACTIVITIES_LIST_CACHE_KEY, fresh, null);
-          onChanged(fresh);
-        }
-      }catch(e){ console.warn("背景更新活動列表失敗", e); }
     }
 
     async function main(){
@@ -229,12 +200,10 @@ window.PAGES["list"] = {
         shareApp("揪你一起去玩！", "點開看看最近有哪些揪團行程，晚了要候補囉 →");
       });
 
-      let fetchedAt, fromCache = false;
+      let fetchedAt;
       try{
-        const result = await loadActivitiesFromCacheOrFetch();
-        allActivities = result.activities;
-        fetchedAt = result.fetchedAt;
-        fromCache = result.fromCache;
+        allActivities = await fetchActivities(); // 載入中 grid 先顯示 skeleton
+        fetchedAt = Date.now();
       }catch(e){
         document.getElementById("grid").innerHTML = `<div class="empty">活動資料讀取失敗：${e.message || e}</div>`;
         console.error(e);
@@ -243,12 +212,6 @@ window.PAGES["list"] = {
 
       renderGrid();
       document.getElementById("sortSelect").addEventListener("change", renderGrid);
-
-      if(fromCache) revalidateInBackground(fresh => {
-        allActivities = fresh;
-        renderGrid();
-        document.getElementById("cacheTimeLabel").textContent = "頁面更新時間：剛剛";
-      });
 
       setupRefreshButton(document.getElementById("refreshBtn"), document.getElementById("cacheTimeLabel"), fetchedAt, async ()=>{
         const statusEl = document.getElementById("cacheStatusMsg");

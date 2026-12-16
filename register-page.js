@@ -100,31 +100,14 @@ function paintRegistrationList(e) {
 }
 async function loadRegistrationList(e) {
   const t = document.getElementById("regList");
-  if (e)
-    t.innerHTML =
-      '<div class="welcome-loader" style="padding: 20px;"><div class="spinner-pulse"></div></div>';
-  else {
-    const [e, n] = await Promise.all([
-      fetchRegistrationStatusFile(activityId),
-      fetchNameMapFile(),
-    ]);
-    ((regListNameMap = n),
-      e && e.list
-        ? (paintRegistrationList(e.list),
-          t.insertAdjacentHTML(
-            "afterbegin",
-            '<p style="font-size:0.75rem;color:#999;padding:6px 16px 0;">⚡ 這是 GitHub 上的快取資料，背景正在向伺服器確認最新狀態…</p>',
-          ))
-        : (t.innerHTML =
-            '<div class="welcome-loader" style="padding: 20px;"><div class="spinner-pulse"></div></div>'));
-  }
+  t.innerHTML =
+    '<div class="welcome-loader" style="padding: 20px;"><div class="spinner-pulse"></div></div>';
   try {
     paintRegistrationList(
       await apiGetRegistrations(profile.userId, activityId),
     );
   } catch (n) {
-    (!e && document.querySelector(".waitlist-row")) ||
-      (t.innerHTML = `<div class="empty" style="border:none; color:var(--stamp);">讀取失敗：${n.message}</div>`);
+    t.innerHTML = `<div class="empty" style="border:none; color:var(--stamp);">讀取失敗：${n.message}</div>`;
   }
 }
 async function renderRegistrations() {
@@ -169,29 +152,12 @@ function paintPaymentList(e) {
 }
 async function loadPaymentList(e) {
   const t = document.getElementById("list");
-  if (e)
-    t.innerHTML =
-      '<div class="welcome-loader" style="padding: 20px;"><div class="spinner-pulse"></div></div>';
-  else {
-    const [e, n] = await Promise.all([
-      fetchPaymentStatusFile(activityId),
-      fetchNameMapFile(),
-    ]);
-    ((payListNameMap = n),
-      e && e.list
-        ? (paintPaymentList(e.list),
-          t.insertAdjacentHTML(
-            "afterbegin",
-            '<p style="font-size:0.75rem;color:#999;padding:6px 16px 0;">⚡ 這是 GitHub 上的快取資料，背景正在向伺服器確認最新狀態…</p>',
-          ))
-        : (t.innerHTML =
-            '<div class="welcome-loader" style="padding: 20px;"><div class="spinner-pulse"></div></div>'));
-  }
+  t.innerHTML =
+    '<div class="welcome-loader" style="padding: 20px;"><div class="spinner-pulse"></div></div>';
   try {
     paintPaymentList(await apiGetPayments(profile.userId, activityId));
   } catch (n) {
-    (!e && document.querySelector(".waitlist-row")) ||
-      (t.innerHTML = `<div class="empty" style="border:none; color:var(--stamp);">讀取失敗：${n.message}</div>`);
+    t.innerHTML = `<div class="empty" style="border:none; color:var(--stamp);">讀取失敗：${n.message}</div>`;
   }
 }
 function fmtHM(e) {
@@ -1108,7 +1074,7 @@ async function renderCheckinStatus() {
     a.textContent =
       "public" === e
         ? (t ? `資料最後更新 ${i(new Date(t))}｜` : "") +
-          `檢查時間 ${i(new Date())}｜剛登記的人可能要 5～30 秒才會出現`
+          `檢查時間 ${i(new Date())}｜即時更新（每 30 秒自動重新整理）`
         : `更新時間 ${i(new Date())}｜資料來源：伺服器`;
   }
   let f = !1;
@@ -1231,7 +1197,7 @@ async function renderCheckinStatus() {
             "設定失敗：" +
               t.message +
               (/unknown action/.test(t.message)
-                ? "\n（GAS 需要更新成新版才有這個功能）"
+                ? "\n（伺服器不認得這個操作，請聯繫主辦人）"
                 : ""),
           ));
       } finally {
@@ -1241,10 +1207,7 @@ async function renderCheckinStatus() {
     h(),
     setInterval(() => {
       "visible" === document.visibilityState && k() && h();
-    }, 2e4),
-    setInterval(() => {
-      k() && pingGas();
-    }, 15e4));
+    }, 3e4));
 }
 async function main() {
   if (!activityId)

@@ -83,7 +83,6 @@ window.PAGES["song"] = {
       every(3000, () => flushSongOutbox(() => alive() && renderQueue()));
       every(4000, () => { if (undoInfo && undoInfo.expires <= Date.now()) { undoInfo = null; renderQueue(); } });
       every(1000, () => { if (readSongOutbox().some(i => i.notBefore && i.notBefore > Date.now() - 1000)) renderQueue(); }); // 倒數秒數
-      every(150000, () => { if (amDj()) pingGas(); }); // 拿遙控器的人開著頁面時讓 GAS 保持熱啟動
     }
 
     // ---------- 先選名字：這台車有乘客名單、但這支手機還沒在報到時選過名字 ----------
@@ -370,7 +369,6 @@ window.PAGES["song"] = {
         renderDj(res.status === "already" ? "你已經拿著遙控器了" : "你拿到遙控器了，開始排隊！");
         flushSongOutbox(() => alive() && refreshQueue());
         renderQueue();
-        pingGas();
       } catch (e) { renderDj("沒有成功：" + esc(e.message)); }
     }
     async function releaseDj() {

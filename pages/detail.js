@@ -5,8 +5,8 @@
 window.PAGES = window.PAGES || {};
 window.PAGES["detail"] = {
   title: "活動詳情",
-  style: "",
-  html: "<div class=\"topbar topbar-compact\">\n  <div>\n    <span class=\"eyebrow\">Itinerary</span>\n  </div>\n</div>\n\n<div class=\"cache-bar\">\n  <span id=\"cacheTimeLabel\">頁面更新時間：尚未讀取</span>\n  <span id=\"cacheStatusMsg\" class=\"cache-status-msg\"></span>\n  <button class=\"btn btn-ghost\" id=\"refreshBtn\">更新</button>\n</div>\n\n<div class=\"detail-wrap\" id=\"content\">\n  <div class=\"spinner-wrap\"><div class=\"spinner\"></div></div>\n</div>\n\n<div id=\"rsvpModal\" class=\"modal-overlay\" style=\"display:none;\">\n  <div class=\"modal-card modal-card-half\">\n    <button type=\"button\" class=\"modal-close\" id=\"rsvpModalClose\">✕</button>\n    <p class=\"big\" style=\"text-align:left;\">報名情形</p>\n    <div id=\"rsvpModalBody\" style=\"text-align:left;\"></div>\n  </div>\n</div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
+  style: ".skl{border-radius:14px;background:linear-gradient(100deg,#e8e4d8 40%,#f4f0e4 50%,#e8e4d8 60%);background-size:200% 100%;animation:skl 1.2s infinite}@keyframes skl{to{background-position:-200% 0}}.skl-hero{height:200px;margin-bottom:16px}.skl-line{height:18px;margin:10px 0}",
+  html: "<div class=\"topbar topbar-compact\">\n  <div>\n    <span class=\"eyebrow\">Itinerary</span>\n  </div>\n</div>\n\n<div class=\"cache-bar\">\n  <span id=\"cacheTimeLabel\">頁面更新時間：尚未讀取</span>\n  <span id=\"cacheStatusMsg\" class=\"cache-status-msg\"></span>\n  <button class=\"btn btn-ghost\" id=\"refreshBtn\">更新</button>\n</div>\n\n<div class=\"detail-wrap\" id=\"content\" aria-busy=\"true\">\n  <div class=\"skl skl-hero\"></div><div class=\"skl skl-line\" style=\"width:70%\"></div><div class=\"skl skl-line\"></div><div class=\"skl skl-line\" style=\"width:85%\"></div>\n</div>\n\n<div id=\"rsvpModal\" class=\"modal-overlay\" style=\"display:none;\">\n  <div class=\"modal-card modal-card-half\">\n    <button type=\"button\" class=\"modal-close\" id=\"rsvpModalClose\">✕</button>\n    <p class=\"big\" style=\"text-align:left;\">報名情形</p>\n    <div id=\"rsvpModalBody\" style=\"text-align:left;\"></div>\n  </div>\n</div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
   mount: function (root, document) {
     // YouTube / Google Map 都用同一種「文字 chip，點了才跳轉」的呈現方式，多筆就並排、超出邊界自動換行
     function chipRow(items, icon){
@@ -305,26 +305,12 @@ window.PAGES["detail"] = {
       });
     }
 
-    function activityCacheKey(id){ return `activity:${id}`; }
-
-    // 只快取活動本身的顯示資料（標題/行程/連結/名額等），不快取「我的狀態」跟任何寫入動作
-    async function loadActivityFromCacheOrFetch(id){
-      const cached = readCache(activityCacheKey(id));
-      if(cached){
-        return { activity: cached.data, fetchedAt: cached.fetchedAt, fromCache: true };
-      }
-      const a = await getActivityById(id);
-      if(a) writeCache(activityCacheKey(id), a, null);
-      return { activity: a, fetchedAt: Date.now(), fromCache: false };
-    }
-
-    // 重新讀取這個活動（公開試算表 → GitHub 快照 → GAS），跟快取不同才算有變動
+    // 按「更新」：重打 /api 公開詳情，跟目前畫面不同才重畫
+    let currentActivity = null;
     async function refreshActivity(id){
-      const cached = readCache(activityCacheKey(id));
       const a = await getActivityById(id);
-      if(!a) return { changed: false, fetchedAt: cached ? cached.fetchedAt : Date.now() };
-      const changed = !cached || JSON.stringify(cached.data) !== JSON.stringify(a);
-      writeCache(activityCacheKey(id), a, null);
+      if(!a) return { changed: false, fetchedAt: Date.now() };
+      const changed = JSON.stringify(currentActivity) !== JSON.stringify(a);
       return { changed, activity: a, fetchedAt: Date.now() };
     }
 
@@ -332,6 +318,7 @@ window.PAGES["detail"] = {
     // 個人狀態（已參加/候補中...）在背景抓，抓到才局部更新「報名情形」彈窗（如果剛好開著）；
     // 管理員權限檢查完全排到背景執行（idle 時段），不會拖慢一般使用者的載入體驗。
     function renderActivity(a, profile){
+      currentActivity = a;
       render(a);
 
       if(profile){
@@ -356,29 +343,19 @@ window.PAGES["detail"] = {
         return;
       }
       try{
-        const { activity: a, fetchedAt, fromCache } = await loadActivityFromCacheOrFetch(id);
+        const a = await getActivityById(id); // 載入中 content 先顯示 skeleton
+        const fetchedAt = Date.now();
         if(!a){
           document.getElementById("content").innerHTML = `<div class="empty">找不到這個活動</div>`;
           return;
         }
         renderActivity(a, profile);
 
-        // 先顯示快取，再到背景讀最新資料（名額、內容），有變動才重畫
-        if(fromCache){
-          refreshActivity(id).then(r => {
-            if(r.changed && r.activity){
-              renderActivity(r.activity, profile);
-              document.getElementById("cacheTimeLabel").textContent = "頁面更新時間：剛剛";
-            }
-          }).catch(e => console.warn("背景更新活動失敗", e));
-        }
-
         // 如果是點了別人分享的連結進來（網址帶 refId/refName），記錄下來給「閱讀記錄」頁用
         const params = getRealQueryParams();
         const refUserId = params.get("refId");
         const refDisplayName = params.get("refName");
         recordVisit(a.id, refUserId ? { refUserId, refDisplayName } : null);
-        if(profile) noteViewedInMeCache(profile.userId, a);
 
         setupRefreshButton(document.getElementById("refreshBtn"), document.getElementById("cacheTimeLabel"), fetchedAt, async ()=>{
           const statusEl = document.getElementById("cacheStatusMsg");
