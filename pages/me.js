@@ -26,58 +26,9 @@ window.PAGES["me"] = {
       return statusInfo[item.category] || statusInfo.viewed;
     }
 
-    // 用 GitHub 上的公開快照（id-map.json 找自己的 serial，registration-status.json／
-    // waitlist-status.json 掃描哪些活動裡有自己）快速算出「已參加」「候補中」這兩類，
-    // 不用等 GAS。這兩份快照只保留「還在進行中」的活動（過期活動會被排程自動清掉），
-    // 所以掃描範圍本來就不大；查不到自己的 serial（代表這個人從沒被記錄過）就回傳 null，
-    // 交給完整版 GAS 查詢處理。觀看/分享紀錄跟已過期活動不在這兩份快照裡，只有完整版
-    // GAS 查詢（getMyActivities）才查得到，這是刻意的取捨：那些是低頻率、非共用的個人化
-    // 查詢，搬到 GitHub 不划算（詳見前面討論）。
-    async function getMyActivitiesFast(userId){
-      const [idMap, activities, regAll, waitAll] = await Promise.all([
-        fetchIdMapFile(),
-        fetchActivities(),
-        fetchRegistrationStatusFile(),
-        fetchWaitlistStatusFile(),
-      ]);
-      const mySerial = idMap[await hashUserId(userId)]; // 公開表上的 key 是 userId 的雜湊
-      if(mySerial == null) return null;
-
-      const activityMap = {};
-      activities.forEach(a => { activityMap[a.id] = a; });
-
-      const joinedIds = new Set();
-      const waitlistMap = {};
-
-      Object.keys(regAll || {}).forEach(aid => {
-        const entry = regAll[aid];
-        if(entry && entry.list && entry.list.some(p => String(p.serial) === String(mySerial))) {
-          joinedIds.add(aid);
-        }
-      });
-      Object.keys(waitAll || {}).forEach(aid => {
-        const entry = waitAll[aid];
-        if(!entry || !entry.list) return;
-        const mine = entry.list.find(p => String(p.serial) === String(mySerial));
-        if(!mine) return;
-        if(mine.status === "joined") joinedIds.add(aid);
-        else waitlistMap[aid] = mine.status;
-      });
-
-      const today = new Date(); today.setHours(0,0,0,0);
-      const allIds = new Set([...joinedIds, ...Object.keys(waitlistMap)]);
-      const result = [];
-      allIds.forEach(aid => {
-        const act = activityMap[aid];
-        if(!act) return;
-        const category = joinedIds.has(aid) ? "joined" : "waitlisted";
-        let expired = false;
-        if(act.eventDate){ const d = new Date(act.eventDate); if(!isNaN(d)) expired = d < today; }
-        result.push({ activityId: aid, title: act.title, date: act.date, cover: act.cover, category, waitlistStatus: waitlistMap[aid] || null, expired });
-      });
-      return result;
-    }
-
+    // 資料來源：Cloudflare /api/me/activities（個人端點，帶 LINE ID token）。
+    // 舊版 GitHub 快照掃描（id-map/registration-status/waitlist-status）與公開表
+    // 版本號機制已隨第一期搬遷退場；先畫本機暫存，再背景向 /api 取最新。
     function itemHtml(item){
       const info = resolveStatus(item);
       return `
@@ -97,7 +48,7 @@ window.PAGES["me"] = {
 
     /* ---------- 本機暫存 ----------
        第一次開啟：完整資料載入後存進 localStorage（依 userId 分開存）。
-       之後開啟：先畫出本機暫存，再背景向 GAS 取最新資料、更新畫面與暫存。 */
+       之後開啟：先畫出本機暫存，再背景向 /api 取最新資料、更新畫面與暫存。 */
     const ME_CACHE_PREFIX = "me:items:";
     const ME_LAST_USER_KEY = "me:lastUserId";
 
@@ -109,7 +60,7 @@ window.PAGES["me"] = {
         return Array.isArray(c.items) ? c : null;
       }catch(e){ return null; }
     }
-    // v：存檔當下公開表上這個人的「我的活動」版本號；之後版本號沒變就不用再問 GAS
+    // v：舊版公開表版本號欄位，保留相容舊暫存，新版不再使用
     function writeMeCache(userId, items, v){
       try{
         localStorage.setItem(ME_CACHE_PREFIX + userId, JSON.stringify({ items, savedAt: Date.now(), v: v == null ? -1 : v }));
@@ -127,7 +78,7 @@ window.PAGES["me"] = {
     let expiredList = [];
     let expiredPage = 1;
     let activityDateMap = {};
-    let activityInfoMap = {}; // activityId -> 公開表上的活動資料（補標題／日期用） // activityId -> eventDate，補 GAS 回傳資料沒有日期的情況
+    let activityInfoMap = {}; // activityId -> /api 活動資料（補標題／日期用）
 
     function itemTime(item){
       const raw = item.eventDate || item.event_date || activityDateMap[item.activityId] || "";
@@ -155,7 +106,7 @@ window.PAGES["me"] = {
       if(next) next.onclick = () => { expiredPage++; renderExpiredPage(); };
     }
 
-    // 用公開表最新的活動資料補上標題／日期（活動被改名也能反映），並依活動日期重新判斷是否已過期
+    // 用 /api 最新的活動資料補上標題／日期（活動被改名也能反映），並依活動日期重新判斷是否已過期
     function todayStr(){
       const d = new Date(), p = n => String(n).padStart(2, "0");
       return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
@@ -180,11 +131,9 @@ window.PAGES["me"] = {
       const viewed   = items.filter(i => !i.expired && i.category === "viewed");
       const shared   = items.filter(i => !i.expired && i.category === "shared");
       expiredList    = items.filter(i => i.expired).sort((a, b) => itemTime(b) - itemTime(a));
-      const loading = opts.fromFastCheck;
+      const loading = false;
       let noteHtml = "";
-      if(opts.fromFastCheck){
-        noteHtml = `<p class="cache-note">⚡ 已參加／候補中先用 GitHub 快取顯示，完整記錄（含觀看、分享、已過期活動）背景載入中…</p>`;
-      }else if(opts.fromCache){
+      if(opts.fromCache){
         noteHtml = `<p class="cache-note">📦 顯示本機暫存資料（${fmtTime(opts.savedAt)}），正在更新最新記錄…</p>`;
       }
       document.getElementById("content").innerHTML = noteHtml + `
@@ -221,7 +170,7 @@ window.PAGES["me"] = {
           if(a.eventDate) activityDateMap[a.id] = a.eventDate;
           activityInfoMap[a.id] = a;
         });
-      }catch(e){ /* 拿不到就只用 GAS 回傳的日期排序 */ }
+      }catch(e){ /* 拿不到就只用 /api 回傳的日期排序 */ }
     }
 
     async function main(){
@@ -268,33 +217,11 @@ window.PAGES["me"] = {
         }
       }
 
-      // 2) 沒有本機暫存（第一次開啟）才用 GitHub 快照先畫「已參加」「候補中」
-      if(!shownFromCache){
-        try{
-          const fast = await getMyActivitiesFast(profile.userId);
-          if(fast && fast.length){
-            renderPanels(fast, { fromFastCheck: true });
-          }
-        }catch(e){
-          console.warn("快速查詢失敗，直接等完整版查詢", e);
-        }
-      }
-
-      // 3) 看公開表上「這個人」的版本號：本機暫存不比較舊 → 不用問 GAS（別人報名不會影響你）
-      let myVersion = null;
-      try{ myVersion = await getMyActivitiesVersion(profile.userId); }catch(e){}
-      const mine = readMeCache(profile.userId);
-      if(shownFromCache && mine && myVersion != null && Number(mine.v) >= myVersion){
-        await loadActivityDates();
-        renderPanels(mine.items, { fromFastCheck: false }); // 拿掉「正在更新」提示
-        return;
-      }
-
-      // 4) 背景向 GAS 取完整最新資料，更新畫面並存回本機（記下這次看到的版本號）
+      // 2) 背景向 /api 取完整最新資料，更新畫面並存回本機暫存
       try{
         const [items] = await Promise.all([getMyActivities(), loadActivityDates()]);
-        writeMeCache(profile.userId, items, myVersion);
-        renderPanels(items, { fromFastCheck: false });
+        writeMeCache(profile.userId, items, null);
+        renderPanels(items, {});
       }catch(e){
         console.error(e);
         const note = document.querySelector(".cache-note");

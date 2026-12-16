@@ -180,22 +180,6 @@ window.PAGES["list"] = {
 
     const ACTIVITIES_LIST_CACHE_KEY = "activities_list";
 
-    // 整份列表的「版本」用 GitHub 版本檔裡所有活動時間戳記的最大值代表——
-    // 只要有任何一支活動被更新過，這個最大值就會往前推進，代表列表也該重新讀取。
-    // 只看「純活動代碼」的 key（例如 trip002），忽略帶冒號的子系統擴充 key
-    // （例如 flight-liff 寫的 trip002:flight）。這兩種 key 分開存在同一個 last-updated.json
-    // 裡是刻意的設計，但活動列表在意的是「有沒有新增/編輯活動」，不是「機票登記有沒有異動」，
-    // 沒有這層過濾的話，只要有人動一下機票登記，這裡就會誤判活動列表變了，
-    // 每次打開都強制重新呼叫 GAS，完全用不到本機快取。
-    function maxTimestamp(map){
-      let max = null;
-      Object.entries(map || {}).forEach(([key, ts]) => {
-        if(key.indexOf(":") !== -1) return; // 子系統擴充 key，跳過
-        if(!max || new Date(ts) > new Date(max)) max = ts;
-      });
-      return max;
-    }
-
     async function loadActivitiesFromCacheOrFetch(){
       const cached = readCache(ACTIVITIES_LIST_CACHE_KEY);
       if(cached){
@@ -206,18 +190,18 @@ window.PAGES["list"] = {
       return { activities, fetchedAt: Date.now(), fromCache: false };
     }
 
-    // 按「更新」：使用者主動要求重新讀取最新列表。
+    // 按「更新」：使用者主動要求重新讀取最新列表，直接打 /api 公開列表
+    // （edge 快取 s-maxage=60；不用 fetchActivities(true)，那會逐筆補 bank/group 私人欄位）。
     async function refreshActivitiesList(){
       const cached = readCache(ACTIVITIES_LIST_CACHE_KEY);
-      // 先讀公開試算表（快、沒有 GAS 冷啟動）；讀不到才直接問 GAS
-      const fromPublic = await fetchPublicActivities();
-      const activities = fromPublic ? fromPublic.map(normalizeActivity) : await fetchActivities(true);
+      const fromApi = await fetchPublicActivities();
+      const activities = fromApi ? fromApi.map(normalizeActivity) : await fetchActivities();
       writeCache(ACTIVITIES_LIST_CACHE_KEY, activities, null);
       const changed = !cached || JSON.stringify(cached.data) !== JSON.stringify(activities);
       return { changed, activities, fetchedAt: Date.now() };
     }
 
-    // 背景更新（先顯示快取，再靜默更新）：每次打開都在背景讀一次公開試算表（gviz），
+    // 背景更新（先顯示快取，再靜默更新）：每次打開都在背景讀一次 /api 活動列表，
     // 跟快取內容不同（新活動、名額變動、內容修改）就更新畫面和快取；一樣就什麼都不動。
     async function revalidateInBackground(onChanged){
       try{
