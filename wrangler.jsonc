@@ -1,0 +1,31 @@
+{
+  // event-go Cloudflare Worker（搬遷第一期骨架，cloudflare 分支）
+  // 部署：Cloudflare Workers Builds 連 GitHub repo，Deploy command = npx wrangler deploy
+  "name": "event-go",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+
+  // 前端靜態檔就在 repo 根目錄（與 GitHub Pages 相同結構）。
+  // 不該公開的檔案由 .assetsignore 排除（src/、migrations/、docs/、設定檔）。
+  "assets": {
+    "directory": ".",
+    "binding": "ASSETS",
+    // 只有 /api/* 先進 Worker，其餘直接由靜態資產服務（可被 edge 快取）。
+    "run_worker_first": ["/api/*"]
+  },
+
+  "observability": { "enabled": true }
+
+  // TODO（建好 D1 後加在這裡，binding 名稱固定用 DB）：
+  // "d1_databases": [
+  //   {
+  //     "binding": "DB",
+  //     "database_name": "event-go",
+  //     "database_id": "<在 Cloudflare 後台建立 D1 後填入>",
+  //     "migrations_dir": "migrations"
+  //   }
+  // ]
+  //
+  // Secrets（在 Cloudflare 後台 Worker → Settings → Variables and Secrets 設定，
+  // 不要寫進 repo）：LINE_CHANNEL_ACCESS_TOKEN、LINE_LOGIN_CHANNEL_ID
+}
