@@ -595,7 +595,7 @@ async function normalizePollBinding(env, activityId, raw) {
     return { dayNumber: Number(sg.day_number) || 1, placeName: s(sg.name).slice(0, 100), suggestionId };
   }
   const dayNumber = Number(raw.dayNumber);
-  const placeName = s(raw.placeName).trim().slice(0, 100);
+  const placeName = s(raw.placeName).trim().replace(/^\[(地點|景點|餐廳|小吃|住宿)\]\s*/, "").slice(0, 100);
   if (!Number.isInteger(dayNumber) || dayNumber < 1 || dayNumber > 10) throw new ApiError(400, "綁定天數不正確");
   if (!placeName) throw new ApiError(400, "請選擇要綁定的地點");
   return { dayNumber, placeName, suggestionId: null };

@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-81";
+const ASSETS_VERSION = "20261217-82";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1011,7 +1011,7 @@ async function updatePoll(pollId, title, linkUrls, binding) {
 }
 // 調查綁定地點標籤：第N天・地點名稱（未綁定回空字串）
 function pollPlaceLabel(poll) {
-  return poll && poll.dayNumber ? `第 ${poll.dayNumber} 天・${poll.placeName || ""}` : "";
+  return poll && poll.dayNumber ? `第 ${poll.dayNumber} 天・${stripCategoryTag(poll.placeName || "")}` : "";
 }
 // 綁定地點欄位組（發起/修改共用）：選天數→選該天地點（主行程項目＋群友建議），
 // 也可不綁定。回傳 getter：null=不綁定，{dayNumber,placeName,suggestionId}=綁定。
@@ -2221,6 +2221,10 @@ const DAY_CATEGORIES = [
   { key: "food", label: "餐廳/小吃", icon: "🍽️" },
   { key: "stay", label: "住宿", icon: "🏨" },
 ];
+// 分類標籤只作分類用，顯示時剝除（detail/當日頁/Flex/調查地點名稱一致）
+function stripCategoryTag(name) {
+  return String(name || "").replace(/^\s*\[(地點|景點|餐廳|小吃|住宿)\]\s*/, "");
+}
 function classifyItineraryItem(name) {
   const m = String(name || "").match(/^\s*\[(地點|景點|餐廳|小吃|住宿)\]\s*/);
   if (m) return { category: m[1] === "地點" ? "place" : m[1] === "景點" ? "spot" : m[1] === "住宿" ? "stay" : "food",
