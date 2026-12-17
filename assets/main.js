@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-75";
+const ASSETS_VERSION = "20261217-76";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -859,6 +859,18 @@ async function recordVisit(activityId, referrer) {
     return await cfApi("/api/visits", { method: "POST", auth: true, body });
   } catch (e) {
     console.warn("recordVisit 略過（未登入或環境不支援）", e);
+  }
+}
+
+// 閱讀記錄：打開當日行程頁（detail=第N天）/ 打開調查（detail=調查名稱），細節存 ref_display_name
+async function recordPageOpen(activityId, action, detail) {
+  if (!activityId) return;
+  try {
+    const { displayName } = await requireLogin();
+    return await cfApi("/api/visits", { method: "POST", auth: true,
+      body: { activityId, action, displayName, refDisplayName: detail || "" } });
+  } catch (e) {
+    console.warn("recordPageOpen 略過", e);
   }
 }
 

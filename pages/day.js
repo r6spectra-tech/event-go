@@ -288,6 +288,7 @@ window.PAGES["day"] = {
           if (!d || d === dayNumber) return;
           dayNumber = d; showEdit = false; closeSuggestModal();
           await loadSuggestions(); render(); window.scrollTo(0, 0);
+          recordPageOpen(activityId, "day_open", `第${dayNumber}天`);
         }));
       document.querySelectorAll("[data-day-tab]").forEach((btn) =>
         btn.addEventListener("click", () => { tab = btn.dataset.dayTab; render(); }));
@@ -361,6 +362,7 @@ window.PAGES["day"] = {
         }
         render();
         recordShareTokenClick();
+        recordPageOpen(activityId, "day_open", `第${dayNumber}天`);
       } catch (e) {
         document.getElementById("dayContent").innerHTML =
           `<div class="empty">當日行程讀取失敗：${escHtml(e.message || e)}</div>`;

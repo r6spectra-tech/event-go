@@ -502,6 +502,7 @@ window.PAGES["poll"] = {
       try {
         await reload();
         recordShareTokenClick(); // 分享卡 token 點擊記錄
+        recordPageOpen(activityIdOf(), "poll_open", data && data.poll ? data.poll.title : "");
         // 群組綁定狀態/車長申請提示；bind=1（管理按鈕）時引導選群組綁定
         refreshGroupBinding(true).catch(() => {});
       } catch (e) {

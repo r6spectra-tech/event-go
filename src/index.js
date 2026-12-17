@@ -1415,11 +1415,11 @@ export default {
       }
       if (method === "POST" && path === "/api/visits") {
         const action = s(body.action || "open");
-        if (!["open", "shared", "confirm_open"].includes(action)) throw new ApiError(400, "不支援的 action");
+        if (!["open", "shared", "confirm_open", "day_open", "poll_open"].includes(action)) throw new ApiError(400, "不支援的 action");
         if (!body.activityId) throw new ApiError(400, "缺少 activityId");
         await logVisit(env, {
           activityId: s(body.activityId), userId: user.userId, displayName, action,
-          refUserId: s(body.refUserId), refDisplayName: s(body.refDisplayName),
+          refUserId: s(body.refUserId), refDisplayName: s(body.refDisplayName).slice(0, 100),
         });
         return json({ ok: true });
       }
