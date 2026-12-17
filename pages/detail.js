@@ -164,16 +164,21 @@ window.PAGES["detail"] = {
     async function loadPolls(a){
       const section = document.getElementById("pollSection");
       if(!section) return;
-      let polls;
+      let data;
       try{
-        polls = await fetchPolls(a.id);
+        data = await fetchPolls(a.id);
       }catch(e){
         console.warn("調查列表載入失敗", e);
         section.innerHTML = "";
         return;
       }
-      if(!polls.length){ section.innerHTML = ""; return; }
-      section.innerHTML = `<span class="section-label">活動調查</span>` + polls.map(poll => {
+      const polls = Array.isArray(data) ? data : (data.polls || []);
+      // 發起按鈕：後端查核管理者或綁定群組成員才回 canCreatePoll（登入後才顯示，不進公開快取）
+      const canCreate = !Array.isArray(data) && data.canCreatePoll;
+      const createBtn = canCreate
+        ? `<button type="button" class="btn btn-teal btn-block" id="pollCreateSectionBtn" style="margin:4px 0 12px;">🗳️ 發起調查</button>` : "";
+      if(!polls.length && !canCreate){ section.innerHTML = ""; return; }
+      section.innerHTML = `<span class="section-label">活動調查</span>` + createBtn + polls.map(poll => {
         const links = pollLinks(poll);
         const linkChips = links.map(u => { const k = pollLinkKind(u);
           return `<a class="chip-link" href="${escHtml(u)}" target="_blank" rel="noopener">${k.icon} ${k.label}</a>`; }).join("");
@@ -182,7 +187,7 @@ window.PAGES["detail"] = {
             <span class="poll-title">🗳️ ${escHtml(poll.title)}</span>
             <span class="poll-badge poll-badge-${poll.status}">${pollStatusLabel(poll.status)}</span>
           </div>
-          <p class="poll-meta">共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}</p>
+          <p class="poll-meta">共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}${poll.createdByName ? `・發起人：${escHtml(poll.createdByName)}` : ""}</p>
           ${linkChips ? `<div class="chip-row">${linkChips}</div>` : ""}
           <div class="poll-actions">
             <button type="button" class="btn btn-teal" data-poll-open="${poll.id}">查看調查名單</button>
@@ -199,6 +204,8 @@ window.PAGES["detail"] = {
           if(poll) sharePoll(a, poll);
         });
       });
+      const createSectionBtn = document.getElementById("pollCreateSectionBtn");
+      if(createSectionBtn) createSectionBtn.addEventListener("click", ()=> openPollCreate(a, currentProfile));
     }
 
     // 齒輪選單「發起本活動的調查」表單（modal 首次開啟時才注入 DOM）
@@ -427,11 +434,13 @@ window.PAGES["detail"] = {
       return { changed, activity: a, fetchedAt: Date.now() };
     }
 
+    let currentProfile = null;
     // 先把頁面主要內容渲染出來，不等任何額外的 API 呼叫——一般使用者馬上就能看到活動內容跟照片。
     // 個人狀態（已參加/候補中...）在背景抓，抓到才局部更新「報名情形」彈窗（如果剛好開著）；
     // 管理員權限檢查完全排到背景執行（idle 時段），不會拖慢一般使用者的載入體驗。
     function renderActivity(a, profile){
       currentActivity = a;
+      currentProfile = profile;
       render(a);
 
       if(profile){

@@ -742,7 +742,22 @@ export default {
           }
           out.push(pollToObj(r, { ...totals, myQty, isCreator: Boolean(viewer && viewer.userId === r.created_by) }));
         }
-        return json(out);
+        // 發起權限（個人狀態，不進公開快取）：管理者，或活動已綁群組且查核為群組成員
+        let canCreatePoll = false, viewerIsManager = false, groupCheck = null, myOpenPollCount = 0;
+        const bound = await boundGroupRow(env, id).catch(() => null);
+        if (viewer) {
+          viewerIsManager = await isManagerUser(env, viewer.userId);
+          if (!viewerIsManager && bound) {
+            groupCheck = await checkActivityGroupMembership(env, id, viewer.userId).catch(() => "unknown");
+          }
+          canCreatePoll = viewerIsManager || groupCheck === "member";
+          const mine = await env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM polls WHERE activity_id=? AND created_by=? AND status='open'"
+          ).bind(id, viewer.userId).first();
+          myOpenPollCount = Number(mine.n) || 0;
+        }
+        return json({ polls: out, canCreatePoll, isManager: viewerIsManager,
+          groupBound: Boolean(bound), groupCheck, myOpenPollCount });
       }
 
       // 以下全部需驗證身分
@@ -1073,7 +1088,7 @@ export default {
         const totals = await pollTotals(env, pollId);
         const mine = entryObjs.filter((e) => e.isMine && e.status === "active").pop() || null;
         return json({
-          poll: pollToObj(poll, { ...totals, myQty: mine ? mine.qty : null, isCreator: user.userId === poll.created_by }),
+          poll: pollToObj(poll, { ...totals, myQty: mine ? mine.qty : null, isCreator: user.userId === poll.created_by, isManager: await isManagerUser(env, user.userId) }),
           activity: act ? { id: act.id, title: s(act.title), date: s(act.date_text), cover: s(act.cover_image) } : null,
           entries: entryObjs,
           events: events.map((e) => ({
@@ -1322,6 +1337,92 @@ export default {
           if (groupSchemaMissing(err)) throw new ApiError(503, GROUP_BIND_503);
           throw err;
         }
+      }
+
+      // ===== 活動調查：發起／修改／改狀態／刪除 =====
+      // 發起：管理者，或活動已綁群組且查核為群組成員（非管理者同時進行中上限 1 個）；
+      // 修改/改狀態/刪除：發起人自己的，或管理者（可刪任何調查）。
+      if (method === "POST" && id && seg[3] === "polls" && seg.length === 4) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const creatorIsManager = await isManagerUser(env, user.userId);
+        if (!creatorIsManager) {
+          const check = await checkActivityGroupMembership(env, id, user.userId).catch(() => "unknown");
+          if (check !== "member") {
+            throw new ApiError(403, check === null
+              ? "這個活動尚未綁定群組，只有管理者可以發起調查"
+              : "只有管理者或本活動群組成員可以發起調查");
+          }
+          const mine = await pollQuery(() => env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM polls WHERE activity_id=? AND created_by=? AND status='open'"
+          ).bind(id, user.userId).first());
+          if ((Number(mine.n) || 0) >= 1) {
+            throw new ApiError(409, "你已有一個進行中的調查，請先結束舊的調查再發起新的");
+          }
+        }
+        const title = s(body.title).trim().slice(0, 100);
+        if (!title) throw new ApiError(400, "請輸入調查標題");
+        const linkUrls = normalizePollLinks(body);
+        const ins = await pollQuery(() => env.DB.prepare(
+          "INSERT INTO polls (activity_id,title,link_url,status,created_by,created_by_name,created_at) VALUES (?,?,?,'open',?,?,?)"
+        ).bind(id, title, JSON.stringify(linkUrls), user.userId, displayName, nowIso()).run());
+        return json({ ok: true, pollId: Number(ins.meta.last_row_id) });
+      }
+      if (pollId && method === "PATCH" && seg.length === 3) {
+        const poll = await getPollRow(env, pollId);
+        if (!poll) throw new ApiError(404, "找不到這個調查");
+        if (poll.created_by !== user.userId && !(await isManagerUser(env, user.userId))) {
+          throw new ApiError(403, "只有發起人或管理者可以修改這個調查");
+        }
+        const title = s(body.title).trim().slice(0, 100);
+        if (!title) throw new ApiError(400, "請輸入調查標題");
+        const linkUrls = normalizePollLinks(body);
+        await pollQuery(() => env.DB.prepare("UPDATE polls SET title=?,link_url=? WHERE id=?")
+          .bind(title, JSON.stringify(linkUrls), pollId).run());
+        return json({ ok: true, pollId, title, linkUrls });
+      }
+      if (pollId && method === "PATCH" && seg[3] === "status") {
+        const poll = await getPollRow(env, pollId);
+        if (!poll) throw new ApiError(404, "找不到這個調查");
+        if (poll.created_by !== user.userId && !(await isManagerUser(env, user.userId))) {
+          throw new ApiError(403, "只有發起人或管理者可以改這個調查的狀態");
+        }
+        const status = s(body.status);
+        if (!POLL_STATUSES.includes(status)) throw new ApiError(400, "狀態不正確");
+        if (status === poll.status) return json({ ok: true, status, unchanged: true });
+        const totals = await pollTotals(env, pollId);
+        const stmts = [];
+        if (status === "ended") {
+          stmts.push(env.DB.prepare("UPDATE polls SET status='ended',ended_at=?,ended_total=? WHERE id=?")
+            .bind(nowIso(), totals.total, pollId));
+          stmts.push(env.DB.prepare(
+            "INSERT INTO poll_events (poll_id,type,total,groups,created_at,created_by) VALUES (?,'ended',?,?,?,?)"
+          ).bind(pollId, totals.total, totals.groups, nowIso(), user.userId));
+        } else if (status === "booked") {
+          stmts.push(env.DB.prepare("UPDATE polls SET status='booked',booked_at=?,booked_total=? WHERE id=?")
+            .bind(nowIso(), totals.total, pollId));
+          stmts.push(env.DB.prepare(
+            "INSERT INTO poll_events (poll_id,type,total,groups,created_at,created_by) VALUES (?,'booked',?,?,?,?)"
+          ).bind(pollId, totals.total, totals.groups, nowIso(), user.userId));
+        } else {
+          // 切回調查中：分隔列保留為歷史紀錄，不刪 poll_events
+          stmts.push(env.DB.prepare("UPDATE polls SET status='open' WHERE id=?").bind(pollId));
+        }
+        await env.DB.batch(stmts);
+        return json({ ok: true, status, ...totals });
+      }
+      if (pollId && method === "DELETE" && seg.length === 3) {
+        const poll = await getPollRow(env, pollId);
+        if (!poll) throw new ApiError(404, "找不到這個調查");
+        if (poll.created_by !== user.userId && !(await isManagerUser(env, user.userId))) {
+          throw new ApiError(403, "只有發起人或管理者可以刪除這個調查");
+        }
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM poll_entries WHERE poll_id=?").bind(pollId),
+          env.DB.prepare("DELETE FROM poll_events WHERE poll_id=?").bind(pollId),
+          env.DB.prepare("DELETE FROM polls WHERE id=?").bind(pollId),
+        ]);
+        return json({ ok: true, pollId, title: s(poll.title) });
       }
 
       // ===== 管理者 =====
@@ -1783,67 +1884,6 @@ export default {
         return json({ ok: true });
       }
 
-      // ===== 活動調查：發起／改狀態／刪除（管理者；改狀態與刪除限發起人或管理者）=====
-      if (method === "POST" && id && seg[3] === "polls" && seg.length === 4) {
-        const act = await getActivityRow(env, id);
-        if (!act) throw new ApiError(404, "找不到這個活動");
-        const title = s(body.title).trim().slice(0, 100);
-        if (!title) throw new ApiError(400, "請輸入調查標題");
-        const linkUrls = normalizePollLinks(body);
-        const ins = await pollQuery(() => env.DB.prepare(
-          "INSERT INTO polls (activity_id,title,link_url,status,created_by,created_by_name,created_at) VALUES (?,?,?,'open',?,?,?)"
-        ).bind(id, title, JSON.stringify(linkUrls), user.userId, displayName, nowIso()).run());
-        return json({ ok: true, pollId: Number(ins.meta.last_row_id) });
-      }
-      if (pollId && method === "PATCH" && seg.length === 3) {
-        const poll = await getPollRow(env, pollId);
-        if (!poll) throw new ApiError(404, "找不到這個調查");
-        // 已通過 requireManager；發起人本身也是管理者，管理者皆可修改
-        const title = s(body.title).trim().slice(0, 100);
-        if (!title) throw new ApiError(400, "請輸入調查標題");
-        const linkUrls = normalizePollLinks(body);
-        await pollQuery(() => env.DB.prepare("UPDATE polls SET title=?,link_url=? WHERE id=?")
-          .bind(title, JSON.stringify(linkUrls), pollId).run());
-        return json({ ok: true, pollId, title, linkUrls });
-      }
-      if (pollId && method === "PATCH" && seg[3] === "status") {
-        const poll = await getPollRow(env, pollId);
-        if (!poll) throw new ApiError(404, "找不到這個調查");
-        // 已通過 requireManager；發起人本身也是管理者，這裡再確認身分屬於發起人或管理者
-        const status = s(body.status);
-        if (!POLL_STATUSES.includes(status)) throw new ApiError(400, "狀態不正確");
-        if (status === poll.status) return json({ ok: true, status, unchanged: true });
-        const totals = await pollTotals(env, pollId);
-        const stmts = [];
-        if (status === "ended") {
-          stmts.push(env.DB.prepare("UPDATE polls SET status='ended',ended_at=?,ended_total=? WHERE id=?")
-            .bind(nowIso(), totals.total, pollId));
-          stmts.push(env.DB.prepare(
-            "INSERT INTO poll_events (poll_id,type,total,groups,created_at,created_by) VALUES (?,'ended',?,?,?,?)"
-          ).bind(pollId, totals.total, totals.groups, nowIso(), user.userId));
-        } else if (status === "booked") {
-          stmts.push(env.DB.prepare("UPDATE polls SET status='booked',booked_at=?,booked_total=? WHERE id=?")
-            .bind(nowIso(), totals.total, pollId));
-          stmts.push(env.DB.prepare(
-            "INSERT INTO poll_events (poll_id,type,total,groups,created_at,created_by) VALUES (?,'booked',?,?,?,?)"
-          ).bind(pollId, totals.total, totals.groups, nowIso(), user.userId));
-        } else {
-          // 切回調查中：分隔列保留為歷史紀錄，不刪 poll_events
-          stmts.push(env.DB.prepare("UPDATE polls SET status='open' WHERE id=?").bind(pollId));
-        }
-        await env.DB.batch(stmts);
-        return json({ ok: true, status, ...totals });
-      }
-      if (pollId && method === "DELETE" && seg.length === 3) {
-        const poll = await getPollRow(env, pollId);
-        if (!poll) throw new ApiError(404, "找不到這個調查");
-        await env.DB.batch([
-          env.DB.prepare("DELETE FROM poll_entries WHERE poll_id=?").bind(pollId),
-          env.DB.prepare("DELETE FROM poll_events WHERE poll_id=?").bind(pollId),
-          env.DB.prepare("DELETE FROM polls WHERE id=?").bind(pollId),
-        ]);
-        return json({ ok: true, pollId, title: s(poll.title) });
-      }
       if (method === "POST" && path === "/api/organizer-presets") {
         if (!body.name && !body.lineUrl) throw new ApiError(400, "請至少填寫名稱或連結");
         await env.DB.prepare("INSERT INTO organizer_presets (name,line_url) VALUES (?,?)")

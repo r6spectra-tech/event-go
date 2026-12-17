@@ -194,7 +194,7 @@ window.PAGES["poll"] = {
         <p class="poll-head-title">🗳️ ${escHtml(poll.title)}
           <span class="poll-badge poll-badge-${poll.status}">${pollStatusLabel(poll.status)}</span></p>
         ${linkChips ? `<div class="chip-row">${linkChips}</div>` : ""}
-        <p class="poll-total">共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}</p>
+        <p class="poll-total">共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}${poll.createdByName ? `・發起人：${escHtml(poll.createdByName)}` : ""}</p>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <button type="button" class="btn btn-teal" id="pollShareBtn" style="flex:1;">分享給好友</button>
           ${canManage ? `<button type="button" class="btn btn-ghost" id="pollEditBtn">✏️ 修改調查</button>
@@ -295,8 +295,8 @@ window.PAGES["poll"] = {
 
     async function reload() {
       data = await fetchPoll(pollId);
-      // 發起人必為管理者；其他管理者也給狀態/刪除權限，背景確認
-      data.isManager = false;
+      // 發起人可管理自己的調查；管理者可管理任何調查（後端回 isManager，背景再確認一次）
+      data.isManager = Boolean(data.poll && data.poll.isManager);
       render();
       checkIsManager(profile && profile.userId).then(({ status }) => {
         if (status === "approved" && !data.isManager) { data.isManager = true; render(); }
