@@ -732,6 +732,7 @@ async function knownDisplayNames(env, userIds) {
     `SELECT user_id,display_name FROM share_token_clicks WHERE user_id IN (${ph}) AND display_name<>''`,
     `SELECT user_id,display_name FROM activity_members WHERE user_id IN (${ph}) AND display_name<>''`,
     `SELECT user_id,display_name FROM visits WHERE user_id IN (${ph}) AND display_name<>''`,
+    `SELECT user_id,line_name AS display_name FROM activity_bus_members WHERE user_id IN (${ph}) AND line_name<>''`,
   ];
   for (const q of queries) {
     try {
@@ -871,15 +872,19 @@ async function enrichSeatStatus(env, rows) {
 async function noBusCandidates(env, activityId, displayName) {
   const ids = new Set();
   const bound = await boundGroupRow(env, activityId).catch(() => null);
+  // 名稱以 … 結尾（截圖比對截斷）時改前綴比對
+  const truncated = /[…]$|\.\.\.$/.test(displayName);
+  const nameCond = truncated ? "display_name LIKE ?" : "display_name=?";
+  const nameBind = truncated ? displayName.replace(/[…]$|\.\.\.$/, "") + "%" : displayName;
   const queries = [];
   if (bound) queries.push({
-    sql: "SELECT user_id FROM group_members_seen WHERE group_id=? AND display_name=? AND left_at IS NULL",
-    binds: [bound.group_id, displayName] });
+    sql: `SELECT user_id FROM group_members_seen WHERE group_id=? AND ${nameCond} AND left_at IS NULL`,
+    binds: [bound.group_id, nameBind] });
   queries.push(
-    { sql: "SELECT user_id FROM activity_members WHERE activity_id=? AND display_name=?",
-      binds: [activityId, displayName] },
-    { sql: "SELECT user_id FROM registrations WHERE activity_id=? AND display_name=?",
-      binds: [activityId, displayName] });
+    { sql: `SELECT user_id FROM activity_members WHERE activity_id=? AND ${nameCond}`,
+      binds: [activityId, nameBind] },
+    { sql: `SELECT user_id FROM registrations WHERE activity_id=? AND ${nameCond}`,
+      binds: [activityId, nameBind] });
   for (const q of queries) {
     try {
       const { results } = await env.DB.prepare(q.sql).bind(...q.binds).all();
@@ -922,6 +927,59 @@ async function matchNoBusOnSpeak(env, groupId, userId) {
       ).bind(e.id).run();
     }
   }
+}
+
+// ---------- 乘車名單預建（activity_bus_members）----------
+// 主辦稱呼 roster_name（乘車表上的名字，習慣穩定）＋ LINE 名稱 line_name 分開存；
+// 配對以 line_name 比對已取得 ID／群組發言。顯示名稱優先序：
+// userId 實際抓到的名稱（群組已見/本地留名）＞ line_name ＞ roster_name。
+// 同一活動同 line_name 有多筆（例如兩位 Jeff）或同名 userId 多人 → ambiguous 待確認，
+// 管理者用不同稱呼區分後按候選確認。表未建時各處降級不影響既有功能。
+function busSchemaMissing(err) {
+  return /no such table: activity_bus_members/.test(String(err && err.message || err));
+}
+const BUS_ROSTER_503 = "乘車名單尚未啟用（資料表未建立，請先執行 import-bus-roster SQL）";
+async function matchBusEntry(env, entry) {
+  const lineName = s(entry.line_name).trim() || s(entry.roster_name).trim();
+  const { results: sameLine } = await env.DB.prepare(
+    "SELECT id FROM activity_bus_members WHERE activity_id=? AND line_name=?"
+  ).bind(entry.activity_id, lineName).all();
+  let candidates = await noBusCandidates(env, entry.activity_id, lineName);
+  // 已配對給同活動其他乘車名單的 userId 不再重複配（兩位 Jeff 各配各的）
+  if (candidates.length) {
+    const { results: taken } = await env.DB.prepare(
+      "SELECT user_id FROM activity_bus_members WHERE activity_id=? AND status='matched' AND user_id IS NOT NULL AND id<>?"
+    ).bind(entry.activity_id, entry.id).all();
+    const takenIds = new Set(taken.map((r) => r.user_id));
+    candidates = candidates.filter((id) => !takenIds.has(id));
+  }
+  const status = (candidates.length === 1 && sameLine.length <= 1) ? "matched"
+    : (candidates.length > 1 || (candidates.length === 1 && sameLine.length > 1)) ? "ambiguous"
+    : "pending";
+  await env.DB.prepare(
+    "UPDATE activity_bus_members SET user_id=?,status=?,matched_at=? WHERE id=?"
+  ).bind(status === "matched" ? candidates[0] : null, status,
+    status === "matched" ? nowIso() : null, entry.id).run();
+  return status;
+}
+async function matchBusOnSpeak(env, groupId, userId) {
+  const row = await env.DB.prepare(
+    "SELECT display_name FROM group_members_seen WHERE group_id=? AND user_id=?"
+  ).bind(groupId, userId).first().catch(() => null);
+  let name = s(row && row.display_name).trim();
+  if (!name) {
+    const known = await knownDisplayNames(env, [userId]).catch(() => ({}));
+    name = s(known[userId]).trim();
+  }
+  if (!name) return;
+  const { results: entries } = await env.DB.prepare(
+    `SELECT bm.* FROM activity_bus_members bm
+     JOIN activity_group_bindings b ON b.activity_id=bm.activity_id
+     WHERE b.group_id=? AND bm.status IN ('pending','ambiguous')
+       AND (bm.line_name=? OR (bm.line_name LIKE '%…'
+         AND ? LIKE substr(bm.line_name,1,length(bm.line_name)-1) || '%'))`
+  ).bind(groupId, name, name).all();
+  for (const e of entries) await matchBusEntry(env, e);
 }
 
 // 群組名稱/頭像/人數：GET summary + members/count（room 用 /room/ 路徑）。
@@ -1026,6 +1084,7 @@ async function logGroupWebhookEvent(env, ev) {
       }
       // 不搭車名單發言自動配對（表未建/失敗不影響記錄）
       await matchNoBusOnSpeak(env, groupId, userId).catch(() => {});
+      await matchBusOnSpeak(env, groupId, userId).catch(() => {});
     }
   } else if (type === "memberJoined" || type === "memberLeft") {
     const members = (type === "memberJoined" ? ev.joined?.members : ev.left?.members) || [];
@@ -2587,6 +2646,21 @@ export default {
           } catch (e) {
             if (groupCountSchemaMissing(e)) countSchemaReady = false; else throw e;
           }
+          let busSchemaReady = true, busRows = [];
+          try {
+            busRows = (await env.DB.prepare(
+              "SELECT * FROM activity_bus_members ORDER BY activity_id, sort_order, id").all()).results;
+          } catch (e) {
+            if (busSchemaMissing(e)) busSchemaReady = false; else throw e;
+          }
+          // 種子/匯入後已取得 ID 者開頁自動配對（不必等發言）
+          if (busSchemaReady && busRows.some((r) => r.status !== "matched")) {
+            for (const r of busRows.filter((x) => x.status !== "matched").slice(0, 100)) {
+              await matchBusEntry(env, r).catch(() => {});
+            }
+            busRows = (await env.DB.prepare(
+              "SELECT * FROM activity_bus_members ORDER BY activity_id, sort_order, id").all()).results;
+          }
           const seatMap = await seatDataMap(env).catch(() => ({}));
           if (!Object.keys(seatMap).length) countSchemaReady = false;
           const noBusByActivity = {};
@@ -2602,6 +2676,31 @@ export default {
               matchedAt: formatTaipei(nb.matched_at), candidates,
             });
           }
+          const busByActivity = {};
+          {
+            const matchedIds = busRows.filter((r) => r.user_id).map((r) => r.user_id);
+            const knownBus = matchedIds.length
+              ? await knownDisplayNames(env, matchedIds).catch(() => ({})) : {};
+            const seenNameById = {};
+            for (const m of seen) if (s(m.display_name)) seenNameById[m.user_id] = s(m.display_name);
+            for (const bm of busRows) {
+              const candidates = bm.status === "matched" ? [] : seen
+                .filter((m) => !m.left_at && (s(m.display_name) === s(bm.line_name)
+                  || (s(bm.line_name).endsWith("…")
+                    && s(m.display_name).startsWith(s(bm.line_name).slice(0, -1)))))
+                .map((m) => ({ userId: m.user_id, userMasked: maskTailId(m.user_id) }));
+              // 顯示名稱以 userId 抓到的為主，其次 LINE 名稱，最後主辦稱呼
+              const displayName = (bm.user_id && (seenNameById[bm.user_id] || knownBus[bm.user_id]))
+                || s(bm.line_name) || s(bm.roster_name);
+              (busByActivity[bm.activity_id] ||= []).push({
+                id: Number(bm.id), rosterName: s(bm.roster_name),
+                lineName: s(bm.line_name), displayName,
+                status: s(bm.status) || "pending",
+                userMasked: bm.user_id ? maskTailId(bm.user_id) : "",
+                matchedAt: formatTaipei(bm.matched_at), candidates,
+              });
+            }
+          }
           const boundByGroup = {};
           for (const b of bindings) {
             const seat = computeSeat(
@@ -2613,6 +2712,8 @@ export default {
               capacity: Number(b.capacity) || 0, webJoined: Number(b.joined) || 0,
               unlistedNoBus: seat.unlistedNoBus, override: seat.override,
               noBus: noBusByActivity[b.activity_id] || [],
+              busMembers: busByActivity[b.activity_id] || [],
+              busSchemaReady,
               seat: {
                 groupRawCount: seat.groupRawCount, botCount: seat.botCount,
                 humanCount: seat.humanCount, noBusListCount: seat.noBusListCount,
@@ -2852,7 +2953,98 @@ export default {
             ctx.waitUntil(purgeActivityCache(request, row.activity_id));
             return json({ ok: true, id: Number(row.id), status: "matched" });
           }
+          // 乘車名單：單筆新增／整批匯入（每行「稱呼|LINE名稱」，只寫名稱則兩者相同）／移除／同名確認
+          const insertBusMember = async (activityId, rosterName, lineName) => {
+            const maxRow = await env.DB.prepare(
+              "SELECT COALESCE(MAX(sort_order),0) AS m FROM activity_bus_members WHERE activity_id=?"
+            ).bind(activityId).first();
+            const ins = await env.DB.prepare(
+              `INSERT INTO activity_bus_members
+                 (activity_id,roster_name,line_name,status,sort_order,created_at)
+               VALUES (?,?,?,'pending',?,?)
+               ON CONFLICT(activity_id,roster_name,line_name) DO NOTHING`
+            ).bind(activityId, rosterName, lineName,
+              (Number(maxRow && maxRow.m) || 0) + 1, nowIso()).run();
+            if (ins.meta.changes !== 1) return { skipped: true };
+            const id = Number(ins.meta.last_row_id);
+            const status = await matchBusEntry(env,
+              { id, activity_id: activityId, roster_name: rosterName, line_name: lineName });
+            return { id, status };
+          };
+          if (method === "POST" && path === "/api/admin/group-count/bus-members/import") {
+            const activityId = s(body.activityId).trim();
+            if (!activityId) throw new ApiError(400, "缺少 activityId");
+            const act = await getActivityRow(env, activityId);
+            if (!act) throw new ApiError(404, "找不到這個活動");
+            const lines = s(body.text).split(/\r?\n/).map((x) => x.trim()).filter(Boolean).slice(0, 200);
+            if (!lines.length) throw new ApiError(400, "沒有可匯入的名單");
+            const summary = { added: 0, skipped: 0, matched: 0, pending: 0, ambiguous: 0 };
+            for (const line of lines) {
+              const parts = line.split(/[|\t]/).map((x) => x.trim()).filter(Boolean);
+              const rosterName = (parts[0] || "").slice(0, 100);
+              const lineName = (parts[1] || parts[0] || "").slice(0, 100);
+              if (!rosterName) { summary.skipped++; continue; }
+              const r = await insertBusMember(activityId, rosterName, lineName);
+              if (r.skipped) summary.skipped++;
+              else { summary.added++; summary[r.status] = (summary[r.status] || 0) + 1; }
+            }
+            // 同 line_name 多筆時，先前已配對者也要降為待確認（兩位 Jeff 情境）
+            const { results: dupLines } = await env.DB.prepare(
+              `SELECT line_name FROM activity_bus_members WHERE activity_id=?
+               GROUP BY line_name HAVING COUNT(*) > 1`).bind(activityId).all();
+            for (const d of dupLines) {
+              const { results: dupRows } = await env.DB.prepare(
+                "SELECT * FROM activity_bus_members WHERE activity_id=? AND line_name=?"
+              ).bind(activityId, d.line_name).all();
+              const matchedRows = dupRows.filter((r) => r.status === "matched");
+              const distinctUsers = [...new Set(matchedRows.map((r) => r.user_id))];
+              if (matchedRows.length >= 1 && distinctUsers.length < dupRows.length) {
+                for (const r of matchedRows) {
+                  await env.DB.prepare(
+                    "UPDATE activity_bus_members SET user_id=NULL,status='ambiguous',matched_at=NULL WHERE id=?"
+                  ).bind(r.id).run();
+                }
+              }
+            }
+            ctx.waitUntil(purgeActivityCache(request, activityId));
+            return json({ ok: true, activityId, ...summary });
+          }
+          if (method === "POST" && path === "/api/admin/group-count/bus-members") {
+            const activityId = s(body.activityId).trim();
+            const rosterName = s(body.rosterName).trim().slice(0, 100);
+            const lineName = (s(body.lineName).trim() || rosterName).slice(0, 100);
+            if (!activityId || !rosterName) throw new ApiError(400, "缺少 activityId 或稱呼");
+            const act = await getActivityRow(env, activityId);
+            if (!act) throw new ApiError(404, "找不到這個活動");
+            const r = await insertBusMember(activityId, rosterName, lineName);
+            if (r.skipped) throw new ApiError(409, "這位已在乘車名單中");
+            ctx.waitUntil(purgeActivityCache(request, activityId));
+            return json({ ok: true, ...r, rosterName, lineName });
+          }
+          const busIdMatch = path.match(/^\/api\/admin\/group-count\/bus-members\/(\d+)(\/confirm)?$/);
+          if (busIdMatch && method === "DELETE" && !busIdMatch[2]) {
+            const row = await env.DB.prepare("SELECT activity_id FROM activity_bus_members WHERE id=?")
+              .bind(Number(busIdMatch[1])).first();
+            if (!row) throw new ApiError(404, "找不到這筆乘車名單");
+            await env.DB.prepare("DELETE FROM activity_bus_members WHERE id=?")
+              .bind(Number(busIdMatch[1])).run();
+            ctx.waitUntil(purgeActivityCache(request, row.activity_id));
+            return json({ ok: true });
+          }
+          if (busIdMatch && method === "POST" && busIdMatch[2]) {
+            const userId = s(body.userId).trim();
+            if (!userId) throw new ApiError(400, "缺少 userId");
+            const row = await env.DB.prepare("SELECT * FROM activity_bus_members WHERE id=?")
+              .bind(Number(busIdMatch[1])).first();
+            if (!row) throw new ApiError(404, "找不到這筆乘車名單");
+            await env.DB.prepare(
+              "UPDATE activity_bus_members SET user_id=?,status='matched',matched_at=? WHERE id=?"
+            ).bind(userId, nowIso(), row.id).run();
+            ctx.waitUntil(purgeActivityCache(request, row.activity_id));
+            return json({ ok: true, id: Number(row.id), status: "matched" });
+          }
         } catch (err) {
+          if (busSchemaMissing(err)) throw new ApiError(503, BUS_ROSTER_503);
           if (groupCountSchemaMissing(err)) throw new ApiError(503, GROUP_COUNT_503);
           throw err;
         }
@@ -3099,6 +3291,9 @@ export default {
             env.DB.prepare("DELETE FROM activity_count_settings WHERE activity_id=?").bind(id),
           ]);
         } catch (e) { if (!groupCountSchemaMissing(e)) throw e; }
+        try {
+          await env.DB.prepare("DELETE FROM activity_bus_members WHERE activity_id=?").bind(id).run();
+        } catch (e) { if (!busSchemaMissing(e)) throw e; }
         // 連帶刪除報名/候補/付款/造訪紀錄（registrations、waitlist 有外鍵參照，
         // 不先刪會刪不掉活動；visits 一併刪避免留下指向不存在活動的孤兒列，
         // 代價是該活動的閱讀/分享統計一併消失）。batch 為原子操作。

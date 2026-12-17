@@ -104,6 +104,29 @@ function bindEventsPager(data) {
     try { await confirmNoBusMember(id, userId); await load(); }
     catch (e) { alert("確認失敗：" + (e.message || e)); btn.disabled = false; }
   }));
+  app.querySelectorAll("[data-bus-import]").forEach((btn) => btn.addEventListener("click", async () => {
+    const ta = document.getElementById("busImport-" + btn.dataset.busImport);
+    const text = ta && ta.value.trim();
+    if (!text) { alert("請貼上乘車名單（每行一位，格式：稱呼|LINE名稱）"); return; }
+    btn.disabled = true;
+    try {
+      const r = await importBusMembers(btn.dataset.busImport, text);
+      alert(`匯入完成：新增 ${r.added} 人（已配對 ${r.matched}、待發言 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
+      await load();
+    } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
+  app.querySelectorAll("[data-bus-remove]").forEach((btn) => btn.addEventListener("click", async () => {
+    if (!confirm("從乘車名單移除這位？")) return;
+    btn.disabled = true;
+    try { await removeBusMember(btn.dataset.busRemove); await load(); }
+    catch (e) { alert("移除失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
+  app.querySelectorAll("[data-bus-confirm]").forEach((btn) => btn.addEventListener("click", async () => {
+    const [id, userId] = btn.dataset.busConfirm.split("|");
+    btn.disabled = true;
+    try { await confirmBusMember(id, userId); await load(); }
+    catch (e) { alert("確認失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
   app.querySelectorAll("[data-override]").forEach((btn) => btn.addEventListener("click", async () => {
     const [activityId, override] = btn.dataset.override.split("|");
     const msg = override === "force_open"
@@ -146,6 +169,28 @@ function countSettingsHtml(g, schemaReady) {
           `<button class="btn btn-ghost" data-nobus-confirm="${nb.id}|${escHtml(c.userId)}" style="padding:3px 10px;font-size:.8rem;">確認 ${escHtml(c.userMasked)}</button>`).join("") : ""}
         <button class="btn btn-ghost" data-nobus-remove="${nb.id}" style="padding:3px 10px;font-size:.8rem;">✕</button>
       </div>`).join("") : `<p style="color:#999;font-size:.88rem;margin:6px 0;">尚無不搭車名單</p>`;
+    const busList = b.busMembers || [];
+    const busMatched = busList.filter((m) => m.status === "matched").length;
+    const busRows = busList.length ? busList.map((m, i) => `
+      <div style="display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.9rem;flex-wrap:wrap;">
+        <span style="flex:1;">${i + 1}. ${escHtml(m.rosterName)}${m.displayName && m.displayName !== m.rosterName ? ` <span style="color:#555;">（${escHtml(m.displayName)}）</span>` : ""}
+          <span class="tag">${escHtml(NO_BUS_STATUS_LABEL[m.status] || m.status)}</span>
+          ${m.userMasked ? `<span style="color:#999;font-size:.8rem;">userId ${escHtml(m.userMasked)}</span>` : ""}</span>
+        ${(m.candidates || []).length ? m.candidates.map((c) =>
+          `<button class="btn btn-ghost" data-bus-confirm="${m.id}|${escHtml(c.userId)}" style="padding:3px 10px;font-size:.8rem;">確認 ${escHtml(c.userMasked)}</button>`).join("") : ""}
+        <button class="btn btn-ghost" data-bus-remove="${m.id}" style="padding:3px 10px;font-size:.8rem;">✕</button>
+      </div>`).join("") : `<p style="color:#999;font-size:.88rem;margin:6px 0;">尚無乘車名單，可在下方整批匯入預建。</p>`;
+    const busSection = b.busSchemaReady === false
+      ? `<p style="font-size:.88rem;color:#D8572A;margin-top:12px;">乘車名單資料表尚未建立，請先在 D1 執行 import-bus-roster SQL。</p>`
+      : `<details style="margin-top:12px;">
+          <summary style="cursor:pointer;font-weight:700;font-size:.92rem;">🚌 乘車名單（本活動）${busList.length} 人｜已配對 ${busMatched} 人</summary>
+          <p style="color:#999;font-size:.82rem;margin:6px 0;">顯示以 userId 抓到的名稱為主，括號內為該名稱；同名多人（例如兩位 Jeff）才需要用不同稱呼區分並按確認。</p>
+          ${busRows}
+          <textarea id="busImport-${escHtml(b.activityId)}" rows="4"
+            placeholder="整批匯入：每行一位，格式「稱呼|LINE名稱」，只寫名稱也可以"
+            style="width:100%;box-sizing:border-box;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;margin-top:8px;"></textarea>
+          <button class="btn btn-primary" data-bus-import="${escHtml(b.activityId)}" style="margin-top:6px;">匯入乘車名單</button>
+        </details>`;
     const seatRows = seat.estimate == null
       ? `<p style="font-size:.88rem;color:#999;">群組總數未知，搭車推估未套用，報名以網頁已報名判斷。</p>`
       : `<div style="font-size:.92rem;line-height:1.9;">
@@ -171,6 +216,7 @@ function countSettingsHtml(g, schemaReady) {
       ${noBusRows}
       <p style="background:rgba(47,122,114,.12);border-radius:8px;padding:6px 10px;font-size:.88rem;">
         不搭車合計 ＝ 名單 ${(b.noBus || []).length} ＋ 未列名 ${b.unlistedNoBus} ＝ ${seat.noBusTotal ?? (b.noBus || []).length + b.unlistedNoBus} 人</p>
+      ${busSection}
       ${seatRows}
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px;">
         <span class="tag" style="${state === "auto_full" || state === "full" ? "background:#D8572A;color:#fff;" : ""}">${escHtml(SEAT_STATE_LABEL[state] || state)}</span>

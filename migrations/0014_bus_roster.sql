@@ -1,0 +1,2 @@
+CREATE TABLE IF NOT EXISTS activity_bus_members (id INTEGER PRIMARY KEY AUTOINCREMENT, activity_id TEXT NOT NULL, roster_name TEXT NOT NULL, line_name TEXT NOT NULL DEFAULT '', user_id TEXT, status TEXT NOT NULL DEFAULT 'pending', sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT, matched_at TEXT, UNIQUE(activity_id, roster_name, line_name));
+CREATE INDEX IF NOT EXISTS idx_activity_bus_members_activity ON activity_bus_members(activity_id, status);
