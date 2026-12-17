@@ -1,6 +1,7 @@
 /* 頁面：day（當日行程頁）
    分享單日 Flex 卡點入：左上回活動詳情、右上明天（最後一天停用）、
-   分類 tabs（景點/餐廳小吃/住宿，點哪張分類卡進來就預設該分頁）、
+   分類 tabs（地點/景點/餐廳小吃/住宿，點哪張分類卡進來就預設該分頁，
+   分類區只列有連結的項目，行程列表照常全列）、
    群友建議＋讚（👍一人一次可取消，僅已報名成功者）、我也提建議。
    提建議：已確認群組成員可提，景點/餐廳不審，住宿送審；管理員可刪/改分類/寫資訊/核准。 */
 window.PAGES = window.PAGES || {};
@@ -11,10 +12,11 @@ window.PAGES["day"] = {
     ".day-nav{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}",
     ".day-nav .btn{flex:0 0 auto}",
     ".day-tabs{display:flex;gap:8px;margin:14px 0}",
-    ".day-tab{flex:1;padding:10px 4px;border-radius:999px;border:1.5px solid #17233D;background:#fff;font-weight:700;cursor:pointer}",
+    ".day-tab{flex:1;padding:10px 2px;border-radius:999px;border:1.5px solid #17233D;background:#fff;font-weight:700;cursor:pointer;font-size:.92rem;white-space:nowrap}",
     ".day-tab.on{background:#17233D;color:#F6F1E4}",
     ".day-item{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px dashed rgba(23,35,61,.16)}",
     ".day-item-name{flex:1;min-width:0}",
+    ".day-time{display:inline-block;width:3.4em;flex:0 0 auto;color:#2F7A72;font-weight:700}",
     ".day-chip{flex:0 0 auto;font-size:.78rem;font-weight:700;color:#2F7A72;border:1px solid rgba(47,122,114,.5);border-radius:999px;padding:3px 9px;text-decoration:none;background:#fff}",
     ".sugg-card{border:1.5px solid #17233D;border-radius:14px;padding:12px 14px;margin:10px 0;background:#fff}",
     ".sugg-pending{opacity:.75;border-style:dashed}",
@@ -24,21 +26,32 @@ window.PAGES["day"] = {
     ".sugg-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}",
     ".sugg-actions .btn{flex:0 0 auto;padding:6px 12px;font-size:.85rem}",
     ".day-form label{display:block;font-size:.85rem;font-weight:700;margin:12px 0 6px}",
-    ".day-form input,.day-form select{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff}",
+    ".day-form input,.day-form select,.day-form textarea{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff}",
+    ".day-form textarea{min-height:220px;line-height:1.6;font-family:inherit}",
   ].join(""),
   html: "<div class=\"day-wrap\" id=\"dayContent\"><div class=\"loading\">載入當日行程中…</div></div>",
   mount: function (root, document) {
     const params = getRealQueryParams();
     const activityId = params.get("id");
     let dayNumber = Math.max(1, Number(params.get("day")) || 1);
-    let tab = ["spot", "food", "stay"].includes(params.get("tab")) ? params.get("tab") : "spot";
+    let tab = ["place", "spot", "food", "stay"].includes(params.get("tab")) ? params.get("tab") : "spot";
     const wantSuggest = params.get("suggest") === "1";
     let activity = null, profile = null, suggData = null, showForm = wantSuggest;
+    let showEdit = false, managerChecked = false;
+    const isManager = () => Boolean((suggData && suggData.isManager) || managerChecked);
+    // 該天主行程原始文字：新格式 itineraryDaysRaw；舊格式 || 分段（<br> 還原成換行）
+    function dayRawText() {
+      if (activity.days > 0) return activity.itineraryDaysRaw[dayNumber - 1] || "";
+      return String(activity.itinerary[dayNumber - 1] || "").replace(/<br\s*\/?>/gi, "\n");
+    }
 
-    function itemRowHtml(item, extra) {
+    function itemRowHtml(item, extra, indent) {
       const chips = linkChipLabels(item.links || []).map((k) =>
         `<a class="day-chip" href="${escHtml(k.url)}" target="_blank" rel="noopener">${k.label}</a>`).join("");
-      return `<div class="day-item"><span class="day-item-name">${item.time ? `<b style="color:#2F7A72;">${escHtml(item.time)}</b> ` : ""}${escHtml(item.name)}${extra || ""}</span>${chips}</div>`;
+      // 時間欄固定寬：沒寫時間的項目留空欄縮排，對齊有時間項目的文字起始位置
+      const timeHtml = indent || item.time
+        ? `<span class="day-time">${escHtml(item.time || "")}</span>` : "";
+      return `<div class="day-item">${timeHtml}<span class="day-item-name">${escHtml(item.name)}${extra || ""}</span>${chips}</div>`;
     }
 
     function suggestionHtml(sg) {
@@ -71,8 +84,11 @@ window.PAGES["day"] = {
       const totalDays = Math.max(1, activityDayLines(a).length);
       dayNumber = Math.min(dayNumber, totalDays);
       const items = dayItems(a, dayNumber);
-      const catItems = tab === "stay" ? effectiveStayItems(a, dayNumber)
+      const hasTime = items.some((x) => x.time);
+      // 分類區只列有連結的項目；行程列表本身照常全列
+      const catAll = tab === "stay" ? effectiveStayItems(a, dayNumber)
         : items.filter((x) => x.category === tab);
+      const catItems = catAll.filter((x) => x.links && x.links.length);
       const sugg = ((suggData && suggData.suggestions) || [])
         .filter((x) => x.category === tab)
         .sort((x, y) => (y.likeCount || 0) - (x.likeCount || 0));
@@ -87,15 +103,16 @@ window.PAGES["day"] = {
         <p class="detail-title">${escHtml(a.title)}</p>
         <p class="detail-meta">🗓️ ${escHtml(dayDateLabel(a, dayNumber))}（共 ${totalDays} 天）</p>
         <span class="section-label">當天行程</span>
-        ${items.length ? items.map((it) => itemRowHtml(it)).join("") : "<p class=\"join-note\">行程資訊準備中</p>"}
+        ${items.length ? items.map((it) => itemRowHtml(it, "", hasTime)).join("") : "<p class=\"join-note\">行程資訊準備中</p>"}
+        ${isManager() ? `<button type="button" class="btn btn-ghost btn-block" id="dayEditBtn" style="margin-top:10px;">✏️ 編輯主行程（第 ${dayNumber} 天）</button><div id="dayEditForm"></div>` : ""}
         <div class="day-tabs">
           ${DAY_CATEGORIES.map((c) =>
             `<button type="button" class="day-tab${tab === c.key ? " on" : ""}" data-day-tab="${c.key}">${c.icon} ${c.label}</button>`).join("")}
         </div>
         <span class="section-label">${DAY_CATEGORIES.find((c) => c.key === tab).label}</span>
         ${catItems.length ? catItems.map((it) =>
-          itemRowHtml(it, it.consecutive ? ` <span style="color:#888;font-size:.82rem;">（連住・第 ${it.fromDay} 天起）</span>` : "")).join("")
-          : "<p class=\"join-note\">這天沒有列出這一類的行程</p>"}
+          itemRowHtml(it, it.consecutive ? ` <span style="color:#888;font-size:.82rem;">（連住・第 ${it.fromDay} 天起）</span>` : "", hasTime)).join("")
+          : `<p class="join-note">${catAll.length ? "這一類的行程沒有附連結" : "這天沒有列出這一類的行程"}</p>`}
         <span class="section-label" style="margin-top:18px;">💡 群友建議（依讚數排序）</span>
         ${sugg.length ? sugg.map(suggestionHtml).join("") : "<p class=\"join-note\">尚無群友建議，來提第一個吧</p>"}
         <p class="join-note">讚一人一次、可取消，僅已報名成功者可點（不含候補）；離群後讚自動取消。</p>
@@ -105,6 +122,38 @@ window.PAGES["day"] = {
       `;
       wire();
       if (showForm) renderForm();
+      if (showEdit && isManager()) renderEditForm();
+    }
+
+    function renderEditForm() {
+      const box = document.getElementById("dayEditForm");
+      if (!box) return;
+      const legacy = !(activity.days > 0);
+      box.innerHTML = `<div class="day-form sugg-card">
+        <label>第 ${dayNumber} 天主行程（管理員）</label>
+        <textarea id="dayEditText"></textarea>
+        <p class="join-note">一行一個行程點。時間寫法：09:00|退房。連結直接貼在該行後面（Map／YouTube／IG 都可，一行可多個）。分類標記可寫行首：[地點] [景點] [餐廳] [住宿]，沒寫自動判斷。${legacy ? "這是舊格式活動：不能輸入 ||（分天符號），只會改這一天。" : ""}</p>
+        <button type="button" class="btn btn-teal btn-block" id="dayEditSave" style="margin-top:10px;">儲存主行程</button>
+        <button type="button" class="btn btn-ghost btn-block" id="dayEditCancel" style="margin-top:8px;">取消</button>
+        <p class="join-note" id="dayEditMsg"></p>
+      </div>`;
+      document.getElementById("dayEditText").value = dayRawText();
+      document.getElementById("dayEditCancel").addEventListener("click", () => { showEdit = false; render(); });
+      document.getElementById("dayEditSave").addEventListener("click", async (e) => {
+        const msg = document.getElementById("dayEditMsg");
+        e.target.disabled = true;
+        msg.textContent = "儲存中…";
+        try {
+          await updateDayItinerary(activityId, dayNumber, document.getElementById("dayEditText").value);
+          activity = await getActivityById(activityId, true);
+          showEdit = false;
+          render();
+          alert("主行程已儲存，當日頁與之後分享的卡片都會是新內容。");
+        } catch (err) {
+          msg.textContent = "儲存失敗：" + (err.message || err);
+          e.target.disabled = false;
+        }
+      });
     }
 
     function renderForm() {
@@ -155,11 +204,13 @@ window.PAGES["day"] = {
         goPage("detail", { id: activityId }));
       const next = document.getElementById("dayNextBtn");
       if (next) next.addEventListener("click", async () => {
-        dayNumber += 1; showForm = false;
+        dayNumber += 1; showForm = false; showEdit = false;
         await loadSuggestions(); render(); window.scrollTo(0, 0);
       });
       document.querySelectorAll("[data-day-tab]").forEach((btn) =>
         btn.addEventListener("click", () => { tab = btn.dataset.dayTab; render(); }));
+      const editBtn = document.getElementById("dayEditBtn");
+      if (editBtn) editBtn.addEventListener("click", () => { showEdit = !showEdit; render(); });
       document.getElementById("daySuggestBtn").addEventListener("click", () => {
         showForm = !showForm; render();
       });
@@ -195,9 +246,9 @@ window.PAGES["day"] = {
         }));
       document.querySelectorAll("[data-sg-cat]").forEach((btn) =>
         btn.addEventListener("click", async () => {
-          const input = prompt("改分類：輸入 景點／餐廳／住宿", "");
-          const map = { "景點": "spot", "餐廳": "food", "小吃": "food", "住宿": "stay" };
-          if (!input || !map[input.trim()]) { if (input) alert("分類請輸入景點、餐廳或住宿"); return; }
+          const input = prompt("改分類：輸入 地點／景點／餐廳／住宿", "");
+          const map = { "地點": "place", "景點": "spot", "餐廳": "food", "小吃": "food", "住宿": "stay" };
+          if (!input || !map[input.trim()]) { if (input) alert("分類請輸入地點、景點、餐廳或住宿"); return; }
           try {
             await updateSuggestion(btn.dataset.sgCat, { category: map[input.trim()] });
             tab = map[input.trim()]; await loadSuggestions(); render();
@@ -224,6 +275,10 @@ window.PAGES["day"] = {
         activity = await getActivityById(activityId);
         if (!activity) throw new Error("找不到這個活動");
         await loadSuggestions();
+        // 建議端點若未啟用 isManager 會是 false，管理員編輯入口另問一次身分
+        if (!suggData.isManager) {
+          try { managerChecked = (await checkIsManager()).status === "approved"; } catch (e) { /* 未登入 */ }
+        }
         render();
         recordShareTokenClick();
       } catch (e) {

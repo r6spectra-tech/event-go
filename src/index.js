@@ -2140,6 +2140,42 @@ export default {
         ctx.waitUntil(purgeActivityCache(request, newId));
         return json({ ok: true, id: newId, joined: fields.baseline_joined || 0, baselineJoined: fields.baseline_joined || 0 });
       }
+      // 當日行程頁管理員直接編輯主行程：只改該天文字，不碰其他欄位
+      // （避免整包 PATCH 把 bankInfo/groupUrl 等未帶欄位洗掉）。
+      if (method === "PATCH" && id && seg[3] === "day-itinerary" && seg.length === 4) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const dayNumber = Number(body.dayNumber);
+        if (!Number.isInteger(dayNumber) || dayNumber < 1 || dayNumber > 10) {
+          throw new ApiError(400, "天數不正確");
+        }
+        if (typeof body.text !== "string") throw new ApiError(400, "缺少行程文字");
+        const text = body.text.replace(/\r\n?/g, "\n");
+        if (text.length > 20000) throw new ApiError(400, "行程文字太長");
+        const totalDays = Number(act.days) || 0;
+        if (totalDays > 0) {
+          if (dayNumber > totalDays) throw new ApiError(400, `這個活動只有 ${totalDays} 天`);
+          let daysArr = [];
+          try { daysArr = JSON.parse(act.itinerary_days || "[]"); } catch { daysArr = []; }
+          if (!Array.isArray(daysArr)) daysArr = [];
+          while (daysArr.length < 10) daysArr.push("");
+          daysArr[dayNumber - 1] = text;
+          await env.DB.prepare("UPDATE activities SET itinerary_days=?,updated_at=? WHERE id=?")
+            .bind(JSON.stringify(daysArr.map((x) => s(x))), nowIso(), id).run();
+          ctx.waitUntil(purgeActivityCache(request, id));
+          return json({ ok: true, dayNumber, format: "days" });
+        }
+        // 舊格式：itinerary 以 || 分隔逐日，只換該段，其餘段原樣保留
+        const chunks = s(act.itinerary).split("||").map((x) => x.trim()).filter(Boolean);
+        if (!chunks.length) throw new ApiError(400, "這個活動還沒有行程，請先在編輯活動頁建立");
+        if (dayNumber > chunks.length) throw new ApiError(400, `這個活動只有 ${chunks.length} 天行程`);
+        if (text.includes("||")) throw new ApiError(400, "舊格式行程不能包含 ||（那是分天符號）");
+        chunks[dayNumber - 1] = text.trim();
+        await env.DB.prepare("UPDATE activities SET itinerary=?,updated_at=? WHERE id=?")
+          .bind(chunks.join("\n||\n"), nowIso(), id).run();
+        ctx.waitUntil(purgeActivityCache(request, id));
+        return json({ ok: true, dayNumber, format: "legacy" });
+      }
       if (method === "PATCH" && id && seg.length === 3) {
         const fields = activityFieldsFromBody(body);
         await applyJoinedTotal(env, body, fields, id);

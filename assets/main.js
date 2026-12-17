@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-56";
+const ASSETS_VERSION = "20261217-57";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -2125,6 +2125,11 @@ function dayUrl(activityId, dayNumber, tab, token, suggest) {
   return `https://liff.line.me/${RUNTIME.liffId}/index.html?page=day&id=${encodeURIComponent(activityId)}&day=${dayNumber}` +
     (tab ? `&tab=${tab}` : "") + (suggest ? "&suggest=1" : "") +
     (token ? `&st=${encodeURIComponent(token)}` : "");
+}
+// 當日行程頁管理員直接編輯主行程：專用端點只改該天，不整包 PATCH 活動
+async function updateDayItinerary(activityId, dayNumber, text) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/day-itinerary`,
+    { method: "PATCH", auth: true, body: { dayNumber, text } });
 }
 async function fetchDaySuggestions(activityId, dayNumber) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/day-suggestions?day=${dayNumber}`, { auth: true });
