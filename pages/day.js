@@ -32,6 +32,8 @@ window.PAGES["day"] = {
     ".day-form label{display:block;font-size:.85rem;font-weight:700;margin:12px 0 6px}",
     ".day-form input,.day-form select,.day-form textarea{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff}",
     ".day-form textarea{min-height:220px;line-height:1.6;font-family:inherit}",
+    ".day-insert-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}",
+    ".day-insert-btn{padding:7px 12px;border-radius:999px;border:1.5px solid #2F7A72;background:#fff;color:#2F7A72;font-weight:700;cursor:pointer;font-size:.88rem}",
   ].join(""),
   html: "<div class=\"day-wrap\" id=\"dayContent\"><div class=\"loading\">載入當日行程中…</div></div>",
   mount: function (root, document) {
@@ -138,12 +140,35 @@ window.PAGES["day"] = {
       box.innerHTML = `<div class="day-form sugg-card">
         <label>第 ${dayNumber} 天主行程（管理員）</label>
         <textarea id="dayEditText"></textarea>
-        <p class="join-note">一行一個行程點。時間寫法：09:00|退房。連結直接貼在該行後面（Map／YouTube／IG 都可，一行可多個）。分類標記可寫行首：[地點] [景點] [餐廳] [住宿]，沒寫自動判斷。名稱後括號內容（如飯店(近車站)）會變成名稱下方小字。${legacy ? "這是舊格式活動：不能輸入 ||（分天符號），只會改這一天。" : ""}</p>
+        <div class="day-insert-row">
+          ${["[地點]", "[景點]", "[餐廳]", "[住宿]"].map((t) =>
+            `<button type="button" class="day-insert-btn" data-insert="${t}">${t}</button>`).join("")}
+          <button type="button" class="day-insert-btn" data-insert="09:00|" data-select="2">09:00|</button>
+        </div>
+        <p class="join-note">一行一個行程點。點上方按鈕會在游標處插入分類標記或時間格式。時間寫法：09:00|退房。連結直接貼在該行後面（Map／YouTube／IG 都可，一行可多個）。分類標記可寫行首：[地點] [景點] [餐廳] [住宿]，沒寫自動判斷。名稱後括號內容（如飯店(近車站)）會變成名稱下方小字。${legacy ? "這是舊格式活動：不能輸入 ||（分天符號），只會改這一天。" : ""}</p>
         <button type="button" class="btn btn-teal btn-block" id="dayEditSave" style="margin-top:10px;">儲存主行程</button>
         <button type="button" class="btn btn-ghost btn-block" id="dayEditCancel" style="margin-top:8px;">取消</button>
         <p class="join-note" id="dayEditMsg"></p>
       </div>`;
       document.getElementById("dayEditText").value = dayRawText();
+      // 快捷插入：點標記按鈕在游標處插入文字，游標移到插入文字後（時間格式選取小時方便改）
+      box.querySelectorAll("[data-insert]").forEach((btn) => {
+        btn.addEventListener("mousedown", (e) => e.preventDefault());
+        btn.addEventListener("click", () => {
+          const ta = document.getElementById("dayEditText");
+          const text = btn.getAttribute("data-insert");
+          const start = ta.selectionStart == null ? ta.value.length : ta.selectionStart;
+          const end = ta.selectionEnd == null ? start : ta.selectionEnd;
+          ta.focus();
+          if (ta.setRangeText) ta.setRangeText(text, start, end, "end");
+          else {
+            ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+            ta.selectionStart = ta.selectionEnd = start + text.length;
+          }
+          const sel = Number(btn.getAttribute("data-select")) || 0;
+          if (sel) ta.setSelectionRange(start, start + sel);
+        });
+      });
       document.getElementById("dayEditCancel").addEventListener("click", () => { showEdit = false; render(); });
       document.getElementById("dayEditSave").addEventListener("click", async (e) => {
         const msg = document.getElementById("dayEditMsg");
