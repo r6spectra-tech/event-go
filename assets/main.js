@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-51";
+const ASSETS_VERSION = "20261217-52";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -2142,15 +2142,25 @@ function flexItemRow(item, extra) {
     ...flexLinkChips(item.links || []),
   ] };
 }
+// 每次分享隨機挑一組漸層色票：第1頁 hero 用後端產生的 PNG 漸層圖
+// （LINE Flex 不支援 SVG），分類卡標題與主按鈕用同色系深色呼應。
+// 色票順序與後端 GRADIENT_PALETTES 一致，accent 為每組深色。
+const DAY_SHARE_PALETTES = [
+  "#2F7A72", "#17233D", "#D8572A", "#7B4397", "#0F766E", "#B45309",
+  "#9D4EDD", "#1D4ED8", "#BE185D", "#365314", "#334155", "#7C2D12",
+];
 function buildDayShareCarousel(a, dayNumber, suggestions, token) {
   const items = dayItems(a, dayNumber);
   const dateLabel = dayDateLabel(a, dayNumber);
+  const paletteIndex = Math.floor(Math.random() * DAY_SHARE_PALETTES.length);
+  const accent = DAY_SHARE_PALETTES[paletteIndex];
+  const gradientUrl = `${location.origin}/api/gradient/${paletteIndex}.png`;
   const head = (sub) => ([
     { type: "text", text: flexText(a.title, "旅行活動", 80), size: "xs", color: "#8a8a8a", wrap: true },
-    { type: "text", text: flexText(sub, dateLabel, 60), weight: "bold", size: "lg", wrap: true, margin: "sm" },
+    { type: "text", text: flexText(sub, dateLabel, 60), weight: "bold", size: "lg", wrap: true, margin: "sm", color: accent },
   ]);
   const footer = (tab) => ({ type: "box", layout: "vertical", spacing: "sm", contents: [
-    { type: "button", style: "primary", color: "#17233D", height: "sm",
+    { type: "button", style: "primary", color: accent, height: "sm",
       action: { type: "uri", label: `查看當日行程${tab ? "・" + DAY_CATEGORIES.find((c) => c.key === tab).label : ""}`,
         uri: dayUrl(a.id, dayNumber, tab, token) } },
     { type: "button", style: "secondary", height: "sm",
@@ -2160,10 +2170,11 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
   // 第1頁：當天時間表（超過 10 列截斷）
   const shown = items.slice(0, 10);
   bubbles.push({ type: "bubble", size: "mega",
+    hero: { type: "image", url: gradientUrl, size: "full", aspectRatio: "20:7", aspectMode: "cover" },
     body: { type: "box", layout: "vertical", spacing: "sm", contents: [
       ...head(`🗓️ ${dateLabel}行程`),
       ...shown.map((it) => ({ type: "box", layout: "horizontal", spacing: "sm", margin: "md", contents: [
-        { type: "text", text: it.time || "・", size: "xs", color: "#2F7A72", weight: "bold", flex: 0 },
+        { type: "text", text: it.time || "・", size: "xs", color: accent, weight: "bold", flex: 0 },
         { type: "text", text: flexText(it.name, "", 60), size: "sm", wrap: true, flex: 1 },
         ...(it.links.length ? [{ type: "text", text: linkChipLabels(it.links).map((k) => k.icon).join(""), size: "xs", flex: 0 }] : []),
       ] })),

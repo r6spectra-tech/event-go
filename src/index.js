@@ -760,6 +760,94 @@ async function isRegistered(env, activityId, userId) {
   return Boolean(reg);
 }
 
+// ---------- 分享行程漸層色卡 ----------
+// LINE Flex hero 只支援 JPEG/PNG（不支援 SVG），由 Worker 即時產生 PNG 漸層圖。
+// 前端每次分享隨機挑一組色票，hero 用 /api/gradient/<n>.png，分類卡按鈕同色系呼應。
+// 色票與前端 main.js DAY_SHARE_PALETTES 保持一致（順序即編號）。
+const GRADIENT_PALETTES = [
+  ["#2F7A72", "#7FC8A9"], // 抹茶綠
+  ["#17233D", "#3E6AE1"], // 深海藍
+  ["#D8572A", "#F2A65A"], // 夕陽橘
+  ["#7B4397", "#DC2430"], // 葡萄紅
+  ["#0F766E", "#2DD4BF"], // 湖水綠
+  ["#B45309", "#F59E0B"], // 琥珀金
+  ["#9D4EDD", "#FF8FA3"], // 紫粉
+  ["#1D4ED8", "#38BDF8"], // 天空藍
+  ["#BE185D", "#FB923C"], // 桃紅橘
+  ["#365314", "#84CC16"], // 森林綠
+  ["#334155", "#94A3B8"], // 石板灰
+  ["#7C2D12", "#EA580C"], // 磚紅
+];
+const hexRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function pngChunk(type, data) {
+  const out = new Uint8Array(12 + data.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, data.length);
+  out.set(new TextEncoder().encode(type), 4);
+  out.set(data, 8);
+  dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+  return out;
+}
+async function gradientPng(index) {
+  const [c1, c2] = GRADIENT_PALETTES[index % GRADIENT_PALETTES.length].map(hexRgb);
+  const W = 1000, H = 350;
+  const raw = new Uint8Array(H * (1 + W * 3));
+  // 柔和光暈圓（白色低透明度疊加），位置依編號變化
+  const blobs = [
+    [0.78 + (index % 3) * 0.05, 0.18, 0.42],
+    [0.12, 0.92, 0.36],
+    [0.45, 0.05, 0.25],
+  ];
+  let p = 0;
+  for (let y = 0; y < H; y++) {
+    raw[p++] = 0; // filter: none
+    for (let x = 0; x < W; x++) {
+      const t = (x / W) * 0.75 + (y / H) * 0.25;
+      let r = c1[0] + (c2[0] - c1[0]) * t;
+      let g = c1[1] + (c2[1] - c1[1]) * t;
+      let b = c1[2] + (c2[2] - c1[2]) * t;
+      for (const [bx, by, br] of blobs) {
+        const dx = x / W - bx, dy = (y / H - by) * (H / W);
+        const d = Math.sqrt(dx * dx + dy * dy) / br;
+        if (d < 1) {
+          const a = 0.16 * (1 - d) * (1 - d);
+          r += (255 - r) * a; g += (255 - g) * a; b += (255 - b) * a;
+        }
+      }
+      raw[p++] = Math.round(r); raw[p++] = Math.round(g); raw[p++] = Math.round(b);
+    }
+  }
+  const compressed = new Uint8Array(await new Response(
+    new Blob([raw]).stream().pipeThrough(new CompressionStream("deflate"))
+  ).arrayBuffer());
+  const ihdr = new Uint8Array(13);
+  const dv = new DataView(ihdr.buffer);
+  dv.setUint32(0, W); dv.setUint32(4, H);
+  ihdr[8] = 8; ihdr[9] = 2; // 8-bit RGB
+  const parts = [
+    new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr), pngChunk("IDAT", compressed), pngChunk("IEND", new Uint8Array(0)),
+  ];
+  const png = new Uint8Array(parts.reduce((n, x) => n + x.length, 0));
+  let off = 0;
+  for (const part of parts) { png.set(part, off); off += part.length; }
+  return png;
+}
+
 // ---------- 路由 ----------
 export default {
   async fetch(request, env, ctx) {
@@ -775,6 +863,14 @@ export default {
         let db = false;
         if (env.DB) { try { await env.DB.prepare("SELECT 1").first(); db = true; } catch { db = false; } }
         return json({ ok: true, phase: 2, ts: nowIso(), db });
+      }
+      const gradMatch = path.match(/^\/api\/gradient\/(\d+)\.png$/);
+      if (gradMatch && method === "GET") {
+        const png = await gradientPng(Number(gradMatch[1]));
+        return new Response(png, { headers: {
+          "content-type": "image/png",
+          "cache-control": "public, max-age=31536000, immutable",
+        } });
       }
       if (path === "/api/line/webhook" && method === "POST") {
         return handleLineWebhook(request, env);
