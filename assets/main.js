@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-54";
+const ASSETS_VERSION = "20261217-55";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -472,8 +472,9 @@ async function getLiffContextType() {
   return "none";
 }
 
-// 分享 token：分享前向後端發行（綁 activity/poll/用途/建立者，可撤銷），
-// 寫進 Flex 按鈕 LIFF URL 的 st 參數；點開時記錄點擊者與開啟來源。
+// 分享 token：只有管理者/已核准車長分享時後端才發行（purpose manager_share*，
+// 活動結束失效、可撤銷），寫進 Flex 按鈕 LIFF URL 的 st 參數；點開管理者卡
+// 即把點擊者綁為活動成員。非管理者分享不帶 token，卡片照常、點開不綁定。
 // 發行失敗（例如 SQL 未跑）就無 token 分享，不擋分享流程。
 async function issueShareToken(activityId, pollId, purpose) {
   try {
@@ -504,6 +505,14 @@ function groupCheckBadgeHtml(check) {
   if (check === "member") return `<span style="${base}background:rgba(47,122,114,.14);color:#2F7A72;border:1px solid rgba(47,122,114,.45);">群組成員</span>`;
   if (check === "nonmember") return `<span style="${base}background:rgba(216,87,42,.10);color:#D8572A;border:1px solid rgba(216,87,42,.4);">非群組</span>`;
   if (check === "unknown") return `<span style="${base}background:#eee;color:#888;border:1px solid #ccc;">群組未知</span>`;
+  return "";
+}
+
+// 成員來源標籤：group=bot 查核群組成員、token_click=點管理者分享卡綁定
+function memberSourceBadgeHtml(source) {
+  const base = "font-size:.68rem;font-weight:700;border-radius:999px;padding:1px 7px;margin-left:6px;vertical-align:middle;white-space:nowrap;";
+  if (source === "group") return `<span style="${base}background:rgba(47,122,114,.14);color:#2F7A72;border:1px solid rgba(47,122,114,.45);">群組成員</span>`;
+  if (source === "token_click") return `<span style="${base}background:rgba(23,35,61,.08);color:#17233D;border:1px solid rgba(23,35,61,.35);">點卡綁定</span>`;
   return "";
 }
 
@@ -896,6 +905,14 @@ async function fetchGroupLog(refresh) {
 }
 async function refreshGroupLogNames() {
   return cfApi("/api/admin/group-log/refresh-names", { method: "POST", auth: true, body: {} });
+}
+async function removeBoundMember(activityId, userId) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/members/${encodeURIComponent(userId)}`,
+    { method: "DELETE", auth: true, body: {} });
+}
+async function revokeShareToken(token) {
+  return cfApi(`/api/share-tokens/${encodeURIComponent(token)}`,
+    { method: "DELETE", auth: true, body: {} });
 }
 async function bindActivityGroup(activityId, groupId, confirmReplace) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/group-binding`,

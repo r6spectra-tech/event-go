@@ -511,7 +511,7 @@ async function myLeaderApplicationStatus(env, activityId, userId) {
 // 資料表由 migrations/0006_group_log.sql 建立；表未建時 webhook 仍回 200、
 // token 發行回 null（分享照常，只是沒 token）、群組端點回 503。
 function groupLogSchemaMissing(err) {
-  return /(no such (column|table)|has no column named)[^\n]*(share_tokens|share_token_clicks|group_chats|group_events|group_members_seen|activity_group_bindings|group_check|group_name|picture_url|member_count|summary_updated_at)/.test(String(err && err.message || err));
+  return /(no such (column|table)|has no column named)[^\n]*(share_tokens|share_token_clicks|group_chats|group_events|group_members_seen|activity_group_bindings|group_check|group_name|picture_url|member_count|summary_updated_at|activity_members|expires_at)/.test(String(err && err.message || err));
 }
 const GROUP_LOG_503 = "群組記錄功能尚未啟用（資料表未建立，請先執行 import-group-log SQL）";
 function maskTailId(v) {
@@ -671,18 +671,74 @@ async function logGroupWebhookEvent(env, ev) {
 }
 
 // 分享 token：後端發行、可撤銷；表未建回 null，分享流程照常（只是連結沒 token）
-async function issueShareToken(env, { activityId, pollId = null, purpose, createdBy, createdByName = "" }) {
+async function issueShareToken(env, { activityId, pollId = null, purpose, createdBy, createdByName = "", expiresAt = null }) {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   const token = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
   try {
     await env.DB.prepare(
-      "INSERT INTO share_tokens (token,activity_id,poll_id,purpose,created_by,created_by_name,created_at) VALUES (?,?,?,?,?,?,?)"
-    ).bind(token, activityId, pollId, purpose, createdBy, createdByName, nowIso()).run();
+      "INSERT INTO share_tokens (token,activity_id,poll_id,purpose,created_by,created_by_name,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?)"
+    ).bind(token, activityId, pollId, purpose, createdBy, createdByName, nowIso(), expiresAt).run();
     return token;
+  } catch (err) {
+    if (!groupLogSchemaMissing(err)) throw err;
+    // expires_at 欄位未建（新 SQL 未跑）：退回舊欄位發行，分享照常
+    try {
+      await env.DB.prepare(
+        "INSERT INTO share_tokens (token,activity_id,poll_id,purpose,created_by,created_by_name,created_at) VALUES (?,?,?,?,?,?,?)"
+      ).bind(token, activityId, pollId, purpose, createdBy, createdByName, nowIso()).run();
+      return token;
+    } catch (err2) {
+      if (groupLogSchemaMissing(err2)) return null;
+      throw err2;
+    }
+  }
+}
+// 管理者分享 token 有效期：活動結束日（event_date + 天數-1）當天 23:59（台北）失效；
+// 沒填活動日期預設發行後 90 天。過期點擊不再綁定成員（回 410）。
+function managerShareExpiry(act) {
+  const d = s(act && act.event_date).slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+    const days = Math.max(1, Number(act.days) || 1);
+    const end = new Date(`${d}T23:59:59+08:00`);
+    end.setUTCDate(end.getUTCDate() + (days - 1));
+    return end.toISOString();
+  }
+  return new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString();
+}
+// 點管理者分享卡綁定成員：activity_members 一人一列，重複點不重複綁（只更新顯示名）。
+// 表未建回 false，不擋點開頁面。
+async function bindActivityMember(env, activityId, userId, displayName, token) {
+  try {
+    await env.DB.prepare(
+      `INSERT INTO activity_members (activity_id,user_id,display_name,source,share_token,bound_at)
+       VALUES (?,?,?,'token_click',?,?)
+       ON CONFLICT(activity_id,user_id) DO UPDATE SET
+         display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name ELSE activity_members.display_name END`
+    ).bind(activityId, userId, displayName || "", token, nowIso()).run();
+    return true;
+  } catch (err) {
+    if (groupLogSchemaMissing(err)) return false;
+    throw err;
+  }
+}
+async function boundMemberRow(env, activityId, userId) {
+  try {
+    return await env.DB.prepare(
+      "SELECT * FROM activity_members WHERE activity_id=? AND user_id=?"
+    ).bind(activityId, userId).first();
   } catch (err) {
     if (groupLogSchemaMissing(err)) return null;
     throw err;
   }
+}
+// 成員資格（提建議/發起調查共用）：bot 查核群組成員 OR 點管理者分享卡綁定。
+// source 區分 'group'（群組查核）/'token_click'（點卡綁定）；groupCheck 保留原三態供標籤。
+async function activityMembership(env, activityId, userId) {
+  const groupCheck = await checkActivityGroupMembership(env, activityId, userId).catch(() => "unknown");
+  if (groupCheck === "member") return { isMember: true, source: "group", groupCheck };
+  const bound = await boundMemberRow(env, activityId, userId);
+  if (bound) return { isMember: true, source: "token_click", groupCheck };
+  return { isMember: false, source: null, groupCheck };
 }
 
 async function boundGroupRow(env, activityId) {
@@ -939,20 +995,25 @@ export default {
         }
         // 發起權限（個人狀態，不進公開快取）：管理者，或活動已綁群組且查核為群組成員
         let canCreatePoll = false, viewerIsManager = false, groupCheck = null, myOpenPollCount = 0;
+        let memberSource = null;
         const bound = await boundGroupRow(env, id).catch(() => null);
         if (viewer) {
           viewerIsManager = await isManagerUser(env, viewer.userId);
-          if (!viewerIsManager && bound) {
-            groupCheck = await checkActivityGroupMembership(env, id, viewer.userId).catch(() => "unknown");
+          if (!viewerIsManager) {
+            const membership = await activityMembership(env, id, viewer.userId);
+            groupCheck = membership.groupCheck;
+            memberSource = membership.source;
+            canCreatePoll = membership.isMember;
+          } else {
+            canCreatePoll = true;
           }
-          canCreatePoll = viewerIsManager || groupCheck === "member";
           const mine = await env.DB.prepare(
             "SELECT COUNT(*) AS n FROM polls WHERE activity_id=? AND created_by=? AND status='open'"
           ).bind(id, viewer.userId).first();
           myOpenPollCount = Number(mine.n) || 0;
         }
         return json({ polls: out, canCreatePoll, isManager: viewerIsManager,
-          groupBound: Boolean(bound), groupCheck, myOpenPollCount });
+          groupBound: Boolean(bound), groupCheck, memberSource, myOpenPollCount });
       }
 
       // 以下全部需驗證身分
@@ -1437,10 +1498,21 @@ export default {
           const poll = pollId ? await getPollRow(env, pollId) : null;
           if (!poll || poll.activity_id !== activityId) throw new ApiError(404, "找不到這個調查");
         }
+        // 只有管理者/已核准車長分享才帶 token（點卡綁定成員）；非管理者分享不帶 token，
+        // 卡片照常分享、點開不綁定。調查「管理」按鈕同理：非管理者分享無 token，
+        // 點管理仍走車長申請流程（頁面本身判定身分，不靠 token）。
+        const roles = await groupRoles(env, activityId, user.userId);
+        if (!roles.canManage) {
+          return json({ ok: true, token: null, managerShare: false });
+        }
+        const storedPurpose = purpose === "activity_detail" ? "manager_share"
+          : `manager_share_${purpose}`;
+        const expiresAt = managerShareExpiry(act);
         const token = await issueShareToken(env, {
-          activityId, pollId, purpose, createdBy: user.userId, createdByName: displayName,
+          activityId, pollId, purpose: storedPurpose,
+          createdBy: user.userId, createdByName: displayName, expiresAt,
         });
-        return json({ ok: true, token, schemaMissing: !token });
+        return json({ ok: true, token, managerShare: true, expiresAt, schemaMissing: !token });
       }
       if (method === "POST" && path === "/api/share-tokens/click") {
         const token = s(body.token).trim();
@@ -1454,14 +1526,23 @@ export default {
         }
         if (!row) throw new ApiError(404, "找不到這個分享連結");
         if (row.revoked_at) throw new ApiError(410, "這個分享連結已被撤銷");
+        if (row.expires_at && Date.parse(row.expires_at) < Date.now()) {
+          throw new ApiError(410, "這個分享連結已過期（活動已結束），點擊不再綁定成員");
+        }
         const contextType = ["group", "room", "utou", "external", "none"].includes(s(body.contextType))
           ? s(body.contextType) : "none";
         await env.DB.prepare(
           "INSERT INTO share_token_clicks (token,activity_id,poll_id,purpose,user_id,display_name,context_type,clicked_at) VALUES (?,?,?,?,?,?,?,?)"
         ).bind(token, row.activity_id, row.poll_id, row.purpose, user.userId, displayName,
           contextType, nowIso()).run();
+        // 管理者分享卡：點開即把點擊者綁為活動成員（重複點不重複綁）
+        let bound = false;
+        if (String(row.purpose).startsWith("manager_share")) {
+          bound = await bindActivityMember(env, row.activity_id, user.userId, displayName, token);
+        }
         return json({ ok: true, activityId: row.activity_id, pollId: row.poll_id,
-          purpose: row.purpose, contextType });
+          purpose: row.purpose, contextType, bound,
+          memberSource: bound ? "token_click" : null });
       }
       if (method === "DELETE" && seg[1] === "share-tokens" && seg[2] && seg.length === 3) {
         const token = decodeURIComponent(seg[2]);
@@ -1479,6 +1560,22 @@ export default {
         await env.DB.prepare("UPDATE share_tokens SET revoked_at=? WHERE token=? AND revoked_at IS NULL")
           .bind(nowIso(), token).run();
         return json({ ok: true, revoked: true });
+      }
+      // 管理者移除點卡綁定成員（移除後該員失去 token 綁定資格，群組查核不受影響）
+      if (method === "DELETE" && id && seg[3] === "members" && seg[4] && seg.length === 5) {
+        if (!(await isManagerUser(env, user.userId))) {
+          throw new ApiError(403, "只有管理者可以移除綁定成員");
+        }
+        try {
+          const res = await env.DB.prepare(
+            "DELETE FROM activity_members WHERE activity_id=? AND user_id=?"
+          ).bind(id, decodeURIComponent(seg[4])).run();
+          if (res.meta.changes !== 1) throw new ApiError(404, "找不到這位綁定成員");
+        } catch (err) {
+          if (groupLogSchemaMissing(err)) throw new ApiError(503, GROUP_LOG_503);
+          throw err;
+        }
+        return json({ ok: true, removed: true });
       }
       if (method === "POST" && id && seg[3] === "leader-application" && seg.length === 4) {
         const act = await getActivityRow(env, id);
@@ -1562,9 +1659,12 @@ export default {
           const visible = results.filter((r) =>
             r.status === "approved" || viewerIsManager || r.created_by === user.userId);
           const bound = await boundGroupRow(env, id).catch(() => null);
-          let groupCheck = null;
-          if (!viewerIsManager && bound) {
-            groupCheck = await checkActivityGroupMembership(env, id, user.userId).catch(() => "unknown");
+          let groupCheck = null, memberSource = null, isMember = false;
+          if (!viewerIsManager) {
+            const membership = await activityMembership(env, id, user.userId);
+            groupCheck = membership.groupCheck;
+            memberSource = membership.source;
+            isMember = membership.isMember;
           }
           return json({
             dayNumber: day,
@@ -1573,18 +1673,18 @@ export default {
               isMine: r.created_by === user.userId,
             })),
             isManager: viewerIsManager,
-            canSuggest: viewerIsManager || groupCheck === "member",
-            groupBound: Boolean(bound), groupCheck,
+            canSuggest: viewerIsManager || isMember,
+            groupBound: Boolean(bound), groupCheck, memberSource,
             canLike: await isRegistered(env, id, user.userId),
           });
         }
-        // POST 提建議：已確認群組成員（管理者亦可）
+        // POST 提建議：群組成員或點管理者分享卡綁定成員（管理者亦可）
         if (!viewerIsManager) {
-          const check = await checkActivityGroupMembership(env, id, user.userId).catch(() => "unknown");
-          if (check !== "member") {
-            throw new ApiError(403, check === null
-              ? "這個活動尚未綁定群組，只有管理者可以提建議"
-              : "只有已確認的群組成員可以提建議");
+          const membership = await activityMembership(env, id, user.userId);
+          if (!membership.isMember) {
+            throw new ApiError(403, membership.groupCheck === null
+              ? "只有管理者或點管理者分享卡綁定的成員可以提建議"
+              : "只有已確認的群組成員或點卡綁定成員可以提建議");
           }
         }
         const day = Number(body.dayNumber);
@@ -1670,11 +1770,11 @@ export default {
         if (!act) throw new ApiError(404, "找不到這個活動");
         const creatorIsManager = await isManagerUser(env, user.userId);
         if (!creatorIsManager) {
-          const check = await checkActivityGroupMembership(env, id, user.userId).catch(() => "unknown");
-          if (check !== "member") {
-            throw new ApiError(403, check === null
-              ? "這個活動尚未綁定群組，只有管理者可以發起調查"
-              : "只有管理者或本活動群組成員可以發起調查");
+          const membership = await activityMembership(env, id, user.userId);
+          if (!membership.isMember) {
+            throw new ApiError(403, membership.groupCheck === null
+              ? "只有管理者或點管理者分享卡綁定的成員可以發起調查"
+              : "只有管理者、本活動群組成員或點卡綁定成員可以發起調查");
           }
           const mine = await pollQuery(() => env.DB.prepare(
             "SELECT COUNT(*) AS n FROM polls WHERE activity_id=? AND created_by=? AND status='open'"
@@ -1774,6 +1874,21 @@ export default {
                LEFT JOIN activities a ON a.id=b.activity_id`
             ).all(),
           ]);
+          // 點卡綁定成員＋管理者分享 token（表/欄位未建就回空，不擋群組記錄頁）
+          let boundMembers = [], managerTokens = [];
+          try {
+            boundMembers = (await env.DB.prepare(
+              `SELECT m.*,a.title AS act_title FROM activity_members m
+               LEFT JOIN activities a ON a.id=m.activity_id
+               ORDER BY m.bound_at DESC LIMIT 500`).all()).results;
+          } catch (e) { if (!groupLogSchemaMissing(e)) throw e; }
+          try {
+            managerTokens = (await env.DB.prepare(
+              `SELECT t.*,a.title AS act_title FROM share_tokens t
+               LEFT JOIN activities a ON a.id=t.activity_id
+               WHERE t.purpose LIKE 'manager_share%'
+               ORDER BY t.created_at DESC LIMIT 100`).all()).results;
+          } catch (e) { if (!groupLogSchemaMissing(e)) throw e; }
           const seenByGroup = {};
           for (const m of seen) (seenByGroup[m.group_id] ||= []).push({
             userMasked: maskTailId(m.user_id), displayName: s(m.display_name),
@@ -1815,6 +1930,18 @@ export default {
               groupMasked: maskTailId(e.group_id), type: e.type,
               userMasked: e.user_id ? maskTailId(e.user_id) : "",
               createdAt: formatTaipei(e.created_at),
+            })),
+            boundMembers: boundMembers.map((m) => ({
+              activityId: m.activity_id, activityTitle: s(m.act_title),
+              userId: m.user_id, userMasked: maskTailId(m.user_id),
+              displayName: s(m.display_name), source: s(m.source),
+              boundAt: formatTaipei(m.bound_at),
+            })),
+            managerTokens: managerTokens.map((tk) => ({
+              token: tk.token, activityId: tk.activity_id, activityTitle: s(tk.act_title),
+              purpose: tk.purpose, createdByName: s(tk.created_by_name),
+              createdAt: formatTaipei(tk.created_at),
+              expiresAt: formatTaipei(tk.expires_at), revokedAt: formatTaipei(tk.revoked_at),
             })),
             clicks: clicks.map((c) => ({
               activityId: c.activity_id, activityTitle: s(c.act_title), pollId: c.poll_id,
@@ -2044,6 +2171,7 @@ export default {
             env.DB.prepare("DELETE FROM share_token_clicks WHERE activity_id=?").bind(id),
             env.DB.prepare("DELETE FROM share_tokens WHERE activity_id=?").bind(id),
             env.DB.prepare("DELETE FROM activity_group_bindings WHERE activity_id=?").bind(id),
+            env.DB.prepare("DELETE FROM activity_members WHERE activity_id=?").bind(id),
             env.DB.prepare("DELETE FROM leader_applications WHERE activity_id=?").bind(id),
           ]);
         } catch (e) { if (!groupLogSchemaMissing(e) && !groupSchemaMissing(e)) throw e; }
