@@ -762,6 +762,13 @@ async function backfillGroupMemberNames(env, limit = 50) {
     failures: Object.entries(failures).map(([error, count]) => ({ error, count })) };
 }
 
+// 群組內有 2 個 bot（本官方帳號＋另一隻），LINE members/count 含 bot；
+// 對外顯示與「還差」計算一律用真人數 = API 人數 − 2（下限 0），DB 仍存原始值。
+const GROUP_BOT_COUNT = 2;
+function humanMemberCount(raw) {
+  return raw == null ? null : Math.max(0, Number(raw) - GROUP_BOT_COUNT);
+}
+
 // 群組名稱/頭像/人數：GET summary + members/count（room 用 /room/ 路徑）。
 // 失敗原因一併回傳（error），頁面顯示，不再只顯示「未知」。
 async function fetchGroupSummary(env, groupId) {
@@ -1780,7 +1787,7 @@ export default {
             groups = results.map((g) => ({
               groupId: g.group_id, groupMasked: maskTailId(g.group_id),
               groupName: s(g.group_name), pictureUrl: s(g.picture_url),
-              memberCount: g.member_count == null ? null : Number(g.member_count),
+              memberCount: humanMemberCount(g.member_count),
               botPresent: Number(g.bot_present) === 1,
               firstSeenAt: formatTaipei(g.first_seen_at), lastSeenAt: formatTaipei(g.last_seen_at),
               memberSeen: Number(g.member_seen) || 0,
@@ -2461,7 +2468,7 @@ export default {
             nameBackfill,
             groups: chats.map((g) => {
               const counts = countsByGroup[g.group_id] || { seenTotal: 0, seenInGroup: 0 };
-              const memberCount = g.member_count == null ? null : Number(g.member_count);
+              const memberCount = humanMemberCount(g.member_count);
               const seenSet = seenIdsByGroup[g.group_id] || new Set();
               const boundSet = boundIdsByGroup[g.group_id] || new Set();
               const obtainedCount = new Set([...seenSet, ...boundSet]).size;

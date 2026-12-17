@@ -38,6 +38,38 @@ async function load(refresh) {
     });
   }
 }
+let eventPage = 0;
+const EVENTS_PER_PAGE = 10;
+function eventsPageHtml(data) {
+  const total = data.events.length;
+  const pages = Math.max(1, Math.ceil(total / EVENTS_PER_PAGE));
+  if (eventPage >= pages) eventPage = pages - 1;
+  if (eventPage < 0) eventPage = 0;
+  const rows = data.events.slice(eventPage * EVENTS_PER_PAGE, (eventPage + 1) * EVENTS_PER_PAGE);
+  const list = rows.length ? rows.map((e) => `
+    <div style="display:flex;gap:8px;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
+      <span style="flex:1;">${escHtml(EVENT_LABEL[e.type] || e.type)}｜群組 ${escHtml(e.groupMasked)}${e.displayName ? `｜<strong>${escHtml(e.displayName)}</strong>` : (e.userMasked ? `｜userId ${escHtml(e.userMasked)}` : "")}</span>
+      <span style="color:#999;">${escHtml(e.createdAt)}</span>
+    </div>`).join("") : `<p style="color:#999;">尚無事件</p>`;
+  const pager = total > EVENTS_PER_PAGE ? `
+    <div style="display:flex;gap:10px;align-items:center;justify-content:center;margin-top:10px;font-size:.88rem;">
+      <button class="btn btn-ghost" id="evPrev" ${eventPage === 0 ? "disabled" : ""} style="padding:4px 14px;">上一頁</button>
+      <span>第 ${eventPage + 1} / ${pages} 頁（共 ${total} 筆）</span>
+      <button class="btn btn-ghost" id="evNext" ${eventPage >= pages - 1 ? "disabled" : ""} style="padding:4px 14px;">下一頁</button>
+    </div>` : "";
+  return list + pager;
+}
+function bindEventsPager(data) {
+  const prev = document.getElementById("evPrev");
+  const next = document.getElementById("evNext");
+  const go = (delta) => {
+    eventPage += delta;
+    document.getElementById("eventsList").innerHTML = eventsPageHtml(data);
+    bindEventsPager(data);
+  };
+  if (prev) prev.addEventListener("click", () => go(-1));
+  if (next) next.addEventListener("click", () => go(1));
+}
 function render(data) {
   const app = document.getElementById("app");
   const groupsHtml = data.groups.length ? data.groups.map((g, gi) => `
@@ -48,10 +80,10 @@ function render(data) {
         <span class="tag">${g.botPresent ? "bot 在群內" : "bot 已離群"}</span></p>
       <p style="font-size:.95rem;margin:0 0 6px;">
         ${g.memberCount != null
-          ? `群組 <strong>${g.memberCount}</strong> 人｜已取得 ID <strong>${g.seenInGroup}</strong> 人${
+          ? `群組真人 <strong>${g.memberCount}</strong> 人（已扣 2 個 bot）｜已取得 ID <strong>${g.obtainedCount ?? g.seenInGroup}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
               g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}${
               g.missingCount != null ? `｜還差 <strong>${g.missingCount}</strong> 人未取得` : ""}`
-          : `群組人數未知（bot 離群或查詢失敗）｜已取得 ID <strong>${g.seenInGroup}</strong> 人${
+          : `群組人數未知${g.summaryError ? `（${escHtml(g.summaryError)}）` : "（bot 離群或查詢失敗）"}｜已取得 ID <strong>${g.obtainedCount ?? g.seenInGroup}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
               g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}`}
         ${g.summaryUpdatedAt ? `<span style="color:#999;font-size:.8rem;">｜人數更新 ${escHtml(g.summaryUpdatedAt)}</span>` : ""}
       </p>
@@ -97,18 +129,14 @@ function render(data) {
        <p style="line-height:1.7;">先在 LINE Developers → Messaging API 開啟
        <strong>Allow bot to join group chats</strong>，把官方帳號拉進活動群組，
        再在群組發一則訊息，回來重新整理就會看到群組與發言者 userId 記錄。</p></div>`;
-  const eventsHtml = data.events.length ? data.events.map((e) => `
-    <div style="display:flex;gap:8px;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
-      <span style="flex:1;">${escHtml(EVENT_LABEL[e.type] || e.type)}｜群組 ${escHtml(e.groupMasked)}${e.userMasked ? `｜userId ${escHtml(e.userMasked)}` : ""}</span>
-      <span style="color:#999;">${escHtml(e.createdAt)}</span>
-    </div>`).join("") : `<p style="color:#999;">尚無事件</p>`;
+  const eventsHtml = eventsPageHtml(data);
   const boundHtml = (data.boundMembers || []).length ? data.boundMembers.map((m) => `
     <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
       <span style="flex:1;">${escHtml(m.displayName || "（未留名）")}（${escHtml(m.userMasked)}）
         ｜${escHtml(m.activityTitle || m.activityId)}
         ｜${m.source === "group" ? "群組查核確認" : "點卡綁定"} ${escHtml(m.boundAt)}
         ${m.checkedAt ? `｜最後查核 ${escHtml(m.checkedAt)}` : ""}</span>
-      <button class="btn btn-ghost" data-remove-member="${escHtml(m.activityId)}|${escHtml(m.userId)}">移除</button>
+      <button class="btn btn-ghost" data-remove-member="${escHtml(m.activityId)}|${escHtml(m.userId)}" style="flex:none;padding:3px 12px;font-size:.8rem;line-height:1.4;">移除</button>
     </div>`).join("") : `<p style="color:#999;">尚無成員資格記錄（群友查看活動詳情/當日行程會自動查核記錄，管理者分享卡點開也會綁定）</p>`;
   // 管理者分享 token＋最近點擊整合：依 token 分群，預設收合，標題顯示點擊筆數
   const tokenGroupsHtml = (data.tokenGroups || []).length ? data.tokenGroups.map((g) => `
@@ -133,7 +161,23 @@ function render(data) {
       </div>
     </details>`).join("")
     : `<p style="color:#999;">尚無管理者分享 token（管理者分享活動/行程/調查卡後會出現，點開後點擊依 token 分群記錄）</p>`;
+  const lineErrors = [...new Set((data.groups || []).map((g) => g.summaryError).filter(Boolean))];
+  const backfillFailures = (data.nameBackfill && data.nameBackfill.failures) || [];
+  const warnHtml = (!data.lineTokenSet || lineErrors.length || backfillFailures.length) ? `
+    <div class="panel" style="border:2px solid #D8572A;">
+      <p class="panel-title" style="color:#D8572A;">⚠️ LINE API 查詢失敗（名稱/人數查不到的原因）</p>
+      <p style="font-size:.9rem;line-height:1.7;margin:0;">
+        ${!data.lineTokenSet ? "Cloudflare runtime 變數 <strong>LINE_CHANNEL_ACCESS_TOKEN</strong> 尚未設定。<br>" : ""}
+        ${lineErrors.map((e) => escHtml(e)).join("<br>")}
+        ${backfillFailures.map((f) => `<br>補查名稱失敗 ${f.count} 位：${escHtml(f.error)}`).join("")}
+        <br>請確認後台設的是 Messaging API channel 的 <strong>Channel access token</strong>（long-lived），
+        不是 Channel secret，也不是 LINE Login channel 的 token；放在 Worker runtime
+        Variables and Secrets（不是 build 變數）。401 通常是 token 錯誤或已重新發行被作廢，
+        403 通常是 token 不屬於這個官方帳號。改好後按「重新整理」會自動重試補名與人數。
+      </p>
+    </div>` : "";
   app.innerHTML = `
+    ${warnHtml}
     <div class="panel">
       <p class="panel-title">操作</p>
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
@@ -142,11 +186,25 @@ function render(data) {
       </div>
       <p id="opMsg" style="font-size:.85rem;color:#666;margin:8px 0 0;"></p>
     </div>
+    <div class="panel">
+      <p class="panel-title">🌈 Telegram 通知（彩虹出任務）</p>
+      <p style="font-size:.88rem;line-height:1.7;margin:0 0 8px;">
+        活動報名、新地點建議會通知到已綁定管理者的 Telegram。
+        按「綁定我的 Telegram」會產生一次性隨機碼連結（10 分鐘有效），
+        開啟後在 Telegram 按 Start 即完成綁定，不用再貼 chat_id。</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <button class="btn btn-primary" id="tgBindBtn">綁定我的 Telegram</button>
+        <button class="btn btn-ghost" id="tgTestBtn">送測試通知</button>
+      </div>
+      <div id="tgMsg" style="font-size:.88rem;margin-top:8px;line-height:1.7;"></div>
+      <div id="tgBindings" style="font-size:.88rem;margin-top:8px;line-height:1.7;">讀取綁定名單中…</div>
+    </div>
     ${groupsHtml}
-    <div class="panel"><p class="panel-title">最近群組事件</p>${eventsHtml}</div>
+    <div class="panel"><p class="panel-title">最近群組事件</p><div id="eventsList">${eventsHtml}</div></div>
     <div class="panel"><p class="panel-title">成員資格記錄</p>${boundHtml}</div>
     <div class="panel"><p class="panel-title">管理者分享 token・最近點擊（依 token 分群）</p>${tokenGroupsHtml}</div>`;
   document.getElementById("reloadBtn").addEventListener("click", () => load(true));
+  bindEventsPager(data);
   app.querySelectorAll("[data-bind-group]").forEach((btn) => btn.addEventListener("click", async () => {
     const sel = document.getElementById(btn.dataset.bindSel);
     const activityId = sel && sel.value;
@@ -180,12 +238,58 @@ function render(data) {
     try { await revokeShareToken(btn.dataset.revokeToken); await load(); }
     catch (e) { alert("撤銷失敗：" + (e.message || e)); btn.disabled = false; }
   }));
+  const loadTgBindings = async () => {
+    const box = document.getElementById("tgBindings");
+    try {
+      const st = await fetchTelegramStatus();
+      if (!st.tokenSet) { box.innerHTML = "尚未設定 <strong>TELEGRAM_BOT_TOKEN</strong>，請先到 Cloudflare 後台加 secret。"; return; }
+      if (!st.tableReady) { box.textContent = "綁定資料表尚未建立，請先跑 import-telegram-bind SQL。"; return; }
+      box.innerHTML = "<strong>已綁定管理者</strong>" + (st.chatIdSet ? "（另有後台變數 chat_id 一併通知）" : "") + "<br>" +
+        (st.bindings.length ? st.bindings.map((b) =>
+          `${escHtml(b.displayName || "管理者")}${b.tgName ? "（Telegram：" + escHtml(b.tgName) + "）" : ""}` +
+          `${b.mine ? "・我" : ""}｜${escHtml(b.boundAt)} ` +
+          `<button class="btn btn-ghost" data-tg-unbind="${escHtml(b.userId)}" style="padding:2px 10px;font-size:.8rem;">解除</button>`
+        ).join("<br>") : "尚無人綁定。");
+      box.querySelectorAll("[data-tg-unbind]").forEach((b) => b.addEventListener("click", async () => {
+        if (!confirm("解除這位管理者的 Telegram 綁定？之後不再收到通知。")) return;
+        try { await removeTelegramBinding(b.dataset.tgUnbind); loadTgBindings(); }
+        catch (e) { alert("解除失敗：" + (e.message || e)); }
+      }));
+    } catch (e) { box.textContent = "綁定名單讀取失敗：" + (e.message || e); }
+  };
+  loadTgBindings();
+  document.getElementById("tgBindBtn").addEventListener("click", async (ev) => {
+    const msg = document.getElementById("tgMsg");
+    ev.target.disabled = true;
+    msg.textContent = "產生綁定連結中…";
+    try {
+      const r = await createTelegramLinkCode();
+      msg.innerHTML = `綁定連結（10 分鐘有效、只能用一次）：<br>
+        <a href="${escHtml(r.url)}" target="_blank" rel="noopener"><strong>${escHtml(r.url)}</strong></a><br>
+        開啟後在 Telegram 按 Start，綁定成功 bot 會回訊息；回來按「重新整理」看名單。`;
+      if (window.liff && liff.openWindow) liff.openWindow({ url: r.url, external: true });
+      else window.open(r.url, "_blank");
+    } catch (e) { msg.textContent = "產生失敗：" + (e.message || e); }
+    ev.target.disabled = false;
+  });
+  document.getElementById("tgTestBtn").addEventListener("click", async (ev) => {
+    const msg = document.getElementById("tgMsg");
+    ev.target.disabled = true;
+    try {
+      await sendTelegramTest();
+      msg.textContent = "測試通知已送出，請看 Telegram。";
+    } catch (e) { msg.textContent = "送出失敗：" + (e.message || e); }
+    ev.target.disabled = false;
+  });
   document.getElementById("refreshNamesBtn").addEventListener("click", async (ev) => {
     ev.target.disabled = true;
     const msg = document.getElementById("opMsg");
     try {
       const r = await refreshGroupLogNames();
-      msg.textContent = `已查 ${r.checked} 位，補上 ${r.updated} 位顯示名稱。`;
+      const failText = (r.failures || []).map((f) => `${f.error}（${f.count} 位）`).join("；");
+      msg.textContent = `已查 ${r.checked} 位，補上 ${r.updated} 位顯示名稱` +
+        (r.fromLocal ? `（其中 ${r.fromLocal} 位由報名/點卡記錄補上）` : "") +
+        (failText ? `。失敗：${failText}` : "。");
       await load();
     } catch (e) {
       msg.textContent = "補查失敗：" + (e.message || e);

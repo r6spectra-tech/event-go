@@ -55,8 +55,7 @@ window.PAGES["poll"] = {
     ".poll-app-row .poll-app-name{flex:1;min-width:0;line-height:1.4}",
     ".poll-app-row button{flex:0 0 auto}",
   ].join(""),
-  html: `<div class="topbar topbar-compact"><div><span class="eyebrow">Poll</span></div></div>
-<div class="poll-wrap" id="pollContent"><div class="loading">讀取調查中…</div></div>
+  html: `<div class="poll-wrap" id="pollContent"><div class="loading">讀取調查中…</div></div>
 <div class="poll-joinbar" id="pollJoinBar" style="display:none;">
   <div class="poll-joinbar-inner">
     <div class="poll-qty-row" id="pollQtyRow">
@@ -126,10 +125,10 @@ window.PAGES["poll"] = {
       if (groupBinding.canManage) {
         const groups = groupBinding.groups || [];
         const statusText = groupBinding.bound
-          ? `已綁定群組 ${escHtml(groupBinding.boundGroupName || groupBinding.boundGroupMasked || "")}${groupBinding.boundMemberCount != null ? `（${groupBinding.boundMemberCount} 人）` : ""}（${escHtml(groupBinding.boundAt || "")} 綁定）。參加調查/報名時後端會查核是否為該群組成員並標記。`
+          ? `已綁定群組 ${escHtml(groupBinding.boundGroupName || groupBinding.boundGroupMasked || "")}${groupBinding.boundMemberCount != null ? `（真人 ${groupBinding.boundMemberCount} 人，已扣 2 個 bot）` : ""}（${escHtml(groupBinding.boundAt || "")} 綁定）。參加調查/報名時後端會查核是否為該群組成員並標記。`
           : "尚未綁定群組。先把官方帳號拉進活動群組（LINE Developers 開啟 Allow bot to join group chats），bot 進群後這裡會出現該群組可選綁定。";
         const options = groups.map((g) =>
-          `<option value="${escHtml(g.groupId)}" ${g.isBoundHere ? "selected" : ""}>${escHtml(g.groupName || `群組 ${g.groupMasked}`)}｜${g.memberCount != null ? `群組 ${g.memberCount} 人` : "人數未知"}｜已取得 ID ${g.memberSeenInGroup != null ? g.memberSeenInGroup : g.memberSeen} 人｜${g.botPresent ? "bot 在群內" : "bot 已離群"}｜最後活動 ${escHtml(g.lastSeenAt)}${g.boundActivityTitle && !g.isBoundHere ? `｜已綁「${escHtml(g.boundActivityTitle)}」` : ""}</option>`).join("");
+          `<option value="${escHtml(g.groupId)}" ${g.isBoundHere ? "selected" : ""}>${escHtml(g.groupName || `群組 ${g.groupMasked}`)}｜${g.memberCount != null ? `群組真人 ${g.memberCount} 人（已扣 2 bot）` : "人數未知"}｜已取得 ID ${g.memberSeenInGroup != null ? g.memberSeenInGroup : g.memberSeen} 人｜${g.botPresent ? "bot 在群內" : "bot 已離群"}｜最後活動 ${escHtml(g.lastSeenAt)}${g.boundActivityTitle && !g.isBoundHere ? `｜已綁「${escHtml(g.boundActivityTitle)}」` : ""}</option>`).join("");
         const bindControls = groups.length
           ? `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
               <select id="groupBindSelect" style="flex:1;min-width:200px;padding:10px;border:1.5px solid #ccc;border-radius:10px;font-size:.95rem;">${options}</select>
@@ -148,7 +147,7 @@ window.PAGES["poll"] = {
             </div>`).join("")
           : "";
         const summaryText = groupBinding.bound
-          ? `群組綁定：已綁定 ${escHtml(groupBinding.boundGroupName || groupBinding.boundGroupMasked || "")}${groupBinding.boundMemberCount != null ? `（${groupBinding.boundMemberCount} 人）` : ""}`
+          ? `群組綁定：已綁定 ${escHtml(groupBinding.boundGroupName || groupBinding.boundGroupMasked || "")}${groupBinding.boundMemberCount != null ? `（真人 ${groupBinding.boundMemberCount} 人）` : ""}`
           : "群組綁定：尚未綁定";
         return `<details class="poll-group-area" id="pollGroupArea">
           <summary style="cursor:pointer;font-weight:800;">${summaryText}</summary>
@@ -198,6 +197,7 @@ window.PAGES["poll"] = {
         <p class="poll-head-title">🗳️ ${escHtml(poll.title)}
           <span class="poll-badge poll-badge-${poll.status}">${pollStatusLabel(poll.status)}</span></p>
         ${linkChips ? `<div class="chip-row">${linkChips}</div>` : ""}
+        ${pollPlaceLabel(poll) ? `<p class="poll-note" style="margin:4px 0;">📍 綁定地點：<a href="index.html?page=day&id=${encodeURIComponent(poll.activityId)}&day=${poll.dayNumber}">${escHtml(pollPlaceLabel(poll))}</a></p>` : ""}
         <p class="poll-total">共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}${poll.createdByName ? `・發起人：${escHtml(poll.createdByName)}` : ""}</p>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <button type="button" class="btn btn-teal" id="pollShareBtn" style="flex:1;">分享給好友</button>
@@ -210,6 +210,9 @@ window.PAGES["poll"] = {
           <input id="pollEditTitle" type="text" maxlength="100" style="width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;">
           <label style="display:block;font-size:.85rem;font-weight:700;margin:12px 0 0;">連結（IG／YouTube／Map，可多個）</label>
           <div id="pollEditLinks">${pollLinkFieldsHtml()}</div>
+          <label style="display:block;font-size:.85rem;font-weight:700;margin:12px 0 6px;">綁定每日行程地點</label>
+          <div id="pollEditBind">${pollBindingFieldsHtml()}</div>
+          <style>#pollEditBind select{box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff}</style>
           <div style="display:flex;gap:10px;margin-top:14px;">
             <button type="button" class="btn btn-teal" id="pollEditSave" style="flex:1;">儲存修改</button>
             <button type="button" class="btn btn-ghost" id="pollEditCancel">取消</button>
@@ -261,14 +264,22 @@ window.PAGES["poll"] = {
         form.style.display = "block";
         document.getElementById("pollEditTitle").value = poll.title;
         const getLinks = wirePollLinkFields(document.getElementById("pollEditLinks"), links);
+        const initialBinding = poll.dayNumber
+          ? { dayNumber: poll.dayNumber, placeName: poll.placeName || "", suggestionId: poll.suggestionId || null } : null;
+        let getBinding = () => initialBinding;
+        getActivityById(poll.activityId).then((act) => {
+          if (act) getBinding = wirePollBindingFields(document.getElementById("pollEditBind"), act, initialBinding);
+        }).catch(() => {});
         document.getElementById("pollEditCancel").onclick = () => { form.style.display = "none"; };
         document.getElementById("pollEditSave").onclick = async (ev) => {
           const title = document.getElementById("pollEditTitle").value.trim();
           const msg = document.getElementById("pollEditMsg");
           if (!title) { msg.textContent = "請輸入調查標題"; return; }
+          const binding = getBinding();
+          if (binding && !binding.placeName) { msg.textContent = "請等地點清單載入後選擇要綁定的地點"; return; }
           ev.target.disabled = true;
           try {
-            await updatePoll(pollId, title, getLinks());
+            await updatePoll(pollId, title, getLinks(), binding);
             await reload();
           } catch (e) {
             msg.textContent = "修改失敗：" + (e.message || e);
