@@ -469,6 +469,7 @@ window.PAGES["detail"] = {
         const refUserId = params.get("refId");
         const refDisplayName = params.get("refName");
         recordVisit(a.id, refUserId ? { refUserId, refDisplayName } : null);
+        recordShareTokenClick(); // 分享卡 token 點擊記錄（活動詳情綁 token）
 
         setupRefreshButton(document.getElementById("refreshBtn"), document.getElementById("cacheTimeLabel"), fetchedAt, async ()=>{
           const statusEl = document.getElementById("cacheStatusMsg");

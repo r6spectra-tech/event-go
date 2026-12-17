@@ -147,6 +147,7 @@ window.PAGES["list"] = {
               <a class="btn btn-ghost" href="admin/visit-log.html">閱讀記錄</a>
               <a class="btn btn-ghost" href="admin/managers.html">管理申請</a>
               <a class="btn btn-ghost" href="admin/cover-images.html">縮圖管理</a>
+              <a class="btn btn-ghost" href="admin/group-log.html">群組記錄</a>
             </div>
           `;
           fab.style.display = "flex";
@@ -168,6 +169,7 @@ window.PAGES["list"] = {
                     <a class="btn btn-ghost" href="admin/visit-log.html">閱讀記錄</a>
                     <a class="btn btn-ghost" href="admin/managers.html">管理申請</a>
               <a class="btn btn-ghost" href="admin/cover-images.html">縮圖管理</a>
+              <a class="btn btn-ghost" href="admin/group-log.html">群組記錄</a>
                   </div>
                 `;
                 fab.style.display = "flex";

@@ -11,3 +11,4 @@ node_modules/
 register-page.js
 cover-images-page.js
 pages/poll.js
+group-log-page.js

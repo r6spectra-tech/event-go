@@ -1,0 +1,103 @@
+/* 群組記錄頁（管理者）：bot 進過哪些群組、各群組看過哪些 userId、
+   webhook 事件與分享 token 點擊記錄。資料來自 GET /api/admin/group-log。
+   groupId/userId 只顯示尾碼遮罩。 */
+let currentProfile = null;
+const EVENT_LABEL = {
+  join: "bot 加入群組", leave: "bot 離開群組",
+  memberJoined: "成員加入", memberLeft: "成員離開", message: "群組發言",
+};
+const PURPOSE_LABEL = {
+  activity_detail: "活動詳情", poll: "查看調查名單", poll_manage: "調查管理",
+};
+const CONTEXT_LABEL = {
+  group: "群組", room: "多人聊天", utou: "一對一", external: "外部瀏覽器", none: "未知",
+};
+function escHtml(v) {
+  return String(v == null ? "" : v).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+async function load() {
+  const app = document.getElementById("app");
+  try {
+    const data = await fetchGroupLog();
+    render(data);
+  } catch (e) {
+    app.innerHTML = `<div class="empty">讀取失敗：${escHtml(e.message || e)}<br>
+      若是尚未啟用，請先在 D1 執行 import-group-log SQL，再把官方帳號拉進群組測試。</div>`;
+  }
+}
+function render(data) {
+  const app = document.getElementById("app");
+  const groupsHtml = data.groups.length ? data.groups.map((g) => `
+    <div class="panel">
+      <p class="panel-title">群組 ${escHtml(g.groupMasked)}
+        <span class="tag">${g.botPresent ? "bot 在群內" : "bot 已離群"}</span></p>
+      <p style="font-size:.85rem;color:#666;margin:0 0 8px;">
+        首次記錄 ${escHtml(g.firstSeenAt)}｜最後活動 ${escHtml(g.lastSeenAt)}
+        ${g.joinedAt ? `｜bot 加入 ${escHtml(g.joinedAt)}` : ""}
+        ${g.leftAt ? `｜bot 離開 ${escHtml(g.leftAt)}` : ""}
+        ${g.boundActivities.length
+          ? `<br>已綁定活動：${g.boundActivities.map((b) => escHtml(b.activityTitle || b.activityId)).join("、")}`
+          : "<br>尚未綁定活動（到調查清單頁管理區選此群組綁定）"}
+      </p>
+      ${g.members.length ? `<div>${g.members.map((m) => `
+        <div style="display:flex;gap:8px;align-items:baseline;padding:7px 0;border-top:1px solid rgba(23,35,61,.1);">
+          <div style="flex:1;min-width:0;">
+            <strong>${escHtml(m.displayName || "（名稱未查得）")}</strong>
+            <span style="color:#999;font-size:.8rem;">userId ${escHtml(m.userMasked)}</span>
+            <div style="font-size:.8rem;color:#777;">
+              首次 ${escHtml(m.firstSeenAt)}｜最後 ${escHtml(m.lastSeenAt)}｜發言 ${m.messageCount} 次｜來源 ${escHtml(m.source || "-")}
+              ${m.leftAt ? `｜已離群 ${escHtml(m.leftAt)}` : ""}
+            </div>
+          </div>
+        </div>`).join("")}</div>`
+        : `<p style="color:#999;font-size:.88rem;">還沒記錄到成員：在群組發一則訊息，或等成員加入/參加調查查核後會出現。</p>`}
+    </div>`).join("")
+    : `<div class="panel"><p class="panel-title">尚無群組記錄</p>
+       <p style="line-height:1.7;">先在 LINE Developers → Messaging API 開啟
+       <strong>Allow bot to join group chats</strong>，把官方帳號拉進活動群組，
+       再在群組發一則訊息，回來重新整理就會看到群組與發言者 userId 記錄。</p></div>`;
+  const eventsHtml = data.events.length ? data.events.map((e) => `
+    <div style="display:flex;gap:8px;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
+      <span style="flex:1;">${escHtml(EVENT_LABEL[e.type] || e.type)}｜群組 ${escHtml(e.groupMasked)}${e.userMasked ? `｜userId ${escHtml(e.userMasked)}` : ""}</span>
+      <span style="color:#999;">${escHtml(e.createdAt)}</span>
+    </div>`).join("") : `<p style="color:#999;">尚無事件</p>`;
+  const clicksHtml = data.clicks.length ? data.clicks.map((c) => `
+    <div style="display:flex;gap:8px;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
+      <span style="flex:1;">${escHtml(c.displayName || "（未留名）")}（${escHtml(c.userMasked)}）
+        點「${escHtml(PURPOSE_LABEL[c.purpose] || c.purpose)}」
+        ${c.activityTitle ? `｜${escHtml(c.activityTitle)}` : ""}｜從${escHtml(CONTEXT_LABEL[c.contextType] || c.contextType)}點開</span>
+      <span style="color:#999;">${escHtml(c.clickedAt)}</span>
+    </div>`).join("") : `<p style="color:#999;">尚無 token 點擊（分享活動/調查卡後，有人點開就會記錄）</p>`;
+  app.innerHTML = `
+    <div class="panel">
+      <p class="panel-title">操作</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <button class="btn btn-primary" id="reloadBtn">重新整理</button>
+        <button class="btn btn-ghost" id="refreshNamesBtn">補查成員顯示名稱</button>
+      </div>
+      <p id="opMsg" style="font-size:.85rem;color:#666;margin:8px 0 0;"></p>
+    </div>
+    ${groupsHtml}
+    <div class="panel"><p class="panel-title">最近群組事件</p>${eventsHtml}</div>
+    <div class="panel"><p class="panel-title">最近分享 token 點擊</p>${clicksHtml}</div>`;
+  document.getElementById("reloadBtn").addEventListener("click", load);
+  document.getElementById("refreshNamesBtn").addEventListener("click", async (ev) => {
+    ev.target.disabled = true;
+    const msg = document.getElementById("opMsg");
+    try {
+      const r = await refreshGroupLogNames();
+      msg.textContent = `已查 ${r.checked} 位，補上 ${r.updated} 位顯示名稱。`;
+      await load();
+    } catch (e) {
+      msg.textContent = "補查失敗：" + (e.message || e);
+      ev.target.disabled = false;
+    }
+  });
+}
+function renderContent(profile) {
+  currentProfile = profile;
+  document.getElementById("app").innerHTML = `<div class="loading">讀取群組記錄中…</div>`;
+  load();
+}
+guardManagerPage(document.getElementById("app"), renderContent);

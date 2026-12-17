@@ -78,8 +78,7 @@ window.PAGES["poll"] = {
     let profile = null;
     let data = null;
     let selectedQty = 1;
-    let groupBinding = null;  // 後端回的綁定狀態/身分（不含 bound groupId 本身）
-    let groupCtx = null;      // LIFF context：在群組開啟時 { type:"group", groupId }
+    let groupBinding = null;  // 後端回的綁定狀態/身分/已記錄群組清單（bot webhook 記錄）
     let leaderApps = null;    // 管理者看的待審車長申請
     let bindHandled = false;
     let applyDismissed = false;
@@ -101,7 +100,7 @@ window.PAGES["poll"] = {
         : `<span class="poll-seq${e.afterEnd ? " poll-seq-after" : ""}">${e.seq}</span>`;
       const note = e.noteNames ? `<span class="poll-note">（${escHtml(e.noteNames)}）</span>` : "";
       const creator = e.isCreator ? `<span class="poll-creator-badge">發起人</span>` : "";
-      const inGroup = e.inGroup ? `<span class="poll-group-badge">群組成員</span>` : "";
+      const inGroup = groupCheckBadgeHtml(e.groupCheck || (e.inGroup ? "member" : null));
       const rejoin = e.rejoinedFrom
         ? `<div class="poll-rejoin">${shortDate(e.rejoinedFrom)} 取消後再參加</div>` : "";
       const cancelBadge = cancelled
@@ -125,15 +124,20 @@ window.PAGES["poll"] = {
     function groupAreaHtml() {
       if (!groupBinding) return "";
       if (groupBinding.canManage) {
-        const statusText = groupBinding.state === "same"
-          ? "已綁定目前群組，從這個群組點 +1 的人會標記為群組成員。"
-          : groupBinding.bound
-            ? "這個活動已綁定群組，從綁定群組點 +1 的人會標記為群組成員。"
-            : "尚未綁定群組。在活動群組裡點分享卡「管理」即可綁定，之後從該群組點 +1 的人會標記為群組成員。";
-        const bindBtn = groupCtx && groupBinding.state !== "same"
-          ? `<button type="button" class="btn btn-teal" id="groupBindBtn">${groupBinding.bound ? "改綁到目前群組" : "綁定目前群組"}</button>` : "";
-        const unbindBtn = groupBinding.bound
-          ? `<button type="button" class="btn btn-ghost poll-danger" id="groupUnbindBtn">解除綁定</button>` : "";
+        const groups = groupBinding.groups || [];
+        const statusText = groupBinding.bound
+          ? `已綁定群組 ${escHtml(groupBinding.boundGroupMasked || "")}（${escHtml(groupBinding.boundAt || "")} 綁定）。參加調查/報名時後端會查核是否為該群組成員並標記。`
+          : "尚未綁定群組。先把官方帳號拉進活動群組（LINE Developers 開啟 Allow bot to join group chats），bot 進群後這裡會出現該群組可選綁定。";
+        const options = groups.map((g) =>
+          `<option value="${escHtml(g.groupId)}" ${g.isBoundHere ? "selected" : ""}>群組 ${escHtml(g.groupMasked)}｜${g.botPresent ? "bot 在群內" : "bot 已離群"}｜看過 ${g.memberSeen} 人｜最後活動 ${escHtml(g.lastSeenAt)}${g.boundActivityTitle && !g.isBoundHere ? `｜已綁「${escHtml(g.boundActivityTitle)}」` : ""}</option>`).join("");
+        const bindControls = groups.length
+          ? `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+              <select id="groupBindSelect" style="flex:1;min-width:200px;padding:10px;border:1.5px solid #ccc;border-radius:10px;font-size:.95rem;">${options}</select>
+              <button type="button" class="btn btn-teal" id="groupBindBtn">${groupBinding.bound ? "改綁所選群組" : "綁定所選群組"}</button>
+              ${groupBinding.bound ? `<button type="button" class="btn btn-ghost poll-danger" id="groupUnbindBtn">解除綁定</button>` : ""}
+            </div>`
+          : `<p class="poll-note">尚無已記錄的群組：把官方帳號拉進活動群組後，在群組發一則訊息，再回來重新整理。</p>
+             ${groupBinding.bound ? `<div class="poll-group-actions"><button type="button" class="btn btn-ghost poll-danger" id="groupUnbindBtn">解除綁定</button></div>` : ""}`;
         const apps = groupBinding.isManager && leaderApps && leaderApps.length
           ? `<p style="margin-top:14px;font-weight:800;">待審車長申請（${leaderApps.length}）</p>` +
             leaderApps.map((a) => `<div class="poll-app-row">
@@ -143,9 +147,10 @@ window.PAGES["poll"] = {
               <button type="button" class="btn btn-ghost poll-danger" data-app-decide="rejected" data-app-user="${escHtml(a.userId)}" data-app-name="${escHtml(a.displayName || "")}">拒絕</button>
             </div>`).join("")
           : "";
-        return `<div class="poll-group-area">
+        return `<div class="poll-group-area" id="pollGroupArea">
           <p><strong>群組綁定</strong>：${statusText}</p>
-          ${bindBtn || unbindBtn ? `<div class="poll-group-actions">${bindBtn}${unbindBtn}</div>` : ""}
+          ${bindControls}
+          ${groupBinding.isManager ? `<p style="margin-top:10px;"><a href="admin/group-log.html">查看群組記錄（bot 進群/發言者/token 點擊）</a></p>` : ""}
           ${apps}
         </div>`;
       }
@@ -220,10 +225,14 @@ window.PAGES["poll"] = {
         sharePoll(activity || { title: "" }, poll));
       const groupBindBtn = document.getElementById("groupBindBtn");
       if (groupBindBtn) groupBindBtn.addEventListener("click", () => {
+        const sel = document.getElementById("groupBindSelect");
+        const gid = sel && sel.value;
+        if (!gid) { alert("請先選擇要綁定的群組"); return; }
+        const label = sel.options[sel.selectedIndex].textContent;
         if (groupBinding.bound) {
-          if (confirm("這個活動已綁定另一個群組，確定要改綁到目前群組嗎？之後只有從目前群組點 +1 的人才會新標記為群組成員，已標記的保留。")) doBind(true);
-        } else if (confirm("把目前 LINE 群組綁定為這個活動的群組嗎？之後從這個群組點 +1 的人會標記為群組成員。")) {
-          doBind(false);
+          if (confirm(`這個活動已綁定群組 ${groupBinding.boundGroupMasked || ""}，確定改綁到所選群組嗎？\n${label}`)) doBind(gid, true);
+        } else if (confirm(`把所選群組綁定為這個活動的群組嗎？之後參加調查/報名會查核是否為該群組成員。\n${label}`)) {
+          doBind(gid, false);
         }
       });
       const groupUnbindBtn = document.getElementById("groupUnbindBtn");
@@ -301,14 +310,13 @@ window.PAGES["poll"] = {
     async function refreshGroupBinding(handleBind) {
       const actId = activityIdOf();
       if (!actId) return;
-      groupCtx = await getLiffGroupContext();
       try {
-        groupBinding = await fetchGroupBinding(actId, groupCtx && groupCtx.groupId);
+        groupBinding = await fetchGroupBinding(actId);
       } catch (e) {
         if (e.status === 503 && e.data) {
           // SQL 未跑：仍依後端回的身分顯示申請提示/管理區，實際操作時後端回 503 文案
           groupBinding = {
-            bound: false, state: "unbound", schemaMissing: true,
+            bound: false, state: "unbound", schemaMissing: true, groups: [],
             isManager: Boolean(e.data.isManager), isLeader: Boolean(e.data.isLeader),
             canManage: Boolean(e.data.canManage),
             myApplicationStatus: e.data.myApplicationStatus || null,
@@ -316,7 +324,7 @@ window.PAGES["poll"] = {
           render();
           if (handleBind && bindIntent && groupBinding.canManage && !bindHandled) {
             bindHandled = true;
-            alert("群組綁定功能尚未啟用，請管理者先在 D1 執行 import-group-bind SQL。");
+            alert("群組記錄功能尚未啟用，請管理者先在 D1 執行 import-group-log SQL。");
           }
         }
         return;
@@ -333,29 +341,27 @@ window.PAGES["poll"] = {
 
     function handleBindIntent() {
       if (!groupBinding || !groupBinding.canManage) return; // 非管理成員：申請提示已顯示在頁面上
-      if (!groupCtx) {
-        alert("請在活動的 LINE 群組裡點分享卡的「管理」，才能綁定該群組。");
-        return;
-      }
-      if (groupBinding.state === "same") {
-        alert("這個活動已綁定目前群組。從這個群組點 +1 的人會標記為群組成員。");
-      } else if (groupBinding.state === "other") {
-        if (confirm("這個活動已綁定另一個群組，確定要改綁到目前群組嗎？之後只有從目前群組點 +1 的人才會新標記為群組成員，已標記的保留。")) doBind(true);
-      } else if (confirm("把目前 LINE 群組綁定為這個活動的群組嗎？之後從這個群組點 +1 的人會標記為群組成員。")) {
-        doBind(false);
+      const area = document.getElementById("pollGroupArea");
+      if (area) area.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (groupBinding.bound) {
+        alert(`這個活動已綁定群組 ${groupBinding.boundGroupMasked || ""}。參加調查/報名時會查核是否為該群組成員。`);
+      } else if ((groupBinding.groups || []).length) {
+        alert("請在下方「群組綁定」區選擇 bot 已加入的活動群組，再按綁定。");
+      } else {
+        alert("尚無已記錄的群組。請先在 LINE Developers 開啟 Allow bot to join group chats，把官方帳號拉進活動群組並在群組發一則訊息，再回來綁定。");
       }
     }
 
-    async function doBind(confirmReplace) {
+    async function doBind(groupId, confirmReplace) {
       const actId = activityIdOf();
-      if (!actId || !groupCtx) return;
+      if (!actId || !groupId) return;
       try {
-        await bindActivityGroup(actId, groupCtx.groupId, confirmReplace);
-        alert("已綁定目前群組。從這個群組點 +1 的人會標記為群組成員。");
+        await bindActivityGroup(actId, groupId, confirmReplace);
+        alert("已綁定所選群組。參加調查/報名時會查核是否為該群組成員。");
         await refreshGroupBinding(false);
       } catch (e) {
-        if (e.status === 409 && e.data && e.data.state === "other" && !confirmReplace) {
-          if (confirm("這個活動已綁定另一個群組，確定要改綁到目前群組嗎？")) doBind(true);
+        if (e.status === 409 && !confirmReplace) {
+          if (confirm("這個活動已綁定另一個群組，確定要改綁到所選群組嗎？")) doBind(groupId, true);
           return;
         }
         alert("綁定失敗：" + (e.message || e));
@@ -365,7 +371,7 @@ window.PAGES["poll"] = {
     async function onUnbind() {
       const actId = activityIdOf();
       if (!actId) return;
-      if (!confirm("確定解除群組綁定嗎？已標記的群組成員標籤會保留，之後從原群組點 +1 不再新標記。")) return;
+      if (!confirm("確定解除群組綁定嗎？已查核的標籤會保留，之後參加不再查核群組成員。")) return;
       try {
         await unbindActivityGroup(actId);
         alert("已解除群組綁定。");
@@ -383,7 +389,7 @@ window.PAGES["poll"] = {
         await applyLeader(actId, profile && profile.displayName);
         groupBinding.myApplicationStatus = "pending";
         render();
-        alert("已送出車長申請，待管理者審核。核准後再到活動群組點「管理」綁定群組。");
+        alert("已送出車長申請，待管理者審核。核准後就能選群組綁定。");
       } catch (e) {
         if (e.status === 409 && e.data && e.data.status === "pending") {
           groupBinding.myApplicationStatus = "pending";
@@ -491,7 +497,8 @@ window.PAGES["poll"] = {
       }
       try {
         await reload();
-        // 群組綁定狀態/車長申請提示；bind=1 且管理者/車長在群組開啟時跳綁定確認
+        recordShareTokenClick(); // 分享卡 token 點擊記錄
+        // 群組綁定狀態/車長申請提示；bind=1（管理按鈕）時引導選群組綁定
         refreshGroupBinding(true).catch(() => {});
       } catch (e) {
         document.getElementById("pollContent").innerHTML =

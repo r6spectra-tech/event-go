@@ -92,7 +92,7 @@ function paintRegistrationList(e) {
         e
           .map(
             (e) =>
-              `\n    <div class="waitlist-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">\n      <div>\n        <div class="name">${resolveDisplayName(e, regListNameMap)}${e.inGroup ? ` <span style="font-size:.68rem;font-weight:700;background:rgba(47,122,114,.14);color:#2F7A72;border:1px solid rgba(47,122,114,.45);border-radius:999px;padding:1px 7px;vertical-align:middle;">群組成員</span>` : ""}</div>\n        <div class="meta">報名時間：${e.joinedAt}</div>${e.delay ? `<div class="meta" style="color:#e08a00;">🚶 第 ${e.delay.roundNumber} 次報到｜${e.delay.busLabel} 車項次${e.delay.rosterNumber}｜${(delayTimeParts(e.delay) || {}).hhmm || ""} 回報晚到約 ${e.delay.delayMinutes} 分鐘</div>` : ""}\n      </div>${delayBadgeHtml(e.delay)}\n    </div>\n  `,
+              `\n    <div class="waitlist-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">\n      <div>\n        <div class="name">${resolveDisplayName(e, regListNameMap)}${groupCheckBadgeHtml(e.groupCheck || (e.inGroup ? "member" : null))}</div>\n        <div class="meta">報名時間：${e.joinedAt}</div>${e.delay ? `<div class="meta" style="color:#e08a00;">🚶 第 ${e.delay.roundNumber} 次報到｜${e.delay.busLabel} 車項次${e.delay.rosterNumber}｜${(delayTimeParts(e.delay) || {}).hhmm || ""} 回報晚到約 ${e.delay.delayMinutes} 分鐘</div>` : ""}\n      </div>${delayBadgeHtml(e.delay)}\n    </div>\n  `,
           )
           .join(""))
     : (t.innerHTML =
