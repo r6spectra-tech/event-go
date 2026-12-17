@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-63";
+const ASSETS_VERSION = "20261217-64";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -2232,11 +2232,16 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
       action: { type: "uri", label: "＋ 我也提建議", uri: dayUrl(a.id, dayNumber, tab, token, true) } },
   ] });
   const bubbles = [];
-  // 第1頁：漸層色卡（第N天行程／活動標題／日期疊在色卡上）＋當天時間表（超過 10 列截斷）
-  const shown = items.slice(0, 10);
-  const hasTime = shown.some((it) => it.time);
+  // 第1頁：漸層色卡（第N天行程／活動標題／日期疊在色卡上）＋當天時間表全列。
+  // Flex bubble 無硬性高度上限，限制是整則訊息 JSON 大小（LINE 約 50KB）；
+  // 僅極端情況（>30 列或組裝後 >45KB）才截斷並註明，一般行程全列。
+  let shownCount = Math.min(items.length, 30);
   const dateOnly = dayDateOnlyLabel(a, dayNumber);
-  bubbles.push({ type: "bubble", size: "mega",
+  const buildFirstBubble = () => {
+  const shown = items.slice(0, shownCount);
+  const hasTime = shown.some((it) => it.time);
+  const rowMargin = shown.length > 12 ? "sm" : "md";
+  return { type: "bubble", size: "mega",
     body: { type: "box", layout: "vertical", paddingAll: "none", contents: [
       { type: "box", layout: "vertical", spacing: "sm", paddingAll: "lg",
         background: { type: "linearGradient", angle: "45deg", startColor: accent, endColor: gradientEnd },
@@ -2246,7 +2251,7 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
           dateOnly ? { type: "text", text: `🗓️ ${dateOnly}`, size: "xs", color: "#FFFFFF" } : null,
         ].filter(Boolean) },
       { type: "box", layout: "vertical", spacing: "sm", paddingAll: "lg", contents: [
-        ...shown.map((it) => ({ type: "box", layout: "horizontal", spacing: "sm", margin: "md", contents: [
+        ...shown.map((it) => ({ type: "box", layout: "horizontal", spacing: "sm", margin: rowMargin, contents: [
           // 時間欄固定寬：沒寫時間的項目留空欄縮排，對齊有時間項目的文字起始位置
           ...(hasTime ? [{ type: "box", layout: "vertical", width: "52px", flex: 0, contents: [
             { type: "text", text: it.time || "・", size: "xs", color: it.time ? accent : "#CCCCCC", weight: "bold" }] }] : []),
@@ -2261,7 +2266,9 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
           ? { type: "text", text: `…還有 ${items.length - shown.length} 項，點開查看`, size: "xs", color: "#888888", margin: "md" } : null,
       ].filter(Boolean) },
     ] },
-    footer: footer(null) });
+    footer: footer(null) };
+  };
+  bubbles.push(buildFirstBubble());
   // 分類卡：只列有連結的項目（無連結不列），群友建議照常；
   // 兩者皆空的分類不產生卡片
   for (const cat of DAY_CATEGORIES) {
@@ -2289,7 +2296,13 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
       body: { type: "box", layout: "vertical", spacing: "sm", contents },
       footer: footer(cat.key) });
   }
-  return { type: "carousel", contents: bubbles.slice(0, 12) };
+  const carousel = { type: "carousel", contents: bubbles.slice(0, 12) };
+  // 整則 JSON 超過安全大小才逐步縮減第1頁列數（分類卡不動）
+  while (JSON.stringify(carousel).length > 45000 && shownCount > 10) {
+    shownCount -= 5;
+    carousel.contents[0] = buildFirstBubble();
+  }
+  return carousel;
 }
 async function shareDay(a, dayNumber) {
   const ok = await ensureLiff();
