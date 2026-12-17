@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-61";
+const ASSETS_VERSION = "20261217-62";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -891,8 +891,8 @@ function pollStatusLabel(status) { return POLL_STATUS_LABEL[status] || "調查�
 function pollLinkKind(url) {
   const u = String(url || "");
   if (/instagram\.com/i.test(u)) return { icon: "📷", label: "Instagram" };
-  if (/(^|\.)threads\.(com|net)(\/|$)/i.test(u.replace(/^https?:\/\//i, ""))) return { icon: "🧵", label: "Threads" };
-  if (/(^|\.)(facebook\.com|fb\.com|fb\.watch)(\/|$)/i.test(u.replace(/^https?:\/\//i, ""))) return { icon: "📘", label: "Facebook" };
+  if (/(^|\.)threads\.(com|net)(\/|$)/i.test(u.replace(/^https?:\/\//i, ""))) return { icon: "🧵", label: "脆" };
+  if (/(^|\.)(facebook\.com|fb\.com|fb\.watch)(\/|$)/i.test(u.replace(/^https?:\/\//i, ""))) return { icon: "📘", label: "FB" };
   if (/youtube\.com|youtu\.be/i.test(u)) return { icon: "▶️", label: "YouTube" };
   if (/maps\.app\.goo\.gl|google\.[^/]+\/maps|maps\.google\./i.test(u)) return { icon: "📍", label: "Google Map" };
   if (/maps\.apple\.com/i.test(u)) return { icon: "🗺️", label: "Apple Map" };
@@ -2179,7 +2179,7 @@ function linkChipLabels(links) {
     const k = pollLinkKind(u);
     const short = k.label === "Google Map" || k.label === "Apple Map" ? "Map"
       : k.label === "Instagram" ? "IG" : k.label === "YouTube" ? "YT"
-      : k.label === "Threads" ? "Threads" : k.label === "Facebook" ? "Facebook" : "官網";
+      : k.label === "脆" ? "脆" : k.label === "FB" ? "FB" : "官網";
     return { url: u, icon: k.icon, short };
   });
   const counts = {};
