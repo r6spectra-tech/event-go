@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-74";
+const ASSETS_VERSION = "20261217-75";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -503,16 +503,38 @@ async function recordShareTokenClick() {
     console.warn("分享 token 點擊記錄略過", e);
   }
 }
-// 群組成員查核標籤（後端 LINE API 查核結果）：member/nonmember/unknown
+// 群組成員查核標籤：群組成員/點卡綁定不顯示（常態），只標示非群組與未知，名單較乾淨
 function groupCheckBadgeHtml(check, source) {
   const base = "font-size:.68rem;font-weight:700;border-radius:999px;padding:1px 7px;margin-left:6px;vertical-align:middle;white-space:nowrap;";
-  const badges = [];
-  if (check === "member" || source === "group") badges.push(`<span style="${base}background:rgba(47,122,114,.14);color:#2F7A72;border:1px solid rgba(47,122,114,.45);">群組成員</span>`);
-  if (source === "token_click") badges.push(`<span style="${base}background:rgba(23,35,61,.08);color:#17233D;border:1px solid rgba(23,35,61,.35);">點卡綁定</span>`);
-  if (badges.length) return badges.join("");
+  if (check === "member" || source === "group" || source === "token_click") return "";
   if (check === "nonmember") return `<span style="${base}background:rgba(216,87,42,.10);color:#D8572A;border:1px solid rgba(216,87,42,.4);">非群組</span>`;
   if (check === "unknown") return `<span style="${base}background:#eee;color:#888;border:1px solid #ccc;">群組未知</span>`;
   return "";
+}
+
+// LINE 名稱過長截斷：寬字元（中日韓/emoji）算 2、半形算 1，上限寬度 12（約 6 個中文字），超過加 ...
+// 完整名稱放 title，長按/滑鼠停留可看；名單列不被長名稱撐版換行
+function shortNameHtml(name) {
+  const full = String(name == null ? "" : name);
+  const graphemes = (typeof Intl !== "undefined" && Intl.Segmenter)
+    ? [...new Intl.Segmenter("zh-Hant", { granularity: "grapheme" }).segment(full)].map((x) => x.segment)
+    : Array.from(full);
+  const widthOf = (g) => {
+    const cp = g.codePointAt(0) || 0;
+    return (cp >= 0x1100 && (cp <= 0x115F || cp === 0x2329 || cp === 0x232A ||
+      (cp >= 0x2E80 && cp <= 0xA4CF && cp !== 0x303F) ||
+      (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+      (cp >= 0xFE10 && cp <= 0xFE19) || (cp >= 0xFE30 && cp <= 0xFE6F) ||
+      (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+      (cp >= 0x1F300 && cp <= 0x1FAFF) || (cp >= 0x20000 && cp <= 0x3FFFD))) ? 2 : 1;
+  };
+  let width = 0, out = "";
+  for (const g of graphemes) {
+    const w = widthOf(g);
+    if (width + w > 12) return `<span title="${escHtml(full)}" style="white-space:nowrap;">${escHtml(out)}...</span>`;
+    width += w; out += g;
+  }
+  return escHtml(full);
 }
 
 // 成員來源標籤：group=bot 查核群組成員、token_click=點管理者分享卡綁定

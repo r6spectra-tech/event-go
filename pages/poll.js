@@ -109,7 +109,7 @@ window.PAGES["poll"] = {
         ? `<button type="button" class="poll-cancel-btn" id="pollCancelBtn">取消</button>` : "";
       return `<div class="poll-row${cancelled ? " poll-row-cancelled" : ""}">
         ${seqHtml}
-        <div class="poll-name">${escHtml(e.displayName || "（未留名）")}${creator}${inGroup}${note} <span class="poll-qty">+${e.qty}</span>${rejoin}</div>
+        <div class="poll-name">${shortNameHtml(e.displayName || "（未留名）")}${creator}${inGroup}${note} <span class="poll-qty">+${e.qty}</span>${rejoin}</div>
         ${cancelBadge}${cancelBtn}
       </div>`;
     }
@@ -147,12 +147,16 @@ window.PAGES["poll"] = {
               <button type="button" class="btn btn-ghost poll-danger" data-app-decide="rejected" data-app-user="${escHtml(a.userId)}" data-app-name="${escHtml(a.displayName || "")}">拒絕</button>
             </div>`).join("")
           : "";
-        return `<div class="poll-group-area" id="pollGroupArea">
-          <p><strong>群組綁定</strong>：${statusText}</p>
+        const summaryText = groupBinding.bound
+          ? `群組綁定：已綁定 ${escHtml(groupBinding.boundGroupName || groupBinding.boundGroupMasked || "")}${groupBinding.boundMemberCount != null ? `（${groupBinding.boundMemberCount} 人）` : ""}`
+          : "群組綁定：尚未綁定";
+        return `<details class="poll-group-area" id="pollGroupArea">
+          <summary style="cursor:pointer;font-weight:800;">${summaryText}</summary>
+          <p style="margin-top:10px;">${statusText}</p>
           ${bindControls}
           ${groupBinding.isManager ? `<p style="margin-top:10px;"><a href="admin/group-log.html">查看群組記錄（bot 進群/發言者/token 點擊）</a></p>` : ""}
           ${apps}
-        </div>`;
+        </details>`;
       }
       if (bindIntent && !applyDismissed) {
         if (groupBinding.myApplicationStatus === "pending") {
