@@ -190,10 +190,10 @@ async function logVisit(env, { activityId, userId, displayName, action, refUserI
 
 // ---------- LINE 推播（pushFlex 移植） ----------
 async function pushFlex(env, userId, bubble, altText) {
-  if (!env.LINE_CHANNEL_ACCESS_TOKEN) return { ok: false, skipped: true, error: "尚未設定 LINE_CHANNEL_ACCESS_TOKEN" };
+  if (!lineAccessToken(env)) return { ok: false, skipped: true, error: "尚未設定 LINE_CHANNEL_ACCESS_TOKEN" };
   const resp = await fetch("https://api.line.me/v2/bot/message/push", {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+    headers: { "content-type": "application/json", authorization: `Bearer ${lineAccessToken(env)}` },
     body: JSON.stringify({ to: userId, messages: [{ type: "flex", altText, contents: bubble }] }),
   });
   return { ok: resp.ok, status: resp.status };
@@ -239,10 +239,10 @@ async function getRoundRow(env, activityId, roundNumber) {
     .bind(activityId, Number(roundNumber)).first();
 }
 async function pushText(env, userId, text) {
-  if (!env.LINE_CHANNEL_ACCESS_TOKEN) return { ok:false, skipped:true };
+  if (!lineAccessToken(env)) return { ok:false, skipped:true };
   const resp = await fetch("https://api.line.me/v2/bot/message/push", {
     method:"POST",
-    headers:{ "content-type":"application/json", authorization:`Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+    headers:{ "content-type":"application/json", authorization:`Bearer ${lineAccessToken(env)}` },
     body: JSON.stringify({ to:userId, messages:[{type:"text",text}] }),
   });
   return { ok: resp.ok, status: resp.status };
@@ -362,7 +362,7 @@ async function replyLine(env, replyToken, messages) {
   const base = env.LINE_API_BASE_URL || "https://api.line.me"; // 本地測試 mock 用，正式不設
   const resp = await fetch(`${base}/v2/bot/message/reply`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+    headers: { "content-type": "application/json", authorization: `Bearer ${lineAccessToken(env)}` },
     body: JSON.stringify({ replyToken, messages }),
   });
   const detail = resp.ok ? "" : (await resp.text().catch(() => "")).slice(0, 300);
@@ -565,40 +565,109 @@ function maskTailId(v) {
   return t.length > 6 ? "…" + t.slice(-6) : t;
 }
 function lineApiBase(env) { return env.LINE_API_BASE_URL || "https://api.line.me"; }
+// 後台貼 token 常夾帶空白/換行，LINE 會回 401；一律 trim 後再用
+function lineAccessToken(env) { return s(env.LINE_CHANNEL_ACCESS_TOKEN).trim(); }
 
-// 查某 userId 是否在群組：200=成員（附顯示名稱）、404=非成員、其他=未知
-async function fetchGroupMemberProfile(env, groupId, userId) {
-  if (!env.LINE_CHANNEL_ACCESS_TOKEN) return { status: 0, displayName: "" };
+// 查某 userId 是否在群組：200=成員（附顯示名稱）、404=非成員、其他=未知。
+// 失敗原因（HTTP status + LINE message）一併回傳，頁面要顯示，不再吞掉。
+async function lineApiGet(env, path) {
+  const token = lineAccessToken(env);
+  if (!token) return { status: 0, data: null, error: "尚未設定 LINE_CHANNEL_ACCESS_TOKEN（Cloudflare runtime 變數）" };
   try {
-    const resp = await fetch(
-      `${lineApiBase(env)}/v2/bot/group/${encodeURIComponent(groupId)}/member/${encodeURIComponent(userId)}`,
-      { headers: { authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
-        signal: AbortSignal.timeout(5000) });
-    const data = resp.ok ? await resp.json().catch(() => ({})) : {};
-    return { status: resp.status, displayName: s(data.displayName) };
-  } catch { return { status: 0, displayName: "" }; }
+    const resp = await fetch(`${lineApiBase(env)}${path}`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(5000) });
+    const data = await resp.json().catch(() => null);
+    if (!resp.ok) {
+      const msg = data && (data.message || data.error) ? s(data.message || data.error) : "";
+      return { status: resp.status, data: null,
+        error: `LINE API ${resp.status}${msg ? "：" + msg : ""}` };
+    }
+    return { status: resp.status, data: data || {}, error: "" };
+  } catch (e) {
+    return { status: 0, data: null, error: "LINE API 連線失敗：" + String(e && e.message || e) };
+  }
+}
+async function fetchGroupMemberProfile(env, groupId, userId) {
+  const kind = groupId.startsWith("R") ? "room" : "group";
+  const r = await lineApiGet(env,
+    `/v2/bot/${kind}/${encodeURIComponent(groupId)}/member/${encodeURIComponent(userId)}`);
+  if (r.status === 200) return { status: 200, displayName: s(r.data.displayName), error: "" };
+  // fallback：一般 profile API（對方有加官方帳號好友時查得到名稱）
+  if (r.status !== 404) {
+    const p = await lineApiGet(env, `/v2/bot/profile/${encodeURIComponent(userId)}`);
+    if (p.status === 200 && s(p.data.displayName)) {
+      return { status: r.status, displayName: s(p.data.displayName), error: r.error, viaProfile: true };
+    }
+  }
+  return { status: r.status, displayName: "", error: r.error };
+}
+// 本地已知名稱 fallback：報名/候補/調查/點卡/成員記錄裡有留名的先補，不必打 API
+async function knownDisplayNames(env, userIds) {
+  const out = {};
+  const ids = [...new Set((userIds || []).filter(Boolean))];
+  if (!ids.length) return out;
+  const ph = ids.map(() => "?").join(",");
+  const queries = [
+    `SELECT user_id,display_name FROM registrations WHERE user_id IN (${ph}) AND display_name<>''`,
+    `SELECT user_id,display_name FROM waitlist WHERE user_id IN (${ph}) AND display_name<>''`,
+    `SELECT user_id,display_name FROM poll_entries WHERE user_id IN (${ph}) AND display_name<>''`,
+    `SELECT user_id,display_name FROM share_token_clicks WHERE user_id IN (${ph}) AND display_name<>''`,
+    `SELECT user_id,display_name FROM activity_members WHERE user_id IN (${ph}) AND display_name<>''`,
+    `SELECT user_id,display_name FROM visits WHERE user_id IN (${ph}) AND display_name<>''`,
+  ];
+  for (const q of queries) {
+    try {
+      const { results } = await env.DB.prepare(q).bind(...ids).all();
+      for (const r of results) if (!out[r.user_id] && s(r.display_name)) out[r.user_id] = s(r.display_name);
+    } catch { /* 表未建就略過 */ }
+  }
+  return out;
+}
+// 補查還沒有顯示名稱的已見成員：先本地已知名稱，再逐人打 LINE API（含 profile fallback）。
+// 回傳 updated 與失敗原因彙總，頁面顯示給管理者看。
+async function backfillGroupMemberNames(env, limit = 50) {
+  const rows = (await env.DB.prepare(
+    "SELECT group_id,user_id FROM group_members_seen WHERE display_name IS NULL OR display_name='' LIMIT ?"
+  ).bind(limit).all()).results;
+  let updated = 0, fromLocal = 0;
+  const failures = {};
+  const known = await knownDisplayNames(env, rows.map((r) => r.user_id));
+  for (const r of rows) {
+    if (known[r.user_id]) {
+      await recordGroupSeen(env, r.group_id, r.user_id,
+        { displayName: known[r.user_id], source: "check" });
+      updated++; fromLocal++;
+      continue;
+    }
+    const prof = await fetchGroupMemberProfile(env, r.group_id, r.user_id);
+    if (prof.displayName) {
+      await recordGroupSeen(env, r.group_id, r.user_id,
+        { displayName: prof.displayName, source: "check" });
+      updated++;
+    } else {
+      const key = prof.error || `LINE API ${prof.status}`;
+      failures[key] = (failures[key] || 0) + 1;
+    }
+  }
+  return { checked: rows.length, updated, fromLocal,
+    failures: Object.entries(failures).map(([error, count]) => ({ error, count })) };
 }
 
 // 群組名稱/頭像/人數：GET summary + members/count（room 用 /room/ 路徑）。
-// 任一成功就算 ok；全失敗回 null，呼叫端顯示快取舊值或未知，不擋頁面。
+// 失敗原因一併回傳（error），頁面顯示，不再只顯示「未知」。
 async function fetchGroupSummary(env, groupId) {
-  if (!env.LINE_CHANNEL_ACCESS_TOKEN) return null;
   const kind = groupId.startsWith("R") ? "room" : "group";
-  const headers = { authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` };
-  const get = async (suffix) => {
-    try {
-      const resp = await fetch(
-        `${lineApiBase(env)}/v2/bot/${kind}/${encodeURIComponent(groupId)}${suffix}`,
-        { headers, signal: AbortSignal.timeout(5000) }); // 逾時就降級顯示快取，不拖住群組記錄頁
-      return resp.ok ? await resp.json().catch(() => null) : null;
-    } catch { return null; }
-  };
-  const [summary, count] = await Promise.all([get("/summary"), get("/members/count")]);
-  if (!summary && !count) return null;
+  const [summary, count] = await Promise.all([
+    lineApiGet(env, `/v2/bot/${kind}/${encodeURIComponent(groupId)}/summary`),
+    lineApiGet(env, `/v2/bot/${kind}/${encodeURIComponent(groupId)}/members/count`),
+  ]);
+  const errors = [summary.error, count.error].filter(Boolean);
   return {
-    groupName: summary ? s(summary.groupName) : "",
-    pictureUrl: summary ? s(summary.pictureUrl) : "",
-    memberCount: count && Number.isFinite(Number(count.count)) ? Number(count.count) : null,
+    groupName: summary.data ? s(summary.data.groupName) : "",
+    pictureUrl: summary.data ? s(summary.data.pictureUrl) : "",
+    memberCount: count.data && Number.isFinite(Number(count.data.count)) ? Number(count.data.count) : null,
+    error: [...new Set(errors)].join("；"),
   };
 }
 
@@ -612,7 +681,8 @@ async function refreshGroupChatSummaries(env, chats, { force = false } = {}) {
     const cachedAt = g.summary_updated_at ? Date.parse(g.summary_updated_at) : NaN;
     if (!force && Number.isFinite(cachedAt) && cachedAt > staleBefore) return;
     const fresh = await fetchGroupSummary(env, g.group_id);
-    if (!fresh) return;
+    g.summary_error = fresh.error || "";
+    if (!fresh.groupName && !fresh.pictureUrl && fresh.memberCount == null) return;
     if (fresh.groupName) g.group_name = fresh.groupName;
     if (fresh.pictureUrl) g.picture_url = fresh.pictureUrl;
     if (fresh.memberCount != null) g.member_count = fresh.memberCount;
@@ -2102,6 +2172,33 @@ export default {
                WHERE t.purpose LIKE 'manager_share%'
                ORDER BY t.created_at DESC LIMIT 100`).all()).results;
           } catch (e) { if (!groupLogSchemaMissing(e)) throw e; }
+          // 名稱補齊：本地已知名稱（報名/點卡等留名）先補；按重新整理（refresh=1）
+          // 再逐人打 LINE API 重試，失敗原因回傳頁面顯示。
+          let nameBackfill = null;
+          const missingNames = seen.filter((m) => !s(m.display_name));
+          if (missingNames.length) {
+            const known = await knownDisplayNames(env, missingNames.map((m) => m.user_id));
+            for (const m of missingNames) {
+              if (known[m.user_id]) {
+                m.display_name = known[m.user_id];
+                await recordGroupSeen(env, m.group_id, m.user_id,
+                  { displayName: known[m.user_id], source: s(m.source) || "check" }).catch(() => {});
+              }
+            }
+            if (url.searchParams.get("refresh") === "1") {
+              nameBackfill = await backfillGroupMemberNames(env, 50).catch((e) =>
+                ({ checked: 0, updated: 0, fromLocal: 0,
+                   failures: [{ error: String(e && e.message || e), count: 1 }] }));
+              const fresh = (await env.DB.prepare(
+                "SELECT group_id,user_id,display_name FROM group_members_seen").all()).results;
+              const freshMap = {};
+              for (const r of fresh) freshMap[r.group_id + "|" + r.user_id] = s(r.display_name);
+              for (const m of seen) {
+                const n = freshMap[m.group_id + "|" + m.user_id];
+                if (n) m.display_name = n;
+              }
+            }
+          }
           const seenByGroup = {};
           for (const m of seen) (seenByGroup[m.group_id] ||= []).push({
             userMasked: maskTailId(m.user_id), displayName: s(m.display_name),
@@ -2156,6 +2253,8 @@ export default {
               .localeCompare(String(a.lastClickedAtRaw || a.createdAtRaw)))
             .map(({ createdAtRaw, lastClickedAtRaw, ...g }) => g);
           return json({
+            lineTokenSet: Boolean(lineAccessToken(env)),
+            nameBackfill,
             groups: chats.map((g) => {
               const counts = countsByGroup[g.group_id] || { seenTotal: 0, seenInGroup: 0 };
               const memberCount = g.member_count == null ? null : Number(g.member_count);
@@ -2164,6 +2263,7 @@ export default {
                 groupMasked: maskTailId(g.group_id), botPresent: Number(g.bot_present) === 1,
                 groupName: s(g.group_name), pictureUrl: s(g.picture_url),
                 memberCount, summaryUpdatedAt: formatTaipei(g.summary_updated_at),
+                summaryError: s(g.summary_error),
                 seenTotal: counts.seenTotal, seenInGroup: counts.seenInGroup,
                 seenLeft: counts.seenTotal - counts.seenInGroup,
                 missingCount: memberCount == null ? null
@@ -2212,26 +2312,15 @@ export default {
         }
       }
       if (method === "POST" && path === "/api/admin/group-log/refresh-names") {
-        // 補查還沒有顯示名稱的已見成員（逐人打 LINE API，上限 50）
-        let rows;
+        // 補查還沒有顯示名稱的已見成員：本地已知名稱先補，再逐人打 LINE API
+        // （含 profile fallback），失敗原因彙總回傳，不再吞掉。
         try {
-          rows = (await env.DB.prepare(
-            "SELECT group_id,user_id FROM group_members_seen WHERE display_name IS NULL OR display_name='' LIMIT 50"
-          ).all()).results;
+          const r = await backfillGroupMemberNames(env, 50);
+          return json({ ok: true, ...r });
         } catch (err) {
           if (groupLogSchemaMissing(err)) throw new ApiError(503, GROUP_LOG_503);
           throw err;
         }
-        let updated = 0;
-        for (const r of rows) {
-          const prof = await fetchGroupMemberProfile(env, r.group_id, r.user_id);
-          if (prof.status === 200 && prof.displayName) {
-            await recordGroupSeen(env, r.group_id, r.user_id,
-              { displayName: prof.displayName, source: "check" });
-            updated++;
-          }
-        }
-        return json({ ok: true, checked: rows.length, updated });
       }
 
 
