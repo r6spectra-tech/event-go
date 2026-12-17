@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-84";
+const ASSETS_VERSION = "20261217-85";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -283,7 +283,12 @@ function normalizeActivity(raw) {
     joined,
     baselineJoined,
     registeredCount,
-    isFull: capacity > 0 && joined >= capacity,
+    // 占用車位含群組搭車推估；isFull 已含自動關/手動強制開放（後端判定）
+    occupiedCount: Number(raw.occupiedCount ?? joined) || 0,
+    groupEstimate: raw.groupEstimate == null ? null : Number(raw.groupEstimate),
+    registrationState: raw.registrationState || "open",
+    isFull: raw.full !== undefined ? Boolean(raw.full)
+      : (capacity > 0 && joined >= capacity),
     waitlistOpen: raw.waitlistOpen !== false,
     notes: raw.notes || "",
     // 新格式：days=幾天，itineraryDays=每天的結構化行程（已逐行解析好文字/連結）
@@ -978,6 +983,27 @@ async function bindActivityGroup(activityId, groupId, confirmReplace) {
 async function unbindActivityGroup(activityId) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/group-binding`,
     { method: "DELETE", auth: true, body: {} });
+}
+// 群組人數設定 v2：bot 數（群組）/未列名不搭車+手動覆寫（活動）/不搭車名單
+async function updateGroupBotCount(groupId, botCount) {
+  return cfApi("/api/admin/group-count/group",
+    { method: "PUT", auth: true, body: { groupId, botCount } });
+}
+async function updateActivityCountSettings(activityId, patch) {
+  return cfApi("/api/admin/group-count/activity",
+    { method: "PUT", auth: true, body: { activityId, ...patch } });
+}
+async function addNoBusMember(activityId, displayName) {
+  return cfApi("/api/admin/group-count/no-bus",
+    { method: "POST", auth: true, body: { activityId, displayName } });
+}
+async function removeNoBusMember(id) {
+  return cfApi(`/api/admin/group-count/no-bus/${encodeURIComponent(id)}`,
+    { method: "DELETE", auth: true, body: {} });
+}
+async function confirmNoBusMember(id, userId) {
+  return cfApi(`/api/admin/group-count/no-bus/${encodeURIComponent(id)}/confirm`,
+    { method: "POST", auth: true, body: { userId } });
 }
 // 車長申請：非管理成員點「管理」可申請；管理者審核待審清單
 async function applyLeader(activityId, displayName) {

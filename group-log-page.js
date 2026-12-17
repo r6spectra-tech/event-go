@@ -66,10 +66,130 @@ function bindEventsPager(data) {
     eventPage += delta;
     document.getElementById("eventsList").innerHTML = eventsPageHtml(data);
     bindEventsPager(data);
+  app.querySelectorAll("[data-step]").forEach((btn) => btn.addEventListener("click", async () => {
+    const [kind, key, delta] = btn.dataset.step.split("|");
+    btn.disabled = true;
+    try {
+      const g = (data.groups || []).find((x) => x.groupId === key);
+      const b = (data.groups || []).flatMap((x) => x.boundActivities || [])
+        .find((x) => x.activityId === key);
+      if (kind === "bot") await updateGroupBotCount(key, Math.max(0, (g.botCount ?? 2) + Number(delta)));
+      else await updateActivityCountSettings(key,
+        { unlistedNoBus: Math.max(0, (b.unlistedNoBus || 0) + Number(delta)) });
+      await load();
+    } catch (e) { alert("設定失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
+  app.querySelectorAll("[data-nobus-add]").forEach((btn) => btn.addEventListener("click", async () => {
+    const input = document.getElementById("noBusInput-" + btn.dataset.nobusAdd);
+    const name = input && input.value.trim();
+    if (!name) { alert("請輸入 LINE 名稱"); return; }
+    btn.disabled = true;
+    try {
+      const r = await addNoBusMember(btn.dataset.nobusAdd, name);
+      alert(r.status === "matched" ? `「${name}」已配對到已取得 ID`
+        : r.status === "ambiguous" ? `「${name}」同名多人，請在名單列按確認`
+        : `「${name}」已加入，之後在群組發言會自動配對`);
+      await load();
+    } catch (e) { alert("新增失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
+  app.querySelectorAll("[data-nobus-remove]").forEach((btn) => btn.addEventListener("click", async () => {
+    if (!confirm("從不搭車名單移除這位？移除後他會被計入搭車推估。")) return;
+    btn.disabled = true;
+    try { await removeNoBusMember(btn.dataset.nobusRemove); await load(); }
+    catch (e) { alert("移除失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
+  app.querySelectorAll("[data-nobus-confirm]").forEach((btn) => btn.addEventListener("click", async () => {
+    const [id, userId] = btn.dataset.nobusConfirm.split("|");
+    btn.disabled = true;
+    try { await confirmNoBusMember(id, userId); await load(); }
+    catch (e) { alert("確認失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
+  app.querySelectorAll("[data-override]").forEach((btn) => btn.addEventListener("click", async () => {
+    const [activityId, override] = btn.dataset.override.split("|");
+    const msg = override === "force_open"
+      ? "手動強制開放報名？推估達名額也不會自動關閉，直到你恢復自動判斷。"
+      : "恢復自動判斷？占用車位達名額時會自動關閉報名轉候補。";
+    if (!confirm(msg)) return;
+    btn.disabled = true;
+    try { await updateActivityCountSettings(activityId, { registrationOverride: override }); await load(); }
+    catch (e) { alert("設定失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
   };
   if (prev) prev.addEventListener("click", () => go(-1));
   if (next) next.addEventListener("click", () => go(1));
 }
+
+const SEAT_STATE_LABEL = {
+  open: "報名開放中（自動判斷）", auto_full: "已自動關閉報名（轉候補）",
+  manual_open: "手動強制開放中", full: "網頁已報名額滿",
+};
+const NO_BUS_STATUS_LABEL = { matched: "已配對", pending: "待發言", ambiguous: "同名待確認" };
+function stepperHtml(kind, key, value) {
+  return `<span style="display:inline-flex;gap:6px;align-items:center;">
+    <button class="btn btn-ghost" data-step="${kind}|${escHtml(key)}|-1" style="padding:4px 14px;">−</button>
+    <strong style="min-width:2em;text-align:center;">${value}</strong>
+    <button class="btn btn-ghost" data-step="${kind}|${escHtml(key)}|1" style="padding:4px 14px;">＋</button></span>`;
+}
+function countSettingsHtml(g, schemaReady) {
+  if (!schemaReady) return `<div style="border-top:1px solid rgba(23,35,61,.1);padding-top:10px;margin-top:4px;">
+    <p class="panel-title" style="font-size:1rem;">人數設定</p>
+    <p style="font-size:.88rem;color:#D8572A;">資料表尚未建立，請先在 D1 執行 import-group-count SQL，之後這裡可設定 bot 數與不搭車名單；未跑前報名維持舊判斷。</p></div>`;
+  const acts = (g.boundActivities || []).map((b) => {
+    const seat = b.seat || {};
+    const state = seat.state || "open";
+    const noBusRows = (b.noBus || []).length ? b.noBus.map((nb) => `
+      <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.9rem;flex-wrap:wrap;">
+        <span style="flex:1;">${escHtml(nb.displayName)}
+          <span class="tag">${escHtml(NO_BUS_STATUS_LABEL[nb.status] || nb.status)}</span>
+          ${nb.userMasked ? `<span style="color:#999;font-size:.8rem;">userId ${escHtml(nb.userMasked)}</span>` : ""}</span>
+        ${(nb.candidates || []).length > 1 ? nb.candidates.map((c) =>
+          `<button class="btn btn-ghost" data-nobus-confirm="${nb.id}|${escHtml(c.userId)}" style="padding:3px 10px;font-size:.8rem;">確認 ${escHtml(c.userMasked)}</button>`).join("") : ""}
+        <button class="btn btn-ghost" data-nobus-remove="${nb.id}" style="padding:3px 10px;font-size:.8rem;">✕</button>
+      </div>`).join("") : `<p style="color:#999;font-size:.88rem;margin:6px 0;">尚無不搭車名單</p>`;
+    const seatRows = seat.estimate == null
+      ? `<p style="font-size:.88rem;color:#999;">群組總數未知，搭車推估未套用，報名以網頁已報名判斷。</p>`
+      : `<div style="font-size:.92rem;line-height:1.9;">
+          群組總數 <strong>${seat.groupRawCount}</strong> 人 − bot ${seat.botCount}
+          − 不搭車合計 ${seat.noBusTotal}（名單 ${seat.noBusListCount}＋未列名 ${b.unlistedNoBus}）
+          ＝ 群組搭車推估 <strong>${seat.estimate}</strong> 人<br>
+          遊覽車名額 ${b.capacity || "不限"}｜網頁已報名 ${b.webJoined}
+          ｜占用車位（取較大）<strong>${seat.occupied}</strong>${seat.remaining != null ? `｜剩餘車位 ${seat.remaining}` : ""}
+        </div>`;
+    return `<div style="border-top:1px solid rgba(23,35,61,.1);padding-top:10px;margin-top:10px;">
+      <p style="font-weight:800;margin:0 0 6px;">${escHtml(b.activityTitle || b.activityId)}・不搭車與報名狀態</p>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:.92rem;">
+        <span>未列名不搭車 <span style="color:#999;font-size:.8rem;">（只填名單外的人）</span></span>
+        ${stepperHtml("unlisted", b.activityId, b.unlistedNoBus)}
+      </div>
+      <p style="font-weight:700;margin:12px 0 4px;font-size:.92rem;">不搭車名單（本活動）</p>
+      <p style="color:#999;font-size:.82rem;margin:0 0 6px;">新增先比對已取得 ID，沒配到等群組發言自動配對；同名多人待確認。</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <input id="noBusInput-${escHtml(b.activityId)}" placeholder="輸入 LINE 名稱…"
+          style="flex:1;min-width:160px;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;">
+        <button class="btn btn-primary" data-nobus-add="${escHtml(b.activityId)}">＋ 新增</button>
+      </div>
+      ${noBusRows}
+      <p style="background:rgba(47,122,114,.12);border-radius:8px;padding:6px 10px;font-size:.88rem;">
+        不搭車合計 ＝ 名單 ${(b.noBus || []).length} ＋ 未列名 ${b.unlistedNoBus} ＝ ${seat.noBusTotal ?? (b.noBus || []).length + b.unlistedNoBus} 人</p>
+      ${seatRows}
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+        <span class="tag" style="${state === "auto_full" || state === "full" ? "background:#D8572A;color:#fff;" : ""}">${escHtml(SEAT_STATE_LABEL[state] || state)}</span>
+        ${b.override === "force_open"
+          ? `<button class="btn btn-ghost" data-override="${escHtml(b.activityId)}|auto">恢復自動判斷</button>`
+          : `<button class="btn btn-ghost" data-override="${escHtml(b.activityId)}|force_open">手動強制開放報名</button>`}
+      </div>
+    </div>`;
+  }).join("");
+  return `<div style="border-top:1px solid rgba(23,35,61,.1);padding-top:10px;margin-top:4px;">
+    <p class="panel-title" style="font-size:1rem;">人數設定</p>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:.92rem;">
+      <span>bot 數 <span style="color:#999;font-size:.8rem;">（群組層級，換活動沿用）</span></span>
+      ${stepperHtml("bot", g.groupId, g.botCount ?? 2)}
+    </div>
+    ${acts || `<p style="color:#999;font-size:.88rem;">綁定活動後，這裡可設定不搭車名單與報名開關。</p>`}
+  </div>`;
+}
+
 function render(data) {
   const app = document.getElementById("app");
   const groupsHtml = data.groups.length ? data.groups.map((g, gi) => `
@@ -80,7 +200,7 @@ function render(data) {
         <span class="tag">${g.botPresent ? "bot 在群內" : "bot 已離群"}</span></p>
       <p style="font-size:.95rem;margin:0 0 6px;">
         ${g.memberCount != null
-          ? `群組真人 <strong>${g.memberCount}</strong> 人（已扣 2 個 bot）｜已取得 ID <strong>${g.obtainedCount ?? g.seenInGroup}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
+          ? `群組真人 <strong>${g.memberCount}</strong> 人（已扣 ${g.botCount ?? 2} 個 bot）｜已取得 ID <strong>${g.obtainedCount ?? g.seenInGroup}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
               g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}${
               g.missingCount != null ? `｜還差 <strong>${g.missingCount}</strong> 人未取得` : ""}`
           : `群組人數未知${g.summaryError ? `（${escHtml(g.summaryError)}）` : "（bot 離群或查詢失敗）"}｜已取得 ID <strong>${g.obtainedCount ?? g.seenInGroup}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
@@ -112,6 +232,7 @@ function render(data) {
         </select>
         <button class="btn btn-primary" data-bind-group="${escHtml(g.groupId)}" data-bind-sel="bindSel-${gi}">綁定活動</button>
       </div>
+      ${countSettingsHtml(g, data.countSchemaReady)}
       ${g.members.length ? `<div>${g.members.map((m) => `
         <div style="display:flex;gap:8px;align-items:baseline;padding:7px 0;border-top:1px solid rgba(23,35,61,.1);">
           <div style="flex:1;min-width:0;">

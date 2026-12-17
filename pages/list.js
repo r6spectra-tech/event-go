@@ -6,7 +6,7 @@ window.PAGES = window.PAGES || {};
 window.PAGES["list"] = {
   title: "旅行揪團・活動列表",
   style: ".skl{border-radius:14px;background:linear-gradient(100deg,#e8e4d8 40%,#f4f0e4 50%,#e8e4d8 60%);background-size:200% 100%;animation:skl 1.2s infinite}@keyframes skl{to{background-position:-200% 0}}.skl-card{height:220px}",
-  html: "<div class=\"topbar\">\n  <div>\n    <span class=\"eyebrow\">Boarding List</span>\n    <h1 id=\"appTitle\" class=\"clickable-title\">旅行揪團活動 <span class=\"share-hint\">📤</span></h1>\n  </div>\n  <div id=\"managerArea\"></div>\n</div>\n\n<div class=\"sort-bar\">\n  <label for=\"sortSelect\">排序：</label>\n  <select id=\"sortSelect\">\n    <option value=\"date\">依活動日期排序（預設）</option>\n    <option value=\"notFull\">尚未滿人優先</option>\n    <option value=\"waitlistOpen\">額滿但開放候補優先</option>\n  </select>\n</div>\n\n<div class=\"cache-bar\">\n  <span id=\"cacheTimeLabel\">頁面更新時間：尚未讀取</span>\n  <span id=\"cacheStatusMsg\" class=\"cache-status-msg\"></span>\n  <button class=\"btn btn-ghost\" id=\"refreshBtn\">更新</button>\n</div>\n\n<div id=\"grid\" class=\"grid\" aria-busy=\"true\">\n  <div class=\"skl skl-card\"></div><div class=\"skl skl-card\"></div><div class=\"skl skl-card\"></div>\n</div>\n\n<div id=\"shareBar\" style=\"display:none;position:fixed;left:0;right:0;bottom:0;z-index:30;align-items:center;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:#17233D;color:#F6F1E4;box-shadow:0 -6px 20px rgba(23,35,61,.25);font-size:.85rem\">已選 <span id=\"selCount\">0</span>/<span id=\"selMax\">5</span><span id=\"shareHint\"></span><button class=\"btn-teal\" id=\"shareSelectedBtn\" disabled style=\"margin-left:auto\">分享已選活動（0）</button></div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
+  html: "<div id=\"managerArea\" style=\"display:flex;justify-content:flex-end;padding:10px 16px 0\"></div>\n\n<div class=\"sort-bar\">\n  <label for=\"sortSelect\">排序：</label>\n  <select id=\"sortSelect\">\n    <option value=\"date\">依活動日期排序（預設）</option>\n    <option value=\"notFull\">尚未滿人優先</option>\n    <option value=\"waitlistOpen\">額滿但開放候補優先</option>\n  </select>\n</div>\n\n<div id=\"grid\" class=\"grid\" aria-busy=\"true\">\n  <div class=\"skl skl-card\"></div><div class=\"skl skl-card\"></div><div class=\"skl skl-card\"></div>\n</div>\n\n<div id=\"shareBar\" style=\"display:none;position:fixed;left:0;right:0;bottom:0;z-index:30;align-items:center;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:#17233D;color:#F6F1E4;box-shadow:0 -6px 20px rgba(23,35,61,.25);font-size:.85rem\">已選 <span id=\"selCount\">0</span>/<span id=\"selMax\">5</span><span id=\"shareHint\"></span><button class=\"btn-teal\" id=\"shareSelectedBtn\" disabled style=\"margin-left:auto\">分享已選活動（0）</button></div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
   mount: function (root, document) {
     const selected = new Map(); // id -> activity
     let allActivities = [];
@@ -48,9 +48,10 @@ window.PAGES["list"] = {
       if(Number(a.capacity) <= 0){
         return `<span class="status open">尚可報名</span>`;
       }
+      const occupied = a.occupiedCount ?? a.joined;
       return a.isFull
-        ? `<span class="status full">候補中 ${a.joined}/${a.capacity}</span>`
-        : `<span class="status open">尚可報名 ${a.joined}/${a.capacity}</span>`;
+        ? `<span class="status full">候補中 ${occupied}/${a.capacity}</span>`
+        : `<span class="status open">尚可報名 ${occupied}/${a.capacity}</span>`;
     }
 
     function cardHtml(a, checked){
@@ -152,9 +153,9 @@ window.PAGES["list"] = {
           `;
           fab.style.display = "flex";
         }else if(status === "pending"){
-          area.innerHTML = `<span style="font-size:0.75rem;color:#E7C77A;">管理者申請審核中…</span>`;
+          area.innerHTML = `<span style="font-size:0.75rem;color:#8a6d1f;">管理者申請審核中…</span>`;
         }else{
-          area.innerHTML = `<button class="btn btn-ghost" id="applyManagerBtn" style="color:#F6F1E4;border-color:#F6F1E4;">申請管理</button>`;
+          area.innerHTML = `<button class="btn btn-ghost" id="applyManagerBtn" style="color:#17233D;border-color:#17233D;">申請管理</button>`;
           document.getElementById("applyManagerBtn").addEventListener("click", async ()=>{
             if(!confirm("要申請成為活動管理者嗎？送出後要等現有管理者審核通過才能使用管理功能。")) return;
             try{
@@ -174,7 +175,7 @@ window.PAGES["list"] = {
                 `;
                 fab.style.display = "flex";
               }else{
-                area.innerHTML = `<span style="font-size:0.75rem;color:#E7C77A;">已送出申請，請等待審核</span>`;
+                area.innerHTML = `<span style="font-size:0.75rem;color:#8a6d1f;">已送出申請，請等待審核</span>`;
               }
             }catch(e){
               alert("申請失敗：" + e.message);
@@ -186,7 +187,7 @@ window.PAGES["list"] = {
       }
     }
 
-    // 按「更新」：直接重打 /api 公開列表（edge 快取 s-maxage=60；
+    // 回頁面自動重抓：直接重打 /api 公開列表（edge 快取 s-maxage=60；
     // 不用 fetchActivities(true)，那會逐筆補 bank/group 私人欄位）。
     async function refreshActivitiesList(){
       const activities = await fetchActivities();
@@ -198,14 +199,9 @@ window.PAGES["list"] = {
       scheduleIdle(() => setupManagerArea()); // 管理員檢查排到閒置時段，不拖慢一般使用者看到列表的速度
       await ensureLiff().catch(()=>{});
 
-      document.getElementById("appTitle").addEventListener("click", ()=>{
-        shareApp("揪你一起去玩！", "點開看看最近有哪些揪團行程，晚了要候補囉 →");
-      });
 
-      let fetchedAt;
       try{
         allActivities = await fetchActivities(); // 載入中 grid 先顯示 skeleton
-        fetchedAt = Date.now();
       }catch(e){
         document.getElementById("grid").innerHTML = `<div class="empty">活動資料讀取失敗：${e.message || e}</div>`;
         console.error(e);
@@ -215,19 +211,13 @@ window.PAGES["list"] = {
       renderGrid();
       document.getElementById("sortSelect").addEventListener("change", renderGrid);
 
-      setupRefreshButton(document.getElementById("refreshBtn"), document.getElementById("cacheTimeLabel"), fetchedAt, async ()=>{
-        const statusEl = document.getElementById("cacheStatusMsg");
+      setupAutoRefresh(root, async ()=>{
         const result = await refreshActivitiesList();
-        if(!result.changed){
-          statusEl.textContent = "（已是最新，未重新讀取）";
-          setTimeout(()=>{ statusEl.textContent = ""; }, 4000);
-          return null;
-        }
-        statusEl.textContent = "（已更新）";
-        setTimeout(()=>{ statusEl.textContent = ""; }, 4000);
+        if(!result.changed) return; // 沒變動不重繪，避免閃爍/捲動重置
         allActivities = result.activities;
+        const y = window.scrollY;
         renderGrid();
-        return result.fetchedAt;
+        window.scrollTo(0, y);
       });
 
       document.getElementById("shareSelectedBtn").addEventListener("click", ()=>{

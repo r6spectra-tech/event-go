@@ -93,6 +93,12 @@ function activityToPublic(r) {
     capacity: Number(r.capacity) || 0, joined: Number(r.joined) || 0,
     baselineJoined: Number(r.baseline_joined) || 0,
     registeredCount: Number(r.registered_count) || 0,
+    // 占用車位 = max(網頁已報名含 baseline, 群組搭車推估)；full 已含自動關/手動開
+    occupiedCount: r._seat ? r._seat.occupied : (Number(r.joined) || 0),
+    groupEstimate: r._seat ? r._seat.estimate : null,
+    full: r._seat ? r._seat.full
+      : ((Number(r.capacity) || 0) > 0 && (Number(r.joined) || 0) >= (Number(r.capacity) || 0)),
+    registrationState: r._seat ? r._seat.state : "open",
     waitlistOpen: s(r.waitlist_status).trim().toLowerCase() !== "closed",
     notes: s(r.notes), itinerary: s(r.itinerary), days: Number(r.days) || 0,
     itineraryDays, youtubeLinks: s(r.youtube_links), mapLinks: s(r.map_links),
@@ -382,12 +388,14 @@ function activityFlexBubble(env, r, token) {
   const uri = `https://liff.line.me/${liffId}/index.html?page=detail&id=${encodeURIComponent(r.id)}${token ? `&st=${encodeURIComponent(token)}` : ""}`;
   const capacity = Number(r.capacity) || 0;
   const joined = Number(r.joined) || 0;
+  const occupied = r._seat ? r._seat.occupied : joined;
+  const isFull = r._seat ? r._seat.full : (capacity > 0 && joined >= capacity);
   const waitlistOpen = s(r.waitlist_status).trim().toLowerCase() !== "closed";
   const status = capacity <= 0
     ? `尚可報名${joined ? `・已報名 ${joined} 人` : ""}`
-    : joined >= capacity
-      ? (waitlistOpen ? `已額滿・候補中 ${joined}/${capacity}` : `已額滿 ${joined}/${capacity}`)
-      : `尚可報名 ${joined}/${capacity}`;
+    : isFull
+      ? (waitlistOpen ? `已額滿・候補中 ${occupied}/${capacity}` : `已額滿 ${occupied}/${capacity}`)
+      : `尚可報名 ${occupied}/${capacity}`;
   const sub = [s(r.area), s(r.date_text)].filter(Boolean).join("｜");
   const bubble = {
     type: "bubble",
@@ -397,7 +405,7 @@ function activityFlexBubble(env, r, token) {
         { type: "text", text: (s(r.title) || "旅行活動").slice(0, 100), weight: "bold", size: "lg", wrap: true },
         sub ? { type: "text", text: sub.slice(0, 100), size: "sm", color: "#8a8a8a", wrap: true } : null,
         s(r.price) ? { type: "text", text: `NT$ ${s(r.price)}`, size: "md", color: "#2F7A72", weight: "bold" } : null,
-        { type: "text", text: status, size: "sm", color: joined >= capacity && capacity > 0 ? "#D8572A" : "#2F7A72", weight: "bold", margin: "md", wrap: true },
+        { type: "text", text: status, size: "sm", color: isFull ? "#D8572A" : "#2F7A72", weight: "bold", margin: "md", wrap: true },
       ].filter(Boolean),
     },
     footer: {
@@ -450,6 +458,7 @@ async function handleLineWebhook(request, env) {
          ORDER BY CASE WHEN a.event_date IS NULL OR a.event_date='' THEN 1 ELSE 0 END, a.event_date, a.id
          LIMIT 5`
       ).bind(todayTaipei()).all();
+      await enrichSeatStatus(env, results).catch(() => {});
       if (!results.length) {
         await replyLine(env, ev.replyToken, [
           { type: "text", text: "目前沒有進行中的活動，敬請期待下一團！\n輸入「阿清旅遊」可隨時查詢最新活動。" },
@@ -762,11 +771,157 @@ async function backfillGroupMemberNames(env, limit = 50) {
     failures: Object.entries(failures).map(([error, count]) => ({ error, count })) };
 }
 
-// 群組內有 2 個 bot（本官方帳號＋另一隻），LINE members/count 含 bot；
-// 對外顯示與「還差」計算一律用真人數 = API 人數 − 2（下限 0），DB 仍存原始值。
-const GROUP_BOT_COUNT = 2;
-function humanMemberCount(raw) {
-  return raw == null ? null : Math.max(0, Number(raw) - GROUP_BOT_COUNT);
+// ---------- 群組人數設定 v2：bot 數／不搭車／搭車推估／自動關報名 ----------
+// bot 數存群組層級（group_count_settings，預設 2，換活動沿用）；
+// 不搭車名單與未列名不搭車存活動層級（activity_no_bus／activity_count_settings）。
+// 不搭車合計 = 名單人數 + 未列名；群組搭車推估 = 群組總數 − bot − 不搭車合計；
+// 占用車位 = max(網頁已報名含 baseline, 推估)，達名額自動關報名轉候補；
+// 管理者可手動強制開放（registration_override='force_open'）覆寫自動關，
+// 也可恢復自動判斷（'auto'）。手動開只覆寫推估造成的自動關，
+// 網頁已報名本身達名額仍為額滿（要超收請調高名額）。
+// LINE members/count 含 bot，DB 存原始值；真人數 = API 人數 − bot 數（下限 0）。
+// 新表未建（SQL 未跑）時 schemaReady=false：bot 數預設 2 顯示照舊，
+// 推估不套用、報名維持舊判斷，不影響既有功能。
+const DEFAULT_BOT_COUNT = 2;
+function humanMemberCount(raw, botCount = DEFAULT_BOT_COUNT) {
+  return raw == null ? null : Math.max(0, Number(raw) - (Number(botCount) || 0));
+}
+function groupCountSchemaMissing(err) {
+  return /no such table: (group_count_settings|activity_count_settings|activity_no_bus)/.test(String(err && err.message || err));
+}
+const GROUP_COUNT_503 = "群組人數設定尚未啟用（資料表未建立，請先執行 import-group-count SQL）";
+// 一次查所有活動的換算原料；表未建回 schemaReady=false 的預設值
+async function seatDataMap(env) {
+  const map = {};
+  try {
+    const { results } = await env.DB.prepare(
+      `SELECT a.id AS activity_id, b.group_id, g.member_count AS group_raw_count,
+         COALESCE(gs.bot_count, ${DEFAULT_BOT_COUNT}) AS bot_count,
+         COALESCE(cs.unlisted_no_bus, 0) AS unlisted_no_bus,
+         COALESCE(cs.registration_override, 'auto') AS registration_override,
+         (SELECT COUNT(*) FROM activity_no_bus nb WHERE nb.activity_id=a.id) AS no_bus_count
+       FROM activities a
+       LEFT JOIN activity_group_bindings b ON b.activity_id=a.id
+       LEFT JOIN group_chats g ON g.group_id=b.group_id
+       LEFT JOIN group_count_settings gs ON gs.group_id=b.group_id
+       LEFT JOIN activity_count_settings cs ON cs.activity_id=a.id`
+    ).all();
+    for (const r of results) map[r.activity_id] = {
+      schemaReady: true, groupId: r.group_id || null,
+      groupRawCount: r.group_raw_count == null ? null : Number(r.group_raw_count),
+      botCount: Number(r.bot_count) || 0,
+      unlistedNoBus: Number(r.unlisted_no_bus) || 0,
+      override: r.registration_override === "force_open" ? "force_open" : "auto",
+      noBusListCount: Number(r.no_bus_count) || 0,
+    };
+  } catch (err) {
+    if (!groupCountSchemaMissing(err) && !groupLogSchemaMissing(err)) throw err;
+  }
+  return map;
+}
+async function botCountMap(env) {
+  const map = {};
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT group_id,bot_count FROM group_count_settings").all();
+    for (const r of results) map[r.group_id] = Number(r.bot_count) || 0;
+  } catch (err) { if (!groupCountSchemaMissing(err)) throw err; }
+  return map;
+}
+function computeSeat(act, data) {
+  const capacity = Number(act.capacity) || 0;
+  const webJoined = Number(act.joined) || 0;
+  const d = data || { schemaReady: false, groupId: null, groupRawCount: null,
+    botCount: DEFAULT_BOT_COUNT, unlistedNoBus: 0, override: "auto", noBusListCount: 0 };
+  const noBusTotal = d.noBusListCount + d.unlistedNoBus;
+  const estimate = (d.schemaReady && d.groupId && d.groupRawCount != null)
+    ? Math.max(0, d.groupRawCount - d.botCount - noBusTotal) : null;
+  const occupied = estimate == null ? webJoined : Math.max(webJoined, estimate);
+  const webFull = capacity > 0 && webJoined >= capacity;
+  const autoFull = capacity > 0 && occupied >= capacity;
+  const manualOpen = d.override === "force_open";
+  const full = webFull || (autoFull && !manualOpen);
+  // state：open 開放／auto_full 自動關／manual_open 手動強制開放／full 網頁額滿
+  const state = webFull ? "full"
+    : autoFull && manualOpen ? "manual_open"
+    : autoFull ? "auto_full"
+    : manualOpen ? "manual_open" : "open";
+  return {
+    schemaReady: Boolean(d.schemaReady), groupId: d.groupId,
+    groupRawCount: d.groupRawCount, botCount: d.botCount,
+    humanCount: humanMemberCount(d.groupRawCount, d.botCount),
+    noBusListCount: d.noBusListCount, unlistedNoBus: d.unlistedNoBus, noBusTotal,
+    estimate, webJoined, occupied, capacity,
+    remaining: capacity > 0 ? Math.max(0, capacity - occupied) : null,
+    override: d.override, autoFull, webFull, full, state,
+  };
+}
+async function seatStatusForActivity(env, act) {
+  const map = await seatDataMap(env).catch(() => ({}));
+  return computeSeat(act, map[act.id]);
+}
+async function enrichSeatStatus(env, rows) {
+  if (!rows || !rows.length) return rows;
+  const map = await seatDataMap(env);
+  for (const r of rows) r._seat = computeSeat(r, map[r.id]);
+  return rows;
+}
+// 不搭車名單配對：新增先比對已取得 ID（群組已見成員/活動成員/網頁報名同名者），
+// 恰 1 人自動配對、多人同名待確認、0 人待發言（之後群組發言自動配對）。
+async function noBusCandidates(env, activityId, displayName) {
+  const ids = new Set();
+  const bound = await boundGroupRow(env, activityId).catch(() => null);
+  const queries = [];
+  if (bound) queries.push({
+    sql: "SELECT user_id FROM group_members_seen WHERE group_id=? AND display_name=? AND left_at IS NULL",
+    binds: [bound.group_id, displayName] });
+  queries.push(
+    { sql: "SELECT user_id FROM activity_members WHERE activity_id=? AND display_name=?",
+      binds: [activityId, displayName] },
+    { sql: "SELECT user_id FROM registrations WHERE activity_id=? AND display_name=?",
+      binds: [activityId, displayName] });
+  for (const q of queries) {
+    try {
+      const { results } = await env.DB.prepare(q.sql).bind(...q.binds).all();
+      for (const r of results) if (r.user_id) ids.add(r.user_id);
+    } catch { /* 表未建就略過該來源 */ }
+  }
+  return [...ids];
+}
+// 群組發言自動配對：綁定此群活動的不搭車名單中，同名且未配對者；
+// 同名已見成員多於 1 人不自動綁，標 ambiguous 待管理者確認。
+async function matchNoBusOnSpeak(env, groupId, userId) {
+  let name = "";
+  const row = await env.DB.prepare(
+    "SELECT display_name FROM group_members_seen WHERE group_id=? AND user_id=?"
+  ).bind(groupId, userId).first().catch(() => null);
+  name = s(row && row.display_name).trim();
+  if (!name) {
+    const known = await knownDisplayNames(env, [userId]).catch(() => ({}));
+    name = s(known[userId]).trim();
+  }
+  if (!name) return;
+  const { results: entries } = await env.DB.prepare(
+    `SELECT nb.id, nb.activity_id FROM activity_no_bus nb
+     JOIN activity_group_bindings b ON b.activity_id=nb.activity_id
+     WHERE b.group_id=? AND nb.display_name=? AND nb.status IN ('pending','ambiguous')`
+  ).bind(groupId, name).all();
+  if (!entries.length) return;
+  const { results: sameName } = await env.DB.prepare(
+    "SELECT user_id FROM group_members_seen WHERE group_id=? AND display_name=? AND left_at IS NULL"
+  ).bind(groupId, name).all();
+  const distinct = [...new Set(sameName.map((r) => r.user_id))];
+  for (const e of entries) {
+    if (distinct.length <= 1) {
+      await env.DB.prepare(
+        "UPDATE activity_no_bus SET user_id=?,status='matched',matched_at=? WHERE id=?"
+      ).bind(userId, nowIso(), e.id).run();
+    } else {
+      await env.DB.prepare(
+        "UPDATE activity_no_bus SET status='ambiguous' WHERE id=? AND status='pending'"
+      ).bind(e.id).run();
+    }
+  }
 }
 
 // 群組名稱/頭像/人數：GET summary + members/count（room 用 /room/ 路徑）。
@@ -869,6 +1024,8 @@ async function logGroupWebhookEvent(env, ev) {
           await recordGroupSeen(env, groupId, userId, { displayName: prof.displayName, source: "message" });
         }
       }
+      // 不搭車名單發言自動配對（表未建/失敗不影響記錄）
+      await matchNoBusOnSpeak(env, groupId, userId).catch(() => {});
     }
   } else if (type === "memberJoined" || type === "memberLeft") {
     const members = (type === "memberJoined" ? ev.joined?.members : ev.left?.members) || [];
@@ -1273,6 +1430,7 @@ export default {
       // ===== 公開 =====
       if (method === "GET" && path === "/api/activities") {
         const { results } = await env.DB.prepare(`${ACTIVITY_SELECT} ORDER BY a.event_date, a.id`).all();
+        await enrichSeatStatus(env, results).catch(() => {});
         return json(results.map(activityToPublic), 200, CACHE_PUBLIC_LIST);
       }
       if (method === "GET" && path === "/api/cover-images") {
@@ -1287,6 +1445,7 @@ export default {
       if (method === "GET" && id && seg.length === 3 && id !== "next-id") {
         const row = await getActivityRow(env, id);
         if (!row) throw new ApiError(404, "找不到這個活動");
+        await enrichSeatStatus(env, [row]).catch(() => {});
         return json(activityToPublic(row), 200, CACHE_PUBLIC_DETAIL);
       }
 
@@ -1371,14 +1530,18 @@ export default {
         const membership = await activityMembership(env, id, user.userId)
           .catch(() => ({ isMember: false, source: null, groupCheck: "unknown" }));
         const bound = await boundGroupRow(env, id).catch(() => null);
+        const seat = await seatStatusForActivity(env, act)
+          .catch(() => computeSeat(act, null));
         return json({
           joined, waitlistStatus, capacity, joinedCount,
+          occupiedCount: seat.occupied, groupEstimate: seat.estimate,
+          registrationState: seat.state, registrationOverride: seat.override,
           groupBound: Boolean(bound), groupCheck: membership.groupCheck,
           memberSource: membership.source, isMember: membership.isMember,
           baselineJoined: Number(act.baseline_joined) || 0,
           registeredCount: Number(act.registered_count) || 0,
           waitlistOpen: s(act.waitlist_status).trim().toLowerCase() !== "closed",
-          full: capacity > 0 && joinedCount >= capacity,
+          full: seat.full,
         });
       }
       if (method === "GET" && path === "/api/me/activities") {
@@ -1411,6 +1574,18 @@ export default {
         return json(result);
       }
       if (method === "POST" && id && seg[3] === "join") {
+        const actBefore = await getActivityRow(env, id);
+        if (!actBefore) throw new ApiError(404, "找不到這個活動");
+        const existingReg = await env.DB.prepare(
+          "SELECT 1 AS x FROM registrations WHERE activity_id=? AND user_id=?")
+          .bind(id, user.userId).first();
+        if (!existingReg) {
+          // 占用車位（含群組搭車推估）達名額自動關報名轉候補；
+          // 管理者手動強制開放可覆寫推估造成的自動關。
+          const seat = await seatStatusForActivity(env, actBefore)
+            .catch(() => computeSeat(actBefore, null));
+          if (seat.full) throw new ApiError(409, "活動名額已滿，請改為加入候補名單");
+        }
         // 條件式 INSERT 防超賣：capacity=0 不限（GAS 規則）；單一 SQL 原子檢查+寫入
         const ins = await env.DB.prepare(
           `INSERT INTO registrations (activity_id,user_id,display_name,source,created_at)
@@ -1784,10 +1959,12 @@ export default {
                FROM group_chats g ORDER BY g.last_seen_at DESC`
             ).all();
             await refreshGroupChatSummaries(env, results).catch(() => {});
+            const botCounts = await botCountMap(env).catch(() => ({}));
             groups = results.map((g) => ({
               groupId: g.group_id, groupMasked: maskTailId(g.group_id),
               groupName: s(g.group_name), pictureUrl: s(g.picture_url),
-              memberCount: humanMemberCount(g.member_count),
+              botCount: botCounts[g.group_id] ?? DEFAULT_BOT_COUNT,
+              memberCount: humanMemberCount(g.member_count, botCounts[g.group_id] ?? DEFAULT_BOT_COUNT),
               botPresent: Number(g.bot_present) === 1,
               firstSeenAt: formatTaipei(g.first_seen_at), lastSeenAt: formatTaipei(g.last_seen_at),
               memberSeen: Number(g.member_seen) || 0,
@@ -1807,6 +1984,7 @@ export default {
         const boundInfo = bound ? {
           bound: true, state: "bound", boundGroupMasked: maskTailId(bound.group_id),
           boundGroupName: boundGroup ? boundGroup.groupName : "",
+          boundBotCount: boundGroup ? boundGroup.botCount : DEFAULT_BOT_COUNT,
           boundMemberCount: boundGroup ? boundGroup.memberCount : null,
           boundAt: formatTaipei(bound.bound_at),
         } : { bound: false, state: "unbound", boundGroupMasked: "", boundGroupName: "",
@@ -2321,7 +2499,9 @@ export default {
                ORDER BY c.clicked_at DESC, c.id DESC LIMIT 500`
             ).all(),
             env.DB.prepare(
-              `SELECT b.*,a.title AS act_title FROM activity_group_bindings b
+              `SELECT b.*,a.title AS act_title,a.capacity,
+                 COALESCE(a.baseline_joined,0) + (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) AS joined
+               FROM activity_group_bindings b
                LEFT JOIN activities a ON a.id=b.activity_id`
             ).all(),
           ]);
@@ -2395,13 +2575,53 @@ export default {
             firstSeenAt: formatTaipei(m.first_seen_at), lastSeenAt: formatTaipei(m.last_seen_at),
             leftAt: formatTaipei(m.left_at),
           });
-          const boundByGroup = {};
-          for (const b of bindings) (boundByGroup[b.group_id] ||= []).push({
-            activityId: b.activity_id, activityTitle: s(b.act_title), boundAt: formatTaipei(b.bound_at),
-          });
           // 群組名稱/人數即時查 LINE API 並快取；?refresh=1 強制重查
           await refreshGroupChatSummaries(env, chats,
             { force: url.searchParams.get("refresh") === "1" }).catch(() => {});
+          // 人數設定 v2：bot 數（群組）/不搭車名單+未列名+手動覆寫（活動）/換算
+          let countSchemaReady = true, noBusRows = [];
+          const botCounts = await botCountMap(env).catch(() => ({}));
+          try {
+            noBusRows = (await env.DB.prepare(
+              "SELECT * FROM activity_no_bus ORDER BY created_at, id").all()).results;
+          } catch (e) {
+            if (groupCountSchemaMissing(e)) countSchemaReady = false; else throw e;
+          }
+          const seatMap = await seatDataMap(env).catch(() => ({}));
+          if (!Object.keys(seatMap).length) countSchemaReady = false;
+          const noBusByActivity = {};
+          for (const nb of noBusRows) {
+            const candidates = nb.status === "matched" ? [] : seen
+              .filter((m) => s(m.display_name) === s(nb.display_name) && !m.left_at)
+              .map((m) => ({ userId: m.user_id, userMasked: maskTailId(m.user_id),
+                groupMasked: maskTailId(m.group_id) }));
+            (noBusByActivity[nb.activity_id] ||= []).push({
+              id: Number(nb.id), displayName: s(nb.display_name),
+              status: s(nb.status) || "pending",
+              userMasked: nb.user_id ? maskTailId(nb.user_id) : "",
+              matchedAt: formatTaipei(nb.matched_at), candidates,
+            });
+          }
+          const boundByGroup = {};
+          for (const b of bindings) {
+            const seat = computeSeat(
+              { id: b.activity_id, capacity: b.capacity, joined: b.joined },
+              seatMap[b.activity_id]);
+            (boundByGroup[b.group_id] ||= []).push({
+              activityId: b.activity_id, activityTitle: s(b.act_title),
+              boundAt: formatTaipei(b.bound_at),
+              capacity: Number(b.capacity) || 0, webJoined: Number(b.joined) || 0,
+              unlistedNoBus: seat.unlistedNoBus, override: seat.override,
+              noBus: noBusByActivity[b.activity_id] || [],
+              seat: {
+                groupRawCount: seat.groupRawCount, botCount: seat.botCount,
+                humanCount: seat.humanCount, noBusListCount: seat.noBusListCount,
+                noBusTotal: seat.noBusTotal, estimate: seat.estimate,
+                occupied: seat.occupied, remaining: seat.remaining,
+                autoFull: seat.autoFull, full: seat.full, state: seat.state,
+              },
+            });
+          }
           const countsByGroup = {};
           for (const c of seenCounts) countsByGroup[c.group_id] = {
             seenTotal: Number(c.seen_total) || 0, seenInGroup: Number(c.seen_in_group) || 0,
@@ -2466,9 +2686,11 @@ export default {
           return json({
             lineTokenSet: Boolean(lineAccessToken(env)),
             nameBackfill,
+            countSchemaReady,
             groups: chats.map((g) => {
               const counts = countsByGroup[g.group_id] || { seenTotal: 0, seenInGroup: 0 };
-              const memberCount = humanMemberCount(g.member_count);
+              const botCount = botCounts[g.group_id] ?? DEFAULT_BOT_COUNT;
+              const memberCount = humanMemberCount(g.member_count, botCount);
               const seenSet = seenIdsByGroup[g.group_id] || new Set();
               const boundSet = boundIdsByGroup[g.group_id] || new Set();
               const obtainedCount = new Set([...seenSet, ...boundSet]).size;
@@ -2476,6 +2698,7 @@ export default {
                 groupId: g.group_id,
                 groupMasked: maskTailId(g.group_id), botPresent: Number(g.bot_present) === 1,
                 groupName: s(g.group_name), pictureUrl: s(g.picture_url),
+                botCount, rawMemberCount: g.member_count == null ? null : Number(g.member_count),
                 memberCount, summaryUpdatedAt: formatTaipei(g.summary_updated_at),
                 summaryError: s(g.summary_error),
                 seenTotal: counts.seenTotal, seenInGroup: counts.seenInGroup,
@@ -2537,6 +2760,103 @@ export default {
           if (groupLogSchemaMissing(err)) throw new ApiError(503, GROUP_LOG_503);
           throw err;
         }
+      }
+
+      // ===== 群組人數設定 v2（管理者）：bot 數/未列名不搭車/手動覆寫/不搭車名單 =====
+      if (path.startsWith("/api/admin/group-count/")) {
+        const countInt = (v, label) => {
+          const n = Number(v);
+          if (!Number.isInteger(n) || n < 0 || n > 999) {
+            throw new ApiError(400, `${label}必須是 0～999 的整數`);
+          }
+          return n;
+        };
+        try {
+          if (method === "PUT" && path === "/api/admin/group-count/group") {
+            const groupId = cleanGroupId(body.groupId);
+            if (!groupId) throw new ApiError(400, "缺少 groupId");
+            const botCount = countInt(body.botCount, "bot 數");
+            await env.DB.prepare(
+              `INSERT INTO group_count_settings (group_id,bot_count,updated_at) VALUES (?,?,?)
+               ON CONFLICT(group_id) DO UPDATE SET bot_count=excluded.bot_count,updated_at=excluded.updated_at`
+            ).bind(groupId, botCount, nowIso()).run();
+            ctx.waitUntil(purgeActivityCache(request, null));
+            return json({ ok: true, groupId, botCount });
+          }
+          if (method === "PUT" && path === "/api/admin/group-count/activity") {
+            const activityId = s(body.activityId).trim();
+            if (!activityId) throw new ApiError(400, "缺少 activityId");
+            const act = await getActivityRow(env, activityId);
+            if (!act) throw new ApiError(404, "找不到這個活動");
+            const cur = await env.DB.prepare(
+              "SELECT * FROM activity_count_settings WHERE activity_id=?").bind(activityId).first();
+            const unlisted = body.unlistedNoBus === undefined
+              ? (Number(cur && cur.unlisted_no_bus) || 0)
+              : countInt(body.unlistedNoBus, "未列名不搭車");
+            const override = body.registrationOverride === undefined
+              ? (cur && cur.registration_override === "force_open" ? "force_open" : "auto")
+              : (body.registrationOverride === "force_open" ? "force_open"
+                : body.registrationOverride === "auto" ? "auto" : null);
+            if (!override) throw new ApiError(400, "registrationOverride 必須是 auto 或 force_open");
+            await env.DB.prepare(
+              `INSERT INTO activity_count_settings (activity_id,unlisted_no_bus,registration_override,updated_at)
+               VALUES (?,?,?,?)
+               ON CONFLICT(activity_id) DO UPDATE SET
+                 unlisted_no_bus=excluded.unlisted_no_bus,
+                 registration_override=excluded.registration_override,
+                 updated_at=excluded.updated_at`
+            ).bind(activityId, unlisted, override, nowIso()).run();
+            ctx.waitUntil(purgeActivityCache(request, activityId));
+            const seat = await seatStatusForActivity(env, act);
+            return json({ ok: true, activityId, unlistedNoBus: unlisted,
+              registrationOverride: override, seat });
+          }
+          if (method === "POST" && path === "/api/admin/group-count/no-bus") {
+            const activityId = s(body.activityId).trim();
+            const displayName = s(body.displayName).trim().slice(0, 100);
+            if (!activityId || !displayName) throw new ApiError(400, "缺少 activityId 或 LINE 名稱");
+            const act = await getActivityRow(env, activityId);
+            if (!act) throw new ApiError(404, "找不到這個活動");
+            const candidates = await noBusCandidates(env, activityId, displayName);
+            const status = candidates.length === 1 ? "matched"
+              : candidates.length > 1 ? "ambiguous" : "pending";
+            const ins = await env.DB.prepare(
+              `INSERT INTO activity_no_bus (activity_id,display_name,user_id,status,created_at,matched_at)
+               VALUES (?,?,?,?,?,?) ON CONFLICT(activity_id,display_name) DO NOTHING`
+            ).bind(activityId, displayName, status === "matched" ? candidates[0] : null,
+              status, nowIso(), status === "matched" ? nowIso() : null).run();
+            if (ins.meta.changes !== 1) throw new ApiError(409, "這個名稱已在不搭車名單中");
+            ctx.waitUntil(purgeActivityCache(request, activityId));
+            return json({ ok: true, id: Number(ins.meta.last_row_id), displayName,
+              status, candidateCount: candidates.length });
+          }
+          const noBusIdMatch = path.match(/^\/api\/admin\/group-count\/no-bus\/(\d+)(\/confirm)?$/);
+          if (noBusIdMatch && method === "DELETE" && !noBusIdMatch[2]) {
+            const row = await env.DB.prepare("SELECT activity_id FROM activity_no_bus WHERE id=?")
+              .bind(Number(noBusIdMatch[1])).first();
+            if (!row) throw new ApiError(404, "找不到這筆不搭車名單");
+            await env.DB.prepare("DELETE FROM activity_no_bus WHERE id=?")
+              .bind(Number(noBusIdMatch[1])).run();
+            ctx.waitUntil(purgeActivityCache(request, row.activity_id));
+            return json({ ok: true });
+          }
+          if (noBusIdMatch && method === "POST" && noBusIdMatch[2]) {
+            const userId = s(body.userId).trim();
+            if (!userId) throw new ApiError(400, "缺少 userId");
+            const row = await env.DB.prepare("SELECT * FROM activity_no_bus WHERE id=?")
+              .bind(Number(noBusIdMatch[1])).first();
+            if (!row) throw new ApiError(404, "找不到這筆不搭車名單");
+            await env.DB.prepare(
+              "UPDATE activity_no_bus SET user_id=?,status='matched',matched_at=? WHERE id=?"
+            ).bind(userId, nowIso(), row.id).run();
+            ctx.waitUntil(purgeActivityCache(request, row.activity_id));
+            return json({ ok: true, id: Number(row.id), status: "matched" });
+          }
+        } catch (err) {
+          if (groupCountSchemaMissing(err)) throw new ApiError(503, GROUP_COUNT_503);
+          throw err;
+        }
+        throw new ApiError(404, "找不到這個端點");
       }
 
 
@@ -2773,6 +3093,12 @@ export default {
             env.DB.prepare("DELETE FROM leader_applications WHERE activity_id=?").bind(id),
           ]);
         } catch (e) { if (!groupLogSchemaMissing(e) && !groupSchemaMissing(e)) throw e; }
+        try {
+          await env.DB.batch([
+            env.DB.prepare("DELETE FROM activity_no_bus WHERE activity_id=?").bind(id),
+            env.DB.prepare("DELETE FROM activity_count_settings WHERE activity_id=?").bind(id),
+          ]);
+        } catch (e) { if (!groupCountSchemaMissing(e)) throw e; }
         // 連帶刪除報名/候補/付款/造訪紀錄（registrations、waitlist 有外鍵參照，
         // 不先刪會刪不掉活動；visits 一併刪避免留下指向不存在活動的孤兒列，
         // 代價是該活動的閱讀/分享統計一併消失）。batch 為原子操作。

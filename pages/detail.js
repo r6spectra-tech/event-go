@@ -14,9 +14,9 @@ window.PAGES["detail"] = {
     + ".poll-meta{color:#555;font-size:.88rem;margin:8px 0}"
     + ".poll-actions{display:flex;gap:10px;flex-wrap:wrap}.poll-actions .btn{flex:1}"
     + ".poll-form label{display:block;font-size:.85rem;font-weight:700;margin:12px 0 6px}"
-    + ".poll-form input{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem}"
+    + ".poll-form input,.poll-form select{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff}"
     + ".poll-link-kind{font-size:.82rem;color:#2F7A72;margin-top:6px;min-height:1.1em}",
-  html: "<div class=\"topbar topbar-compact\">\n  <div>\n    <span class=\"eyebrow\">Itinerary</span>\n  </div>\n</div>\n\n<div class=\"cache-bar\">\n  <span id=\"cacheTimeLabel\">頁面更新時間：尚未讀取</span>\n  <span id=\"cacheStatusMsg\" class=\"cache-status-msg\"></span>\n  <button class=\"btn btn-ghost\" id=\"refreshBtn\">更新</button>\n</div>\n\n<div class=\"detail-wrap\" id=\"content\" aria-busy=\"true\">\n  <div class=\"skl skl-hero\"></div><div class=\"skl skl-line\" style=\"width:70%\"></div><div class=\"skl skl-line\"></div><div class=\"skl skl-line\" style=\"width:85%\"></div>\n</div>\n\n<div id=\"rsvpModal\" class=\"modal-overlay\" style=\"display:none;\">\n  <div class=\"modal-card modal-card-half\">\n    <button type=\"button\" class=\"modal-close\" id=\"rsvpModalClose\">✕</button>\n    <p class=\"big\" style=\"text-align:left;\">報名情形</p>\n    <div id=\"rsvpModalBody\" style=\"text-align:left;\"></div>\n  </div>\n</div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
+  html: "<div class=\"detail-wrap\" id=\"content\" aria-busy=\"true\">\n  <div class=\"skl skl-hero\"></div><div class=\"skl skl-line\" style=\"width:70%\"></div><div class=\"skl skl-line\"></div><div class=\"skl skl-line\" style=\"width:85%\"></div>\n</div>\n\n<div id=\"rsvpModal\" class=\"modal-overlay\" style=\"display:none;\">\n  <div class=\"modal-card modal-card-half\">\n    <button type=\"button\" class=\"modal-close\" id=\"rsvpModalClose\">✕</button>\n    <p class=\"big\" style=\"text-align:left;\">報名情形</p>\n    <div id=\"rsvpModalBody\" style=\"text-align:left;\"></div>\n  </div>\n</div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
   mount: function (root, document) {
     // YouTube / Google Map 都用同一種「文字 chip，點了才跳轉」的呈現方式，多筆就並排、超出邊界自動換行
     function chipRow(items, icon){
@@ -47,12 +47,12 @@ window.PAGES["detail"] = {
             : `<p class="join-note">主辦人尚未提供群組連結，請透過主辦人 LINE 聯繫。</p>`}`;
         }
         return `
-        ${Number(a.capacity) > 0 ? `<p class="join-note">目前已報名 ${a.joined} / ${a.capacity} 人，尚有名額。</p>` : ""}
+        ${Number(a.capacity) > 0 ? `<p class="join-note">目前占用車位 ${a.occupiedCount ?? a.joined} / ${a.capacity} 人，尚有名額。${a.registrationState === "manual_open" ? "（管理者手動開放報名中）" : ""}</p>` : ""}
         <button class="btn btn-teal btn-block" id="joinBtn">參加活動</button>
         <div id="joinResult" style="margin-top:10px;"></div>`;
       }
       if(!a.waitlistOpen){
-        return `<p class="join-note">此活動人數已滿（${a.joined}/${a.capacity}），目前未開放候補，請直接聯繫主辦人。</p>`;
+        return `<p class="join-note">此活動人數已滿（${a.occupiedCount ?? a.joined}/${a.capacity}），目前未開放候補，請直接聯繫主辦人。</p>`;
       }
       if(myStatus.waitlistStatus === "waiting" || myStatus.waitlistStatus === "notified"){
         return `<p class="join-note">您已經在候補名單中，請耐心等候 LINE 通知（記得先加官方帳號好友，不然收不到通知）。</p>`;
@@ -65,7 +65,7 @@ window.PAGES["detail"] = {
         <p class="join-note" id="waitlistStatus"></p>`;
       }
       return `
-        <p class="join-note">此活動人數已滿（${a.joined}/${a.capacity}），可加入候補名單排隊。有名額釋出時，
+        <p class="join-note">此活動人數已滿（${a.occupiedCount ?? a.joined}/${a.capacity}），可加入候補名單排隊。有名額釋出時，
         主辦人會透過 LINE 通知您，請於通知後 24 小時內回覆，逾時視為放棄名額。</p>
         <div class="oa-reminder">
           ⚠️ <b>請務必先加 LINE 官方帳號好友</b>，候補通知是用官方帳號推播的，沒加好友會收不到通知！
@@ -89,14 +89,14 @@ window.PAGES["detail"] = {
       const memoHtml = (memo) => memo
         ? `<div style="color:#888;font-size:.82rem;margin-top:2px;">${memo}</div>` : "";
       if(item.type === "text"){
-        const nm = extractNameMemo(item.text);
+        const nm = extractNameMemo(stripCategoryTag(item.text));
         return `<li>${timeHtml}${nm.name}${memoHtml(nm.memo)}</li>`;
       }
 
       const memos = [];
       const parts = item.segments.map(seg => {
         if (seg.kind === "text"){
-          const nm = extractNameMemo(seg.text);
+          const nm = extractNameMemo(stripCategoryTag(seg.text));
           if (nm.memo) memos.push(nm.memo);
           return nm.name;
         }
@@ -128,7 +128,7 @@ window.PAGES["detail"] = {
       }
       // 舊格式：單一欄位用 || 分隔
       return `<ul class="itinerary-list">
-        ${a.itinerary.length ? a.itinerary.map(step=>`<li>${step}</li>`).join("") : "<li>行程資訊準備中</li>"}
+        ${a.itinerary.length ? a.itinerary.map(step=>`<li>${String(step).replace(/(^|<br\s*\/?>|\n)\s*\[(地點|景點|餐廳|小吃|住宿)\]\s*/g,"$1")}</li>`).join("") : "<li>行程資訊準備中</li>"}
       </ul>`;
     }
 
@@ -206,7 +206,7 @@ window.PAGES["detail"] = {
             <span class="poll-title">🗳️ ${escHtml(poll.title)}</span>
             <span class="poll-badge poll-badge-${poll.status}">${pollStatusLabel(poll.status)}</span>
           </div>
-          <p class="poll-meta">共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}${poll.createdByName ? `・發起人：${escHtml(poll.createdByName)}` : ""}</p>
+          <p class="poll-meta">${pollPlaceLabel(poll) ? `📍 ${escHtml(pollPlaceLabel(poll))}・` : ""}共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}${poll.createdByName ? `・發起人：${escHtml(poll.createdByName)}` : ""}</p>
           ${linkChips ? `<div class="chip-row">${linkChips}</div>` : ""}
           <div class="poll-actions">
             <button type="button" class="btn btn-teal" data-poll-open="${poll.id}">查看調查名單</button>
@@ -244,6 +244,8 @@ window.PAGES["detail"] = {
             <input id="pollTitleInput" type="text" maxlength="100" placeholder="例如：第二天午餐吃這家要訂位，要的 +1">
             <label>連結（選填，IG／YouTube／Map，可多個）</label>
             <div id="pollLinkFields">${pollLinkFieldsHtml()}</div>
+            <label>綁定每日行程地點（選填）</label>
+            <div id="pollBindFields">${pollBindingFieldsHtml()}</div>
             <button type="button" class="btn btn-teal btn-block" id="pollCreateSubmit" style="margin-top:14px;">發起調查</button>
             <p class="join-note" id="pollCreateMsg"></p>
           </div>
@@ -261,14 +263,17 @@ window.PAGES["detail"] = {
       const submitBtn = document.getElementById("pollCreateSubmit");
       titleInput.value = ""; msgEl.textContent = "";
       const getLinks = wirePollLinkFields(document.getElementById("pollLinkFields"), []);
+      const getBinding = wirePollBindingFields(document.getElementById("pollBindFields"), a, null);
       modal.style.display = "flex";
       submitBtn.onclick = async ()=>{
         const title = titleInput.value.trim();
         if(!title){ msgEl.textContent = "請輸入調查標題"; return; }
+        const binding = getBinding();
+        if(binding && !binding.placeName){ msgEl.textContent = "請等地點清單載入後選擇要綁定的地點"; return; }
         submitBtn.disabled = true;
         submitBtn.textContent = "發起中…";
         try{
-          const res = await createPoll(a.id, title, getLinks(), profile && profile.displayName);
+          const res = await createPoll(a.id, title, getLinks(), profile && profile.displayName, binding);
           modal.style.display = "none";
           goPage("poll", { pollId: res.pollId, activityId: a.id });
         }catch(e){
@@ -291,6 +296,8 @@ window.PAGES["detail"] = {
         a.myStatus = status;
         // 以 my-status 的即時數字為準（公開快取的人數可能稍舊）
         a.joined = status.joinedCount;
+        a.occupiedCount = status.occupiedCount ?? status.joinedCount;
+        a.registrationState = status.registrationState || "open";
         a.capacity = status.capacity;
         a.isFull = status.full;
         a.waitlistOpen = status.waitlistOpen;
@@ -444,7 +451,7 @@ window.PAGES["detail"] = {
       });
     }
 
-    // 按「更新」：重打 /api 公開詳情，跟目前畫面不同才重畫
+    // 回頁面自動重抓：重打 /api 公開詳情，跟目前畫面不同才重畫
     let currentActivity = null;
     async function refreshActivity(id){
       const a = await getActivityById(id);
@@ -485,7 +492,6 @@ window.PAGES["detail"] = {
       }
       try{
         const a = await getActivityById(id); // 載入中 content 先顯示 skeleton
-        const fetchedAt = Date.now();
         if(!a){
           document.getElementById("content").innerHTML = `<div class="empty">找不到這個活動</div>`;
           return;
@@ -499,18 +505,14 @@ window.PAGES["detail"] = {
         recordVisit(a.id, refUserId ? { refUserId, refDisplayName } : null);
         recordShareTokenClick(); // 分享卡 token 點擊記錄（活動詳情綁 token）
 
-        setupRefreshButton(document.getElementById("refreshBtn"), document.getElementById("cacheTimeLabel"), fetchedAt, async ()=>{
-          const statusEl = document.getElementById("cacheStatusMsg");
+        setupAutoRefresh(root, async ()=>{
+          const modal = document.getElementById("rsvpModal");
+          if(modal && modal.style.display !== "none") return; // 報名彈窗開著不重繪，下次回頁面再查
           const result = await refreshActivity(id);
-          if(!result.changed){
-            statusEl.textContent = "（已是最新，未重新讀取）";
-            setTimeout(()=>{ statusEl.textContent = ""; }, 4000);
-            return null; // 沒有變動，時間戳記維持原樣不用更新畫面文字
-          }
-          statusEl.textContent = "（已更新）";
-          setTimeout(()=>{ statusEl.textContent = ""; }, 4000);
-          if(result.activity) renderActivity(result.activity, profile);
-          return result.fetchedAt;
+          if(!result.changed || !result.activity) return;
+          const y = window.scrollY;
+          renderActivity(result.activity, profile);
+          window.scrollTo(0, y);
         });
       }catch(e){
         console.error(e);
