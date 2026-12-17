@@ -27,6 +27,7 @@ window.PAGES["day"] = {
     ".day-chip{flex:0 0 auto;font-size:.78rem;font-weight:700;color:#2F7A72;border:1px solid rgba(47,122,114,.5);border-radius:999px;padding:3px 9px;text-decoration:none;background:#fff}",
     ".sugg-card{border:1.5px solid #17233D;border-radius:14px;padding:12px 14px;margin:10px 0;background:#fff}",
     ".sugg-pending{opacity:.75;border-style:dashed}",
+    ".sugg-new{border-color:#2F7A72;box-shadow:0 0 0 3px rgba(47,122,114,.45);transition:box-shadow 1.2s ease}",
     ".like-btn{flex:0 0 auto;border:1.5px solid #ccc;background:#fff;border-radius:999px;padding:5px 12px;font-weight:700;cursor:pointer}",
     ".like-btn.liked{background:#2F7A72;color:#fff;border-color:#2F7A72}",
     ".sugg-meta{color:#666;font-size:.82rem;margin-top:4px}",
@@ -85,7 +86,7 @@ window.PAGES["day"] = {
         <div class="sugg-actions">
           <button type="button" class="btn btn-ghost" data-sg-del="${sg.id}">刪除我的建議</button>
         </div>` : "");
-      return `<div class="sugg-card${pending ? " sugg-pending" : ""}">
+      return `<div class="sugg-card${pending ? " sugg-pending" : ""}" data-sg-card="${sg.id}">
         <div class="day-item" style="border-bottom:none;padding:0;">
           <span class="day-item-name"><b>${escHtml(sg.name)}</b>${sg.managerNote ? ` ${escHtml(sg.managerNote)}` : ""}</span>
           ${chips}
@@ -201,7 +202,8 @@ window.PAGES["day"] = {
     }
 
     // 提建議彈窗：分享卡 suggest=1 進來直接彈（預選分類），頁內按鈕同樣開彈窗。
-    // 送出後關閉彈窗、停在所選分類並捲到群友建議區看自己的建議；取消/✕/點背景回當日頁。
+    // 送出後關閉彈窗、停在所選分類，焦點捲到新建議那一條並短暫高亮；
+    // 關閉可用右上角✕、下方取消按鈕或點背景。
     function openSuggestModal() {
       closeSuggestModal();
       const cat = DAY_CATEGORIES.find((c) => c.key === tab);
@@ -211,7 +213,7 @@ window.PAGES["day"] = {
       const canSuggest = !(suggData && !suggData.canSuggest);
       overlay.innerHTML = `<div class="day-sugg-card day-form" role="dialog" aria-modal="true" aria-label="提建議">
         <button type="button" class="day-sugg-close" id="sgClose" aria-label="關閉">✕</button>
-        <p class="day-sugg-title">💡 我也提建議</p>
+        <p class="day-sugg-title">💡 提供個人的地點</p>
         <p class="day-sugg-sub">${escHtml(activity.title)}・第 ${dayNumber} 天${cat ? `・${cat.icon} ${cat.label}` : ""}</p>
         ${canSuggest ? `
         <label>分類</label>
@@ -228,7 +230,8 @@ window.PAGES["day"] = {
         : `<p class="join-note" style="margin-top:14px;">${suggData.groupBound
             ? "只有已確認的群組成員可以提建議（請先加入本活動群組）。"
             : "這個活動尚未綁定群組，目前只有管理者可以提建議。"}</p>
-        <button type="button" class="btn btn-teal btn-block" id="sgCancel" style="margin-top:14px;">知道了</button>`}
+        <button type="button" class="btn btn-ghost btn-block" id="sgCancel" style="margin-top:8px;">知道了</button>
+        `}
       </div>`;
       // 彈窗掛在頁面 root 內（position:fixed 不受影響）：mount 的 document 是 scoped 的，
       // getElementById 只找 root 內，掛 body 會查不到 sgClose 等元素而丟錯、背景變錯誤訊息
@@ -257,8 +260,17 @@ window.PAGES["day"] = {
           closeSuggestModal();
           await loadSuggestions();
           render();
-          const sec = document.getElementById("daySuggSection");
-          if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+          // 焦點移到新提出建議的那一條並短暫高亮（找不到才退回捲到建議區）
+          const card = res.suggestionId != null
+            ? document.querySelectorAll(`[data-sg-card="${res.suggestionId}"]`)[0] : null;
+          if (card) {
+            card.classList.add("sugg-new");
+            card.scrollIntoView({ behavior: "smooth", block: "center" });
+            setTimeout(() => card.classList.remove("sugg-new"), 2600);
+          } else {
+            const sec = document.getElementById("daySuggSection");
+            if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
           if (res.status === "pending") alert("住宿建議已送審，管理者核准後公開。");
         } catch (err) {
           msg.textContent = "送出失敗：" + (err.message || err);

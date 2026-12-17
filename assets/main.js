@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-67";
+const ASSETS_VERSION = "20261217-68";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -2224,12 +2224,13 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
     { type: "text", text: flexText(a.title, "旅行活動", 80), size: "xs", color: "#8a8a8a", wrap: true },
     { type: "text", text: flexText(sub, dateLabel, 60), weight: "bold", size: "lg", wrap: true, margin: "sm", color: accent },
   ]);
+  // 第1頁時間表卡只留查看當日行程；第2頁後分類卡才給提供地點按鈕
   const footer = (tab) => ({ type: "box", layout: "vertical", spacing: "sm", contents: [
     { type: "button", style: "primary", color: accent, height: "sm",
       action: { type: "uri", label: `查看當日行程${tab ? "・" + DAY_CATEGORIES.find((c) => c.key === tab).label : ""}`,
         uri: dayUrl(a.id, dayNumber, tab, token) } },
-    { type: "button", style: "secondary", height: "sm",
-      action: { type: "uri", label: "＋ 我也提建議", uri: dayUrl(a.id, dayNumber, tab, token, true) } },
+    ...(tab ? [{ type: "button", style: "secondary", height: "sm",
+      action: { type: "uri", label: "＋ 提供個人的地點", uri: dayUrl(a.id, dayNumber, tab, token, true) } }] : []),
   ] });
   const bubbles = [];
   // 第1頁：漸層色卡（第N天行程／活動標題／日期疊在色卡上）＋當天時間表全列。
