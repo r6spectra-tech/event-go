@@ -102,13 +102,6 @@ function render(data) {
       <span style="flex:1;">${escHtml(EVENT_LABEL[e.type] || e.type)}｜群組 ${escHtml(e.groupMasked)}${e.userMasked ? `｜userId ${escHtml(e.userMasked)}` : ""}</span>
       <span style="color:#999;">${escHtml(e.createdAt)}</span>
     </div>`).join("") : `<p style="color:#999;">尚無事件</p>`;
-  const clicksHtml = data.clicks.length ? data.clicks.map((c) => `
-    <div style="display:flex;gap:8px;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
-      <span style="flex:1;">${escHtml(c.displayName || "（未留名）")}（${escHtml(c.userMasked)}）
-        點「${escHtml(purposeLabel(c.purpose))}」
-        ${c.activityTitle ? `｜${escHtml(c.activityTitle)}` : ""}｜從${escHtml(CONTEXT_LABEL[c.contextType] || c.contextType)}點開</span>
-      <span style="color:#999;">${escHtml(c.clickedAt)}</span>
-    </div>`).join("") : `<p style="color:#999;">尚無 token 點擊（分享活動/調查卡後，有人點開就會記錄）</p>`;
   const boundHtml = (data.boundMembers || []).length ? data.boundMembers.map((m) => `
     <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
       <span style="flex:1;">${escHtml(m.displayName || "（未留名）")}（${escHtml(m.userMasked)}）
@@ -117,14 +110,29 @@ function render(data) {
         ${m.checkedAt ? `｜最後查核 ${escHtml(m.checkedAt)}` : ""}</span>
       <button class="btn btn-ghost" data-remove-member="${escHtml(m.activityId)}|${escHtml(m.userId)}">移除</button>
     </div>`).join("") : `<p style="color:#999;">尚無成員資格記錄（群友查看活動詳情/當日行程會自動查核記錄，管理者分享卡點開也會綁定）</p>`;
-  const tokensHtml = (data.managerTokens || []).length ? data.managerTokens.map((tk) => `
-    <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
-      <span style="flex:1;">${escHtml(purposeLabel(tk.purpose))}｜${escHtml(tk.activityTitle || tk.activityId)}
-        ｜${escHtml(tk.createdByName || "")} 分享 ${escHtml(tk.createdAt)}
-        ${tk.expiresAt ? `｜${escHtml(tk.expiresAt)} 失效` : ""}
-        ${tk.revokedAt ? `｜<strong style="color:#D8572A;">已撤銷 ${escHtml(tk.revokedAt)}</strong>` : ""}</span>
-      ${tk.revokedAt ? "" : `<button class="btn btn-ghost" data-revoke-token="${escHtml(tk.token)}">撤銷</button>`}
-    </div>`).join("") : `<p style="color:#999;">尚無管理者分享 token</p>`;
+  // 管理者分享 token＋最近點擊整合：依 token 分群，預設收合，標題顯示點擊筆數
+  const tokenGroupsHtml = (data.tokenGroups || []).length ? data.tokenGroups.map((g) => `
+    <details style="border-top:1px solid rgba(23,35,61,.1);padding:6px 0;">
+      <summary style="cursor:pointer;font-size:.88rem;line-height:1.6;">
+        ${escHtml(purposeLabel(g.purpose))}｜${escHtml(g.activityTitle || g.activityId)}
+        ${g.createdByName ? `｜${escHtml(g.createdByName)} 分享` : ""}${g.createdAt ? ` ${escHtml(g.createdAt)}` : ""}
+        ｜<strong>點擊 ${g.clickTotal} 筆</strong>
+        ${g.expiresAt ? `｜${escHtml(g.expiresAt)} 失效` : ""}
+        ${g.revokedAt ? `｜<strong style="color:#D8572A;">已撤銷 ${escHtml(g.revokedAt)}</strong>` : ""}
+      </summary>
+      <div style="margin:4px 0 2px 14px;">
+        ${g.clicks.length ? g.clicks.map((c) => `
+          <div style="display:flex;gap:8px;padding:5px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.86rem;">
+            <span style="flex:1;">${escHtml(c.displayName || "（未留名）")}（${escHtml(c.userMasked)}）
+              ｜從${escHtml(CONTEXT_LABEL[c.contextType] || c.contextType)}點開</span>
+            <span style="color:#999;">${escHtml(c.clickedAt)}</span>
+          </div>`).join("")
+          : `<p style="color:#999;font-size:.86rem;margin:4px 0;">尚無點擊</p>`}
+        ${g.clickTotal > g.clicks.length ? `<p style="color:#999;font-size:.8rem;margin:4px 0;">僅列最近 ${g.clicks.length} 筆</p>` : ""}
+        ${g.revokedAt ? "" : `<button class="btn btn-ghost" data-revoke-token="${escHtml(g.token)}" style="margin-top:6px;">撤銷這顆 token</button>`}
+      </div>
+    </details>`).join("")
+    : `<p style="color:#999;">尚無管理者分享 token（管理者分享活動/行程/調查卡後會出現，點開後點擊依 token 分群記錄）</p>`;
   app.innerHTML = `
     <div class="panel">
       <p class="panel-title">操作</p>
@@ -137,8 +145,7 @@ function render(data) {
     ${groupsHtml}
     <div class="panel"><p class="panel-title">最近群組事件</p>${eventsHtml}</div>
     <div class="panel"><p class="panel-title">成員資格記錄</p>${boundHtml}</div>
-    <div class="panel"><p class="panel-title">管理者分享 token</p>${tokensHtml}</div>
-    <div class="panel"><p class="panel-title">最近分享 token 點擊</p>${clicksHtml}</div>`;
+    <div class="panel"><p class="panel-title">管理者分享 token・最近點擊（依 token 分群）</p>${tokenGroupsHtml}</div>`;
   document.getElementById("reloadBtn").addEventListener("click", () => load(true));
   app.querySelectorAll("[data-bind-group]").forEach((btn) => btn.addEventListener("click", async () => {
     const sel = document.getElementById(btn.dataset.bindSel);

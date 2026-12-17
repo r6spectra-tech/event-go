@@ -1946,8 +1946,12 @@ export default {
             ).all(),
             env.DB.prepare("SELECT * FROM group_events ORDER BY created_at DESC, id DESC LIMIT 100").all(),
             env.DB.prepare(
-              `SELECT c.*,a.title AS act_title FROM share_token_clicks c
-               LEFT JOIN activities a ON a.id=c.activity_id ORDER BY c.clicked_at DESC, c.id DESC LIMIT 100`
+              `SELECT c.*,a.title AS act_title,t.created_by_name AS token_created_by_name,
+                 t.created_at AS token_created_at,t.revoked_at AS token_revoked_at
+               FROM share_token_clicks c
+               LEFT JOIN activities a ON a.id=c.activity_id
+               LEFT JOIN share_tokens t ON t.token=c.token
+               ORDER BY c.clicked_at DESC, c.id DESC LIMIT 500`
             ).all(),
             env.DB.prepare(
               `SELECT b.*,a.title AS act_title FROM activity_group_bindings b
@@ -1983,7 +1987,9 @@ export default {
           ).bind(todayTaipei()).all()).results;
           try {
             managerTokens = (await env.DB.prepare(
-              `SELECT t.*,a.title AS act_title FROM share_tokens t
+              `SELECT t.*,a.title AS act_title,
+                 (SELECT COUNT(*) FROM share_token_clicks c WHERE c.token=t.token) AS click_total
+               FROM share_tokens t
                LEFT JOIN activities a ON a.id=t.activity_id
                WHERE t.purpose LIKE 'manager_share%'
                ORDER BY t.created_at DESC LIMIT 100`).all()).results;
@@ -2006,6 +2012,41 @@ export default {
           for (const c of seenCounts) countsByGroup[c.group_id] = {
             seenTotal: Number(c.seen_total) || 0, seenInGroup: Number(c.seen_in_group) || 0,
           };
+          // token 點擊依 token 分群：管理者 token 全列（含 0 點擊），
+          // 非管理者 token 有點擊才出現；每組帶點擊者名單供前端收合展開。
+          const tokenGroupMap = new Map();
+          const ensureTokenGroup = (key, init) => {
+            if (!tokenGroupMap.has(key)) tokenGroupMap.set(key, { ...init, clicks: [] });
+            return tokenGroupMap.get(key);
+          };
+          for (const tk of managerTokens) ensureTokenGroup(tk.token, {
+            token: tk.token, tokenMasked: maskTailId(tk.token),
+            activityId: tk.activity_id, activityTitle: s(tk.act_title),
+            purpose: tk.purpose, createdByName: s(tk.created_by_name),
+            createdAt: formatTaipei(tk.created_at), createdAtRaw: s(tk.created_at),
+            expiresAt: formatTaipei(tk.expires_at), revokedAt: formatTaipei(tk.revoked_at),
+            clickTotal: Number(tk.click_total) || 0, lastClickedAtRaw: "",
+          });
+          for (const c of clicks) {
+            const g = ensureTokenGroup(c.token, {
+              token: c.token, tokenMasked: maskTailId(c.token),
+              activityId: c.activity_id, activityTitle: s(c.act_title),
+              purpose: c.purpose, createdByName: s(c.token_created_by_name),
+              createdAt: formatTaipei(c.token_created_at), createdAtRaw: s(c.token_created_at),
+              expiresAt: "", revokedAt: formatTaipei(c.token_revoked_at),
+              clickTotal: 0, lastClickedAtRaw: "",
+            });
+            g.clicks.push({
+              displayName: s(c.display_name), userMasked: maskTailId(c.user_id),
+              contextType: s(c.context_type), clickedAt: formatTaipei(c.clicked_at),
+            });
+            if (!g.lastClickedAtRaw) g.lastClickedAtRaw = s(c.clicked_at);
+            if (g.clickTotal < g.clicks.length) g.clickTotal = g.clicks.length;
+          }
+          const tokenGroups = [...tokenGroupMap.values()]
+            .sort((a, b) => String(b.lastClickedAtRaw || b.createdAtRaw)
+              .localeCompare(String(a.lastClickedAtRaw || a.createdAtRaw)))
+            .map(({ createdAtRaw, lastClickedAtRaw, ...g }) => g);
           return json({
             groups: chats.map((g) => {
               const counts = countsByGroup[g.group_id] || { seenTotal: 0, seenInGroup: 0 };
@@ -2049,6 +2090,7 @@ export default {
               createdAt: formatTaipei(tk.created_at),
               expiresAt: formatTaipei(tk.expires_at), revokedAt: formatTaipei(tk.revoked_at),
             })),
+            tokenGroups,
             clicks: clicks.map((c) => ({
               activityId: c.activity_id, activityTitle: s(c.act_title), pollId: c.poll_id,
               purpose: c.purpose, displayName: s(c.display_name),
