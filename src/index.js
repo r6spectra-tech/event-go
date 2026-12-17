@@ -2217,6 +2217,19 @@ export default {
           for (const c of seenCounts) countsByGroup[c.group_id] = {
             seenTotal: Number(c.seen_total) || 0, seenInGroup: Number(c.seen_in_group) || 0,
           };
+          // 已取得 ID = 群組發言取得 ∪ 點卡綁定成員（綁定該群活動者）去重
+          const seenIdsByGroup = {}, boundIdsByGroup = {};
+          try {
+            const { results: seenIds } = await env.DB.prepare(
+              "SELECT group_id,user_id FROM group_members_seen WHERE left_at IS NULL").all();
+            for (const r of seenIds) (seenIdsByGroup[r.group_id] ||= new Set()).add(r.user_id);
+          } catch (e) { if (!groupLogSchemaMissing(e)) throw e; }
+          try {
+            const { results: boundIds } = await env.DB.prepare(
+              `SELECT DISTINCT b.group_id,m.user_id FROM activity_members m
+               JOIN activity_group_bindings b ON b.activity_id=m.activity_id`).all();
+            for (const r of boundIds) (boundIdsByGroup[r.group_id] ||= new Set()).add(r.user_id);
+          } catch (e) { if (!groupLogSchemaMissing(e)) throw e; }
           // token 點擊依 token 分群：管理者 token 全列（含 0 點擊），
           // 非管理者 token 有點擊才出現；每組帶點擊者名單供前端收合展開。
           const tokenGroupMap = new Map();
@@ -2258,6 +2271,9 @@ export default {
             groups: chats.map((g) => {
               const counts = countsByGroup[g.group_id] || { seenTotal: 0, seenInGroup: 0 };
               const memberCount = g.member_count == null ? null : Number(g.member_count);
+              const seenSet = seenIdsByGroup[g.group_id] || new Set();
+              const boundSet = boundIdsByGroup[g.group_id] || new Set();
+              const obtainedCount = new Set([...seenSet, ...boundSet]).size;
               return {
                 groupId: g.group_id,
                 groupMasked: maskTailId(g.group_id), botPresent: Number(g.bot_present) === 1,
@@ -2266,8 +2282,9 @@ export default {
                 summaryError: s(g.summary_error),
                 seenTotal: counts.seenTotal, seenInGroup: counts.seenInGroup,
                 seenLeft: counts.seenTotal - counts.seenInGroup,
+                boundCount: boundSet.size, obtainedCount,
                 missingCount: memberCount == null ? null
-                  : Math.max(0, memberCount - counts.seenInGroup),
+                  : Math.max(0, memberCount - obtainedCount),
                 firstSeenAt: formatTaipei(g.first_seen_at), lastSeenAt: formatTaipei(g.last_seen_at),
                 joinedAt: formatTaipei(g.joined_at), leftAt: formatTaipei(g.left_at),
                 lastEventType: s(g.last_event_type),
