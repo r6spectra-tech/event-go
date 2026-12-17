@@ -134,7 +134,7 @@ window.PAGES["day"] = {
         <span class="section-label" id="daySuggSection" style="margin-top:18px;">💡 群友建議（依讚數排序）</span>
         ${sugg.length ? sugg.map(suggestionHtml).join("") : "<p class=\"join-note\">尚無群友建議，來提第一個吧</p>"}
         <p class="join-note">讚一人一次、可取消，僅已報名成功者可點（不含候補）；離群後讚自動取消。</p>
-        <button type="button" class="btn btn-teal btn-block" id="daySuggestBtn" style="margin-top:10px;">＋ 我也提建議${tab === "stay" ? "（送審）" : ""}</button>
+        <button type="button" class="btn btn-teal btn-block" id="daySuggestBtn" style="margin-top:10px;">＋ 提供個人的地點${tab === "stay" ? "（送審）" : ""}</button>
         <button type="button" class="btn btn-primary btn-block" id="dayShareBtn" style="margin-top:12px;">↗ 分享這天行程</button>
       `;
       wire();
