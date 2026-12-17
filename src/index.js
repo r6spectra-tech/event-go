@@ -526,7 +526,8 @@ async function fetchGroupMemberProfile(env, groupId, userId) {
   try {
     const resp = await fetch(
       `${lineApiBase(env)}/v2/bot/group/${encodeURIComponent(groupId)}/member/${encodeURIComponent(userId)}`,
-      { headers: { authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` } });
+      { headers: { authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+        signal: AbortSignal.timeout(5000) });
     const data = resp.ok ? await resp.json().catch(() => ({})) : {};
     return { status: resp.status, displayName: s(data.displayName) };
   } catch { return { status: 0, displayName: "" }; }
@@ -541,7 +542,8 @@ async function fetchGroupSummary(env, groupId) {
   const get = async (suffix) => {
     try {
       const resp = await fetch(
-        `${lineApiBase(env)}/v2/bot/${kind}/${encodeURIComponent(groupId)}${suffix}`, { headers });
+        `${lineApiBase(env)}/v2/bot/${kind}/${encodeURIComponent(groupId)}${suffix}`,
+        { headers, signal: AbortSignal.timeout(5000) }); // 逾時就降級顯示快取，不拖住群組記錄頁
       return resp.ok ? await resp.json().catch(() => null) : null;
     } catch { return null; }
   };
