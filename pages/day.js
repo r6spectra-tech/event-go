@@ -1,7 +1,7 @@
 /* 頁面：day（當日行程頁）
-   分享單日 Flex 卡點入：左上回活動詳情、右上明天（最後一天停用）、
+   分享單日 Flex 卡點入：左上回活動詳情、旁邊天數切換（第1天/第2天…點了直接跳該天）、
    分類 tabs（地點/景點/餐廳小吃/住宿，點哪張分類卡進來就預設該分頁，
-   分類區只列有連結的項目，行程列表照常全列）、
+   分類區只列有連結的項目且不帶主行程時間、不縮排，行程列表照常全列含時間縮排）、
    群友建議＋讚（👍一人一次可取消，僅已報名成功者）、我也提建議。
    提建議：已確認群組成員可提，景點/餐廳不審，住宿送審；管理員可刪/改分類/寫資訊/核准。 */
 window.PAGES = window.PAGES || {};
@@ -9,8 +9,11 @@ window.PAGES["day"] = {
   title: "當日行程",
   style: [
     ".day-wrap{max-width:640px;margin:0 auto;padding:16px 16px 48px}",
-    ".day-nav{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}",
+    ".day-nav{display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}",
     ".day-nav .btn{flex:0 0 auto}",
+    ".day-switch{display:flex;gap:6px;flex-wrap:wrap}",
+    ".day-switch-btn{padding:8px 12px;border-radius:999px;border:1.5px solid #17233D;background:#fff;font-weight:700;cursor:pointer;font-size:.9rem;white-space:nowrap}",
+    ".day-switch-btn.on{background:#17233D;color:#F6F1E4}",
     ".day-tabs{display:flex;gap:8px;margin:14px 0}",
     ".day-tab{flex:1;padding:10px 2px;border-radius:999px;border:1.5px solid #17233D;background:#fff;font-weight:700;cursor:pointer;font-size:.92rem;white-space:nowrap}",
     ".day-tab.on{background:#17233D;color:#F6F1E4}",
@@ -49,8 +52,9 @@ window.PAGES["day"] = {
     function itemRowHtml(item, extra, indent) {
       const chips = linkChipLabels(item.links || []).map((k) =>
         `<a class="day-chip" href="${escHtml(k.url)}" target="_blank" rel="noopener">${k.label}</a>`).join("");
-      // 時間欄固定寬：沒寫時間的項目留空欄縮排，對齊有時間項目的文字起始位置
-      const timeHtml = indent || item.time
+      // 主行程列表：時間欄固定寬，沒寫時間的項目留空欄縮排對齊；
+      // 分類分頁 indent=false：不顯示時間、不用縮排，靠左齊
+      const timeHtml = indent
         ? `<span class="day-time">${escHtml(item.time || "")}</span>` : "";
       const memoHtml = item.memo ? `<div class="day-item-memo">${escHtml(item.memo)}</div>` : "";
       return `<div class="day-item">${timeHtml}<span class="day-item-name">${escHtml(item.name)}${extra || ""}${memoHtml}</span>${chips}</div>`;
@@ -94,13 +98,13 @@ window.PAGES["day"] = {
       const sugg = ((suggData && suggData.suggestions) || [])
         .filter((x) => x.category === tab)
         .sort((x, y) => (y.likeCount || 0) - (x.likeCount || 0));
-      const isLast = dayNumber >= totalDays;
       document.getElementById("dayContent").innerHTML = `
         <div class="day-nav">
-          <button type="button" class="btn btn-ghost" id="dayBackBtn">‹ 回到活動詳情</button>
-          ${isLast
-            ? `<button type="button" class="btn btn-ghost" disabled>已是最後一天</button>`
-            : `<button type="button" class="btn btn-teal" id="dayNextBtn">明天 ›</button>`}
+          <button type="button" class="btn btn-ghost" id="dayBackBtn">‹ 回活動詳情</button>
+          <div class="day-switch">
+            ${Array.from({ length: totalDays }, (_, i) => i + 1).map((d) =>
+              `<button type="button" class="day-switch-btn${d === dayNumber ? " on" : ""}" data-day-switch="${d}">第${d}天</button>`).join("")}
+          </div>
         </div>
         <p class="detail-title">${escHtml(a.title)}</p>
         <p class="detail-meta">🗓️ ${escHtml(dayDateLabel(a, dayNumber))}（共 ${totalDays} 天）</p>
@@ -113,7 +117,7 @@ window.PAGES["day"] = {
         </div>
         <span class="section-label">${DAY_CATEGORIES.find((c) => c.key === tab).label}</span>
         ${catItems.length ? catItems.map((it) =>
-          itemRowHtml(it, it.consecutive ? ` <span style="color:#888;font-size:.82rem;">（連住・第 ${it.fromDay} 天起）</span>` : "", hasTime)).join("")
+          itemRowHtml(it, it.consecutive ? ` <span style="color:#888;font-size:.82rem;">（連住・第 ${it.fromDay} 天起）</span>` : "", false)).join("")
           : `<p class="join-note">${catAll.length ? "這一類的行程沒有附連結" : "這天沒有列出這一類的行程"}</p>`}
         <span class="section-label" style="margin-top:18px;">💡 群友建議（依讚數排序）</span>
         ${sugg.length ? sugg.map(suggestionHtml).join("") : "<p class=\"join-note\">尚無群友建議，來提第一個吧</p>"}
@@ -204,11 +208,13 @@ window.PAGES["day"] = {
     function wire() {
       document.getElementById("dayBackBtn").addEventListener("click", () =>
         goPage("detail", { id: activityId }));
-      const next = document.getElementById("dayNextBtn");
-      if (next) next.addEventListener("click", async () => {
-        dayNumber += 1; showForm = false; showEdit = false;
-        await loadSuggestions(); render(); window.scrollTo(0, 0);
-      });
+      document.querySelectorAll("[data-day-switch]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          const d = Number(btn.dataset.daySwitch);
+          if (!d || d === dayNumber) return;
+          dayNumber = d; showForm = false; showEdit = false;
+          await loadSuggestions(); render(); window.scrollTo(0, 0);
+        }));
       document.querySelectorAll("[data-day-tab]").forEach((btn) =>
         btn.addEventListener("click", () => { tab = btn.dataset.dayTab; render(); }));
       const editBtn = document.getElementById("dayEditBtn");

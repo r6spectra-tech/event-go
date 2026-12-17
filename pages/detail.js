@@ -105,6 +105,8 @@ window.PAGES["detail"] = {
         else if(seg.isMap) icon = "📍";
         else if(seg.isInstagram) icon = "📷";
         else if(seg.isAppleMap) icon = "🗺️";
+        else if(seg.isThreads) icon = "🧵";
+        else if(seg.isFacebook) icon = "📘";
         return `<a class="itinerary-inline-link" href="${seg.url}" target="_blank" rel="noopener">${icon}</a>`;
       });
       return `<li class="link-line">${timeHtml}${parts.join(" ")}${memoHtml(memos.join("・"))}</li>`;

@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-59";
+const ASSETS_VERSION = "20261217-60";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -325,6 +325,8 @@ const YOUTUBE_URL_RE = /^(https?:\/\/)?(www\.)?(youtube\.com|youtu\.be)\//i;
 const GMAP_URL_RE = /^(https?:\/\/)?(www\.)?(maps\.google\.|maps\.app\.goo\.gl|google\.com\/maps|goo\.gl\/maps)/i;
 const IG_URL_RE = /^(https?:\/\/)?(www\.)?(instagram\.com)\//i;
 const AMAP_URL_RE = /^(https?:\/\/)?(maps\.apple\.com|maps\.apple\.co|maps\.apple)\//i;
+const THREADS_URL_RE = /^(https?:\/\/)?(www\.)?(threads\.(com|net))\//i;
+const FB_URL_RE = /^(https?:\/\/)?(www\.|m\.)?(facebook\.com|fb\.com|fb\.watch)\//i;
 
 // 行程逐行解析：不管整行格式長怎樣，都直接找這一行裡有沒有網址，找到就抓出來當連結，
 // 其餘文字（含 | 或 ｜ 這種分隔符號）自動當標籤，比要求「整行必須剛好是網址」更不容易失敗
@@ -364,6 +366,8 @@ function parseItineraryLine(rawLine) {
       isMap: GMAP_URL_RE.test(url),
       isInstagram: IG_URL_RE.test(url),
       isAppleMap: AMAP_URL_RE.test(url),
+      isThreads: THREADS_URL_RE.test(url),
+      isFacebook: FB_URL_RE.test(url),
     });
     lastIndex = idx + url.length;
   });
@@ -883,10 +887,12 @@ function escHtml(v) {
 }
 const POLL_STATUS_LABEL = { open: "調查中", ended: "已結束調查", booked: "已訂位" };
 function pollStatusLabel(status) { return POLL_STATUS_LABEL[status] || "調查中"; }
-// 連結自動辨識：IG／YouTube／Google Map／Apple Map，其他 🔗
+// 連結自動辨識：IG／Threads／Facebook／YouTube／Google Map／Apple Map，其他 🔗
 function pollLinkKind(url) {
   const u = String(url || "");
   if (/instagram\.com/i.test(u)) return { icon: "📷", label: "Instagram" };
+  if (/(^|\.)threads\.(com|net)(\/|$)/i.test(u.replace(/^https?:\/\//i, ""))) return { icon: "🧵", label: "Threads" };
+  if (/(^|\.)(facebook\.com|fb\.com|fb\.watch)(\/|$)/i.test(u.replace(/^https?:\/\//i, ""))) return { icon: "📘", label: "Facebook" };
   if (/youtube\.com|youtu\.be/i.test(u)) return { icon: "▶️", label: "YouTube" };
   if (/maps\.app\.goo\.gl|google\.[^/]+\/maps|maps\.google\./i.test(u)) return { icon: "📍", label: "Google Map" };
   if (/maps\.apple\.com/i.test(u)) return { icon: "🗺️", label: "Apple Map" };
@@ -2172,7 +2178,8 @@ function linkChipLabels(links) {
   const kinds = links.map((u) => {
     const k = pollLinkKind(u);
     const short = k.label === "Google Map" || k.label === "Apple Map" ? "Map"
-      : k.label === "Instagram" ? "IG" : k.label === "YouTube" ? "YT" : "官網";
+      : k.label === "Instagram" ? "IG" : k.label === "YouTube" ? "YT"
+      : k.label === "Threads" ? "Threads" : k.label === "Facebook" ? "Facebook" : "官網";
     return { url: u, icon: k.icon, short };
   });
   const counts = {};

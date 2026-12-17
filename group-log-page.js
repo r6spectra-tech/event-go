@@ -8,7 +8,14 @@ const EVENT_LABEL = {
 };
 const PURPOSE_LABEL = {
   activity_detail: "活動詳情", poll: "查看調查名單", poll_manage: "調查管理",
+  manager_share: "管理者分享・活動", manager_share_poll: "管理者分享・調查",
+  manager_share_poll_manage: "管理者分享・調查管理",
 };
+function purposeLabel(p) {
+  if (/^manager_share_itinerary_day_(\d+)$/.test(p || "")) return `管理者分享・第 ${RegExp.$1} 天行程`;
+  if (/^itinerary_day_(\d+)$/.test(p || "")) return `第 ${RegExp.$1} 天行程`;
+  return PURPOSE_LABEL[p] || p;
+}
 const CONTEXT_LABEL = {
   group: "群組", room: "多人聊天", utou: "一對一", external: "外部瀏覽器", none: "未知",
 };
@@ -23,7 +30,12 @@ async function load(refresh) {
     render(data);
   } catch (e) {
     app.innerHTML = `<div class="empty">讀取失敗：${escHtml(e.message || e)}<br>
-      若是尚未啟用，請先在 D1 執行 import-group-log SQL，再把官方帳號拉進群組測試。</div>`;
+      若是尚未啟用，請先在 D1 執行 import-group-log SQL，再把官方帳號拉進群組測試。<br>
+      <button class="btn btn-primary" id="retryBtn" style="margin-top:12px;">重新讀取</button></div>`;
+    document.getElementById("retryBtn").addEventListener("click", () => {
+      app.innerHTML = `<div class="loading">讀取群組記錄中…</div>`;
+      load();
+    });
   }
 }
 function render(data) {
@@ -77,10 +89,24 @@ function render(data) {
   const clicksHtml = data.clicks.length ? data.clicks.map((c) => `
     <div style="display:flex;gap:8px;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
       <span style="flex:1;">${escHtml(c.displayName || "（未留名）")}（${escHtml(c.userMasked)}）
-        點「${escHtml(PURPOSE_LABEL[c.purpose] || c.purpose)}」
+        點「${escHtml(purposeLabel(c.purpose))}」
         ${c.activityTitle ? `｜${escHtml(c.activityTitle)}` : ""}｜從${escHtml(CONTEXT_LABEL[c.contextType] || c.contextType)}點開</span>
       <span style="color:#999;">${escHtml(c.clickedAt)}</span>
     </div>`).join("") : `<p style="color:#999;">尚無 token 點擊（分享活動/調查卡後，有人點開就會記錄）</p>`;
+  const boundHtml = (data.boundMembers || []).length ? data.boundMembers.map((m) => `
+    <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
+      <span style="flex:1;">${escHtml(m.displayName || "（未留名）")}（${escHtml(m.userMasked)}）
+        ｜${escHtml(m.activityTitle || m.activityId)}｜點卡綁定 ${escHtml(m.boundAt)}</span>
+      <button class="btn btn-ghost" data-remove-member="${escHtml(m.activityId)}|${escHtml(m.userId)}">移除</button>
+    </div>`).join("") : `<p style="color:#999;">尚無點卡綁定成員（管理者分享活動/行程/調查卡，有人點開就會綁定）</p>`;
+  const tokensHtml = (data.managerTokens || []).length ? data.managerTokens.map((tk) => `
+    <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
+      <span style="flex:1;">${escHtml(purposeLabel(tk.purpose))}｜${escHtml(tk.activityTitle || tk.activityId)}
+        ｜${escHtml(tk.createdByName || "")} 分享 ${escHtml(tk.createdAt)}
+        ${tk.expiresAt ? `｜${escHtml(tk.expiresAt)} 失效` : ""}
+        ${tk.revokedAt ? `｜<strong style="color:#D8572A;">已撤銷 ${escHtml(tk.revokedAt)}</strong>` : ""}</span>
+      ${tk.revokedAt ? "" : `<button class="btn btn-ghost" data-revoke-token="${escHtml(tk.token)}">撤銷</button>`}
+    </div>`).join("") : `<p style="color:#999;">尚無管理者分享 token</p>`;
   app.innerHTML = `
     <div class="panel">
       <p class="panel-title">操作</p>
@@ -92,8 +118,23 @@ function render(data) {
     </div>
     ${groupsHtml}
     <div class="panel"><p class="panel-title">最近群組事件</p>${eventsHtml}</div>
+    <div class="panel"><p class="panel-title">點卡綁定成員</p>${boundHtml}</div>
+    <div class="panel"><p class="panel-title">管理者分享 token</p>${tokensHtml}</div>
     <div class="panel"><p class="panel-title">最近分享 token 點擊</p>${clicksHtml}</div>`;
   document.getElementById("reloadBtn").addEventListener("click", () => load(true));
+  app.querySelectorAll("[data-remove-member]").forEach((btn) => btn.addEventListener("click", async () => {
+    const [activityId, userId] = btn.dataset.removeMember.split("|");
+    if (!confirm("移除這位綁定成員？移除後他失去點卡綁定資格（群組查核不受影響）。")) return;
+    btn.disabled = true;
+    try { await removeBoundMember(activityId, userId); await load(); }
+    catch (e) { alert("移除失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
+  app.querySelectorAll("[data-revoke-token]").forEach((btn) => btn.addEventListener("click", async () => {
+    if (!confirm("撤銷這顆分享 token？撤銷後再點該卡不再綁定成員（已綁定者不受影響）。")) return;
+    btn.disabled = true;
+    try { await revokeShareToken(btn.dataset.revokeToken); await load(); }
+    catch (e) { alert("撤銷失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
   document.getElementById("refreshNamesBtn").addEventListener("click", async (ev) => {
     ev.target.disabled = true;
     const msg = document.getElementById("opMsg");
