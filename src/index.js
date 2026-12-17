@@ -478,6 +478,10 @@ function pollToObj(r, extra = {}) {
     linkUrls, linkUrl: linkUrls[0] || "",
     status: POLL_STATUSES.includes(r.status) ? r.status : "open",
     createdByName: s(r.created_by_name), createdAt: formatTaipei(r.created_at),
+    // 綁定每日行程地點（欄位由 import-poll-place SQL 建立，未跑時為 null，不影響原功能）
+    dayNumber: r.day_number == null ? null : Number(r.day_number),
+    placeName: s(r.place_name),
+    suggestionId: r.suggestion_id == null ? null : Number(r.suggestion_id),
     endedAt: formatTaipei(r.ended_at), endedTotal: r.ended_total == null ? null : Number(r.ended_total),
     bookedAt: formatTaipei(r.booked_at), bookedTotal: r.booked_total == null ? null : Number(r.booked_total),
     ...extra,
@@ -491,6 +495,54 @@ async function pollTotals(env, pollId) {
 }
 async function getPollRow(env, pollId) {
   return pollQuery(() => env.DB.prepare("SELECT * FROM polls WHERE id=?").bind(Number(pollId)).first());
+}
+// 調查綁定每日行程地點：day_number＋place_name 快照（群友建議另存 suggestion_id）。
+// 欄位由 import-poll-place SQL 建立；未跑 SQL 時不帶綁定的建立/修改照常，
+// 帶綁定回 503 提示先跑 SQL。一個地點同時只綁一個進行中（open）調查。
+const POLL_PLACE_503 = "調查綁定地點功能尚未啟用（欄位未建立，請先執行 import-poll-place SQL）";
+function pollPlaceSchemaMissing(err) {
+  return /(no such column|has no column named)[^\n]*(day_number|place_name|suggestion_id)/.test(String(err && err.message || err));
+}
+async function assertPollPlaceFree(env, activityId, binding, excludePollId) {
+  if (!binding) return;
+  let row;
+  try {
+    row = binding.suggestionId
+      ? await env.DB.prepare(
+          "SELECT id,title FROM polls WHERE activity_id=? AND status='open' AND suggestion_id=? AND id<>? LIMIT 1"
+        ).bind(activityId, binding.suggestionId, excludePollId || 0).first()
+      : await env.DB.prepare(
+          "SELECT id,title FROM polls WHERE activity_id=? AND status='open' AND day_number=? AND place_name=? AND suggestion_id IS NULL AND id<>? LIMIT 1"
+        ).bind(activityId, binding.dayNumber, binding.placeName, excludePollId || 0).first();
+  } catch (err) {
+    if (pollPlaceSchemaMissing(err)) throw new ApiError(503, POLL_PLACE_503);
+    throw err;
+  }
+  if (row) throw new ApiError(409, `這個地點已有進行中的調查「${s(row.title)}」，請先結束它再發起新的`);
+}
+// body.binding = { dayNumber, placeName, suggestionId } 或 null（不綁定）；
+// 回傳正規化綁定或 null。建議綁定以建議列為準（天數/名稱快照取建議本身）。
+async function normalizePollBinding(env, activityId, raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const suggestionId = Number(raw.suggestionId) || null;
+  if (suggestionId) {
+    let sg = null;
+    try {
+      sg = await env.DB.prepare("SELECT * FROM itinerary_suggestions WHERE id=?").bind(suggestionId).first();
+    } catch (err) {
+      if (/no such table: itinerary_suggestions/.test(String(err && err.message || err))) {
+        throw new ApiError(503, "群友建議功能尚未啟用（資料表未建立）");
+      }
+      throw err;
+    }
+    if (!sg || sg.activity_id !== activityId) throw new ApiError(400, "找不到要綁定的群友建議地點");
+    return { dayNumber: Number(sg.day_number) || 1, placeName: s(sg.name).slice(0, 100), suggestionId };
+  }
+  const dayNumber = Number(raw.dayNumber);
+  const placeName = s(raw.placeName).trim().slice(0, 100);
+  if (!Number.isInteger(dayNumber) || dayNumber < 1 || dayNumber > 10) throw new ApiError(400, "綁定天數不正確");
+  if (!placeName) throw new ApiError(400, "請選擇要綁定的地點");
+  return { dayNumber, placeName, suggestionId: null };
 }
 
 // ---------- 群組綁定與車長申請 ----------
@@ -2035,10 +2087,23 @@ export default {
         const title = s(body.title).trim().slice(0, 100);
         if (!title) throw new ApiError(400, "請輸入調查標題");
         const linkUrls = normalizePollLinks(body);
-        const ins = await pollQuery(() => env.DB.prepare(
-          "INSERT INTO polls (activity_id,title,link_url,status,created_by,created_by_name,created_at) VALUES (?,?,?,'open',?,?,?)"
-        ).bind(id, title, JSON.stringify(linkUrls), user.userId, displayName, nowIso()).run());
-        return json({ ok: true, pollId: Number(ins.meta.last_row_id) });
+        const binding = await normalizePollBinding(env, id, body.binding);
+        await assertPollPlaceFree(env, id, binding, 0);
+        let ins;
+        try {
+          ins = binding
+            ? await pollQuery(() => env.DB.prepare(
+                "INSERT INTO polls (activity_id,title,link_url,status,created_by,created_by_name,created_at,day_number,place_name,suggestion_id) VALUES (?,?,?,'open',?,?,?,?,?,?)"
+              ).bind(id, title, JSON.stringify(linkUrls), user.userId, displayName, nowIso(),
+                binding.dayNumber, binding.placeName, binding.suggestionId).run())
+            : await pollQuery(() => env.DB.prepare(
+                "INSERT INTO polls (activity_id,title,link_url,status,created_by,created_by_name,created_at) VALUES (?,?,?,'open',?,?,?)"
+              ).bind(id, title, JSON.stringify(linkUrls), user.userId, displayName, nowIso()).run());
+        } catch (err) {
+          if (pollPlaceSchemaMissing(err)) throw new ApiError(503, POLL_PLACE_503);
+          throw err;
+        }
+        return json({ ok: true, pollId: Number(ins.meta.last_row_id), binding });
       }
       if (pollId && method === "PATCH" && seg.length === 3) {
         const poll = await getPollRow(env, pollId);
@@ -2049,6 +2114,26 @@ export default {
         const title = s(body.title).trim().slice(0, 100);
         if (!title) throw new ApiError(400, "請輸入調查標題");
         const linkUrls = normalizePollLinks(body);
+        // body 沒帶 binding = 綁定不動；帶 null = 解除綁定；帶物件 = 改綁
+        if (Object.prototype.hasOwnProperty.call(body, "binding")) {
+          const binding = await normalizePollBinding(env, poll.activity_id, body.binding);
+          if (poll.status === "open") await assertPollPlaceFree(env, poll.activity_id, binding, pollId);
+          try {
+            await pollQuery(() => env.DB.prepare(
+              "UPDATE polls SET title=?,link_url=?,day_number=?,place_name=?,suggestion_id=? WHERE id=?"
+            ).bind(title, JSON.stringify(linkUrls),
+              binding ? binding.dayNumber : null, binding ? binding.placeName : null,
+              binding ? binding.suggestionId : null, pollId).run());
+          } catch (err) {
+            if (pollPlaceSchemaMissing(err)) {
+              if (binding) throw new ApiError(503, POLL_PLACE_503);
+              // 未跑 SQL 本來就沒有綁定，解除綁定退回原更新即可
+              await pollQuery(() => env.DB.prepare("UPDATE polls SET title=?,link_url=? WHERE id=?")
+                .bind(title, JSON.stringify(linkUrls), pollId).run());
+            } else throw err;
+          }
+          return json({ ok: true, pollId, title, linkUrls, binding });
+        }
         await pollQuery(() => env.DB.prepare("UPDATE polls SET title=?,link_url=? WHERE id=?")
           .bind(title, JSON.stringify(linkUrls), pollId).run());
         return json({ ok: true, pollId, title, linkUrls });
@@ -2062,6 +2147,12 @@ export default {
         const status = s(body.status);
         if (!POLL_STATUSES.includes(status)) throw new ApiError(400, "狀態不正確");
         if (status === poll.status) return json({ ok: true, status, unchanged: true });
+        if (status === "open" && poll.day_number != null) {
+          await assertPollPlaceFree(env, poll.activity_id, {
+            dayNumber: Number(poll.day_number), placeName: s(poll.place_name),
+            suggestionId: poll.suggestion_id == null ? null : Number(poll.suggestion_id),
+          }, pollId);
+        }
         const totals = await pollTotals(env, pollId);
         const stmts = [];
         if (status === "ended") {

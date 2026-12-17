@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-77";
+const ASSETS_VERSION = "20261217-78";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -992,13 +992,108 @@ function pollLinks(poll) {
   if (poll && Array.isArray(poll.linkUrls)) return poll.linkUrls.filter(Boolean);
   return poll && poll.linkUrl ? [poll.linkUrl] : [];
 }
-async function createPoll(activityId, title, linkUrls, displayName) {
+async function createPoll(activityId, title, linkUrls, displayName, binding) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/polls`,
-    { method: "POST", auth: true, body: { title, linkUrls, displayName } });
+    { method: "POST", auth: true, body: { title, linkUrls, displayName, binding: binding || null } });
 }
-async function updatePoll(pollId, title, linkUrls) {
+async function updatePoll(pollId, title, linkUrls, binding) {
+  const body = { title, linkUrls };
+  if (binding !== undefined) body.binding = binding;
   return cfApi(`/api/polls/${encodeURIComponent(pollId)}`,
-    { method: "PATCH", auth: true, body: { title, linkUrls } });
+    { method: "PATCH", auth: true, body });
+}
+// 調查綁定地點標籤：第N天・地點名稱（未綁定回空字串）
+function pollPlaceLabel(poll) {
+  return poll && poll.dayNumber ? `第 ${poll.dayNumber} 天・${poll.placeName || ""}` : "";
+}
+// 綁定地點欄位組（發起/修改共用）：選天數→選該天地點（主行程項目＋群友建議），
+// 也可不綁定。回傳 getter：null=不綁定，{dayNumber,placeName,suggestionId}=綁定。
+function pollBindingFieldsHtml() {
+  return `<div class="poll-bind-fields"></div>`;
+}
+function wirePollBindingFields(container, activity, initial) {
+  const totalDays = activity ? activityDayLines(activity).length : 0;
+  if (!totalDays) {
+    container.innerHTML = `<p class="join-note">這個活動沒有逐日行程，調查不綁定地點。</p>`;
+    return () => null;
+  }
+  container.innerHTML = `
+    <div style="display:flex;gap:8px;">
+      <select class="poll-bind-day" style="flex:0 0 38%;min-width:0;">
+        <option value="0">不綁定地點</option>
+        ${Array.from({ length: totalDays }, (_, i) => i + 1)
+          .map((d) => `<option value="${d}">第 ${d} 天</option>`).join("")}
+      </select>
+      <select class="poll-bind-place" style="flex:1;min-width:0;" disabled>
+        <option value="">先選天數</option>
+      </select>
+    </div>
+    <p class="join-note" style="margin-top:6px;">綁定後，每日行程頁與分享卡該地點後會出現「+N 人」膠囊，點了進這個調查。一個地點同時只綁一個進行中調查。</p>`;
+  const daySel = container.querySelector(".poll-bind-day");
+  const placeSel = container.querySelector(".poll-bind-place");
+  let options = [], loadedDay = 0;
+  async function loadPlaces(day) {
+    loadedDay = 0;
+    placeSel.disabled = true;
+    placeSel.innerHTML = `<option value="">載入地點中…</option>`;
+    const seen = new Set();
+    options = [];
+    dayItems(activity, day).forEach((it) => {
+      if (!it.name || seen.has(it.name)) return;
+      seen.add(it.name);
+      options.push({ dayNumber: day, placeName: it.name, suggestionId: null, label: it.name });
+    });
+    try {
+      const sugg = (await fetchDaySuggestions(activity.id, day)).suggestions || [];
+      sugg.forEach((sg) => options.push({
+        dayNumber: day, placeName: sg.name, suggestionId: sg.id,
+        label: `💡 ${sg.name}（群友建議）`,
+      }));
+    } catch (e) { console.warn("群友建議載入失敗，綁定選單只有主行程地點", e); }
+    // 原綁定地點不在清單（主行程已改名/建議已刪）時補快照選項，避免默默被改掉
+    if (initial && initial.dayNumber === day && !options.some((o) =>
+      initial.suggestionId ? o.suggestionId === initial.suggestionId
+        : (!o.suggestionId && o.placeName === initial.placeName))) {
+      options.unshift({ ...initial, label: `${initial.placeName}（原綁定）` });
+    }
+    placeSel.innerHTML = options.length
+      ? options.map((o, i) => `<option value="${i}">${escHtml(o.label)}</option>`).join("")
+      : `<option value="">這天沒有地點可綁</option>`;
+    if (initial && initial.dayNumber === day) {
+      const idx = options.findIndex((o) => initial.suggestionId
+        ? o.suggestionId === initial.suggestionId
+        : (!o.suggestionId && o.placeName === initial.placeName));
+      if (idx >= 0) placeSel.value = String(idx);
+    }
+    placeSel.disabled = !options.length;
+    loadedDay = day;
+  }
+  daySel.addEventListener("change", () => {
+    const day = Number(daySel.value) || 0;
+    if (!day) {
+      options = []; loadedDay = 0;
+      placeSel.disabled = true;
+      placeSel.innerHTML = `<option value="">先選天數</option>`;
+      return;
+    }
+    loadPlaces(day);
+  });
+  if (initial && initial.dayNumber >= 1 && initial.dayNumber <= totalDays) {
+    daySel.value = String(initial.dayNumber);
+    loadPlaces(initial.dayNumber);
+  }
+  return () => {
+    const day = Number(daySel.value) || 0;
+    if (!day) return null;
+    if (loadedDay !== day) {
+      // 地點清單還沒載完就送出：原綁定照舊，否則請使用者等一下
+      if (initial && initial.dayNumber === day) return { ...initial };
+      return { dayNumber: day, placeName: "", suggestionId: null };
+    }
+    const o = options[Number(placeSel.value)];
+    if (!o) return { dayNumber: day, placeName: "", suggestionId: null };
+    return { dayNumber: o.dayNumber, placeName: o.placeName, suggestionId: o.suggestionId };
+  };
 }
 // 連結欄位組（發起/修改共用）：每列一個連結輸入＋辨識圖示＋刪除，旁邊「＋」新增一列
 function pollLinkFieldsHtml() {
@@ -1078,6 +1173,8 @@ async function sharePoll(activity, poll) {
     body: { type: "box", layout: "vertical", spacing: "sm", contents: [
       { type: "text", text: flexText(activity && activity.title, "旅行活動", 100), size: "sm", color: "#8a8a8a", wrap: true },
       { type: "text", text: `🗳️ ${flexText(poll.title, "活動調查", 100)}`, weight: "bold", size: "lg", wrap: true },
+      pollPlaceLabel(poll) ? { type: "text", text: `📍 ${flexText(pollPlaceLabel(poll), "", 60)}`,
+        size: "sm", color: "#555555", wrap: true } : null,
       { type: "text", text: `${pollStatusLabel(poll.status)}・目前共 ${poll.total || 0} 人（${poll.groups || 0} 組）`,
         size: "sm", color: "#2F7A72", weight: "bold", margin: "md", wrap: true },
       kind ? { type: "text", text: `${kind.icon} 附${links.length > 1 ? links.length + " 個" : kind.label}連結，點開名單頁可看`, size: "xs", color: "#888888", wrap: true } : null,
@@ -2247,7 +2344,17 @@ function flexLinkChips(links) {
     flex: 0, margin: "sm", action: { type: "uri", label: k.label.slice(0, 20), uri: k.url.slice(0, 1000) },
   }));
 }
-function flexItemRow(item, extra) {
+// 調查人數膠囊（第9號樣式）：淺綠底深綠字「+N 人」，點了進該地點調查。
+// 人數是分享當下數字，重新分享才更新；Flex 無法顯示個人參加狀態。
+function flexPollBadge(poll, token) {
+  if (!poll) return null;
+  const label = `+${poll.total || 0} 人`;
+  return { type: "box", layout: "horizontal", flex: 0, margin: "sm",
+    backgroundColor: "#E6F2EF", cornerRadius: "md", paddingAll: "4px",
+    action: { type: "uri", label: label.slice(0, 20), uri: pollUrl(poll, false, token) },
+    contents: [{ type: "text", text: label, size: "xs", color: "#2F7A72", weight: "bold" }] };
+}
+function flexItemRow(item, extra, pollBadge) {
   return { type: "box", layout: "horizontal", spacing: "sm", margin: "md", contents: [
     { type: "box", layout: "vertical", flex: 1, contents: [
       { type: "text", text: flexText(item.name, "（未命名）", 60) + (extra || ""), size: "sm", wrap: true },
@@ -2255,6 +2362,7 @@ function flexItemRow(item, extra) {
         color: "#888888", wrap: true, margin: "xs" }] : []),
     ] },
     ...flexLinkChips(item.links || []),
+    ...(pollBadge ? [pollBadge] : []),
   ] };
 }
 // 每次分享隨機挑一組漸層色票：第1頁色卡用 Flex box 的 linearGradient
@@ -2266,7 +2374,12 @@ const DAY_SHARE_PALETTES = [
   ["#9D4EDD", "#FF8FA3"], ["#1D4ED8", "#38BDF8"], ["#BE185D", "#FB923C"],
   ["#365314", "#84CC16"], ["#334155", "#94A3B8"], ["#7C2D12", "#EA580C"],
 ];
-function buildDayShareCarousel(a, dayNumber, suggestions, token) {
+function buildDayShareCarousel(a, dayNumber, suggestions, token, polls) {
+  const openPolls = (polls || []).filter((x) => x.status === "open" && x.dayNumber);
+  const pollForItem = (it) => openPolls.find((x) => !x.suggestionId &&
+    x.placeName === it.name &&
+    (x.dayNumber === dayNumber || (it.consecutive && x.dayNumber === it.fromDay))) || null;
+  const pollForSuggestion = (sg) => openPolls.find((x) => x.suggestionId === sg.id) || null;
   const items = dayItems(a, dayNumber);
   const dateLabel = dayDateLabel(a, dayNumber);
   const paletteIndex = Math.floor(Math.random() * DAY_SHARE_PALETTES.length);
@@ -2313,6 +2426,7 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
               color: "#888888", wrap: true, margin: "xs" }] : []),
           ] },
           ...(it.links.length ? [{ type: "text", text: linkChipLabels(it.links).map((k) => k.icon).join(""), size: "xs", flex: 0 }] : []),
+          ...(pollForItem(it) ? [flexPollBadge(pollForItem(it), token)] : []),
         ] })),
         items.length > shown.length
           ? { type: "text", text: `…還有 ${items.length - shown.length} 項，點開查看`, size: "xs", color: "#888888", margin: "md" } : null,
@@ -2332,14 +2446,16 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
     if (!catItems.length && !catSugg.length) continue;
     const contents = [...head(`${cat.icon} ${cat.label}・${dateLabel}`)];
     catItems.slice(0, 8).forEach((it) => contents.push(flexItemRow(it,
-      it.consecutive ? `（連住・第 ${it.fromDay} 天起）` : "")));
+      it.consecutive ? `（連住・第 ${it.fromDay} 天起）` : "",
+      flexPollBadge(pollForItem(it), token))));
     if (catSugg.length) {
       if (catItems.length) contents.push({ type: "separator", margin: "lg" });
       contents.push({ type: "text", text: "💡 群友建議（依讚數排序）", size: "xs", color: "#D8572A",
         weight: "bold", margin: "md" });
       catSugg.slice(0, 8).forEach((sg) => {
         contents.push(flexItemRow({ name: sg.name, links: sg.links },
-          `（${sg.createdByName || "群友"}提供）👍 ${sg.likeCount || 0}`));
+          `（${sg.createdByName || "群友"}提供）👍 ${sg.likeCount || 0}`,
+          flexPollBadge(pollForSuggestion(sg), token)));
         if (sg.managerNote && String(sg.managerNote).trim()) contents.push({ type: "text", text: flexText(sg.managerNote, "（備註）", 80),
           size: "xs", color: "#555555", wrap: true, margin: "xs" });
       });
@@ -2364,14 +2480,16 @@ async function shareDay(a, dayNumber) {
     copyLink(dayUrl(a.id, dayNumber, null, ""));
     return;
   }
-  let suggestions = [];
+  let suggestions = [], polls = [];
   try { suggestions = (await fetchDaySuggestions(a.id, dayNumber)).suggestions || []; }
   catch (e) { console.warn("建議載入失敗，分享卡不含群友建議", e); }
+  try { polls = (await fetchPolls(a.id)).polls || []; }
+  catch (e) { console.warn("調查載入失敗，分享卡不含調查人數", e); }
   const token = await issueShareToken(a.id, null, `itinerary_day_${dayNumber}`);
   try {
     const res = await liff.shareTargetPicker([{ type: "flex",
       altText: flexText(`【${dayDateLabel(a, dayNumber)}行程】${a.title}`, "行程分享", 400),
-      contents: buildDayShareCarousel(a, dayNumber, suggestions, token) }]);
+      contents: buildDayShareCarousel(a, dayNumber, suggestions, token, polls) }]);
     if (!res || res.status !== "success") alert("分享未送出（已取消或 LINE 未接受），請再試一次。");
   } catch (e) { reportShareError(e); }
 }
