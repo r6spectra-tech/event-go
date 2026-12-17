@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-82";
+const ASSETS_VERSION = "20261217-83";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -227,7 +227,7 @@ async function hashUserId(userId) {
   }
 }
 
-// 活動列表：公開可快取 API。forceRefresh（管理頁/更新鈕）加時間戳避開 edge 快取，
+// 活動列表：公開可快取 API。forceRefresh（管理頁）加時間戳避開 edge 快取，
  // 並在已登入時補上 bankInfo/groupUrl（公開 API 不含這兩欄，管理編輯頁需要原值，
  // 否則存檔會把匯款資訊與群組連結洗掉；來源是驗證後的 payment 查詢）。
 async function mergePrivateActivityFields(list) {
@@ -1221,7 +1221,7 @@ function scheduleIdle(fn){
 }
 
 /* ============================================================
-   網址參數解析＋「更新」按鈕
+   網址參數解析＋回頁面自動重抓
    （list/detail/me 不再用 localStorage 暫存先畫：直接打 /api，載入中顯示 skeleton）
    ============================================================ */
 // 透過 https://liff.line.me/{liffId}/xxx.html?id=yyy 這種網址帶路徑+參數時，LINE 不一定會把
@@ -1240,57 +1240,22 @@ function getRealQueryParams() {
   return params;
 }
 
-function formatCacheTime(ts) {
-  if (!ts) return "尚未讀取";
-  const d = new Date(ts);
-  const y = d.getFullYear(), m = d.getMonth() + 1, day = d.getDate();
-  const hh = String(d.getHours()).padStart(2, "0"), mm = String(d.getMinutes()).padStart(2, "0");
-  return `${y}/${m}/${day} ${hh}:${mm}`;
-}
-
-const REFRESH_COOLDOWN_SEC = 5; // 公開 API 有 edge 快取，連按成本低，只防連點
-
-// 幫「更新」按鈕接上：點擊→執行 onRefresh()→按鈕變灰倒數 5 秒→恢復可點
-// timeLabelEl 會被更新成「本頁面最後編輯時間：yyyy/M/d HH:mm」
-function setupRefreshButton(btnEl, timeLabelEl, fetchedAt, onRefresh) {
-  let timer = null;
-
-  function paintTime(ts) {
-    if (timeLabelEl) timeLabelEl.textContent = `本頁面最後編輯時間：${formatCacheTime(ts)}`;
-  }
-  paintTime(fetchedAt);
-
-  function startCooldown() {
-    let remaining = REFRESH_COOLDOWN_SEC;
-    btnEl.disabled = true;
-    btnEl.textContent = `更新中…`;
-    setTimeout(() => {
-      btnEl.textContent = `更新 (${remaining}s)`;
-      timer = setInterval(() => {
-        remaining -= 1;
-        if (remaining <= 0) {
-          clearInterval(timer);
-          btnEl.disabled = false;
-          btnEl.textContent = "更新";
-        } else {
-          btnEl.textContent = `更新 (${remaining}s)`;
-        }
-      }, 1000);
-    }, 300); // 讓「更新中…」先短暫顯示一下，使用者才看得出真的有在動作
-  }
-
-  btnEl.addEventListener("click", async () => {
-    if (btnEl.disabled) return;
-    btnEl.disabled = true;
-    btnEl.textContent = "檢查中…";
-    try {
-      const newFetchedAt = await onRefresh();
-      if (newFetchedAt) paintTime(newFetchedAt);
-    } catch (e) {
-      alert("更新失敗：" + (e.message || e));
-    } finally {
-      startCooldown();
-    }
+// 回到頁面（visibilitychange 變 visible）自動靜默重抓：節流 30 秒內不重複打 API
+// （公開 API 本身有 edge 快取 60/120 秒，太頻繁也拿不到新資料，只多算請求）。
+// root 是該頁的根元素：離開該頁（root 已不在 DOM）就不再觸發，避免改到下一頁。
+// onRefresh 內部自行比對、有變動才重繪；失敗靜默，下次回頁面再試。
+const AUTO_REFRESH_MIN_INTERVAL_MS = 30000;
+function setupAutoRefresh(root, onRefresh) {
+  let lastFetchAt = Date.now();
+  let inFlight = false;
+  document.addEventListener("visibilitychange", async () => {
+    if (document.visibilityState !== "visible") return;
+    if (root && !root.isConnected) return;
+    if (inFlight || Date.now() - lastFetchAt < AUTO_REFRESH_MIN_INTERVAL_MS) return;
+    inFlight = true;
+    lastFetchAt = Date.now();
+    try { await onRefresh(); } catch (e) { /* 靜默：畫面維持舊資料，下次回頁面再試 */ }
+    inFlight = false;
   });
 }
 
