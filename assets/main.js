@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-57";
+const ASSETS_VERSION = "20261217-58";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -2070,6 +2070,23 @@ function classifyItineraryItem(name) {
   if (/集合|捷運|車站|出口|機場|碼頭|轉運站|高鐵|火車站|號站/.test(n)) return { category: "place", name: n };
   return { category: "spot", name: n };
 }
+// 名稱括號 memo：名稱中 (...)／（...） 內容抽出當小字 memo 顯示在名稱下方，
+// 名稱本身去掉括號段。例如「台東千富大飯店(近台東火車站)」→ 名稱「台東千富大飯店」、
+// memo「近台東火車站」。多組括號全部抽出以「・」串接；括號在中間也照抽、
+// 前後文字接回。只處理已抽出的名稱文字，連結 URL 不經過這裡，URL 內括號不會誤抽。
+// 整個名稱都是括號（抽完沒剩字）就原樣保留，不產生 memo。
+function extractNameMemo(name) {
+  const raw = String(name || "");
+  const memos = [];
+  const stripped = raw.replace(/\(([^()]*)\)|（([^（）]*)）/g, (m, a, b) => {
+    const inner = (a !== undefined ? a : b).trim();
+    if (inner) memos.push(inner);
+    return " ";
+  }).replace(/\s+/g, " ").replace(/\s*([|｜])\s*/g, "$1").trim()
+    .replace(/[|｜]\s*$/, "").trim();
+  if (!stripped) return { name: raw.trim(), memo: "" };
+  return { name: stripped, memo: memos.join("・") };
+}
 // 活動天數與每天原始行：新格式 itineraryDays；舊格式 || 分隔視為逐日
 function activityDayLines(a) {
   if (a.days > 0 && a.itineraryDays && a.itineraryDays.length) {
@@ -2093,7 +2110,9 @@ function dayItems(a, dayNumber) {
     }
     name = name.replace(/[|｜]\s*$/, "").trim();
     const c = classifyItineraryItem(name);
-    return { time: line.time || "", name: c.name || name, category: c.category, links };
+    // 先分類再抽括號 memo：括號裡的關鍵字（如「近嘉義火車站」）仍參與分類判斷
+    const nm = extractNameMemo(c.name || name);
+    return { time: line.time || "", name: nm.name, memo: nm.memo, category: c.category, links };
   }).filter((x) => x.name || x.links.length);
 }
 // 住宿連住：往前找最近一天列出的住宿
@@ -2172,7 +2191,11 @@ function flexLinkChips(links) {
 }
 function flexItemRow(item, extra) {
   return { type: "box", layout: "horizontal", spacing: "sm", margin: "md", contents: [
-    { type: "text", text: flexText(item.name, "（未命名）", 60) + (extra || ""), size: "sm", wrap: true, flex: 1 },
+    { type: "box", layout: "vertical", flex: 1, contents: [
+      { type: "text", text: flexText(item.name, "（未命名）", 60) + (extra || ""), size: "sm", wrap: true },
+      ...(item.memo ? [{ type: "text", text: flexText(item.memo, "", 60), size: "xs",
+        color: "#888888", wrap: true, margin: "xs" }] : []),
+    ] },
     ...flexLinkChips(item.links || []),
   ] };
 }
@@ -2220,7 +2243,11 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
           // 時間欄固定寬：沒寫時間的項目留空欄縮排，對齊有時間項目的文字起始位置
           ...(hasTime ? [{ type: "box", layout: "vertical", width: "52px", flex: 0, contents: [
             { type: "text", text: it.time || "・", size: "xs", color: it.time ? accent : "#CCCCCC", weight: "bold" }] }] : []),
-          { type: "text", text: flexText(it.name, "（行程）", 60), size: "sm", wrap: true, flex: 1 },
+          { type: "box", layout: "vertical", flex: 1, contents: [
+            { type: "text", text: flexText(it.name, "（行程）", 60), size: "sm", wrap: true },
+            ...(it.memo ? [{ type: "text", text: flexText(it.memo, "", 60), size: "xs",
+              color: "#888888", wrap: true, margin: "xs" }] : []),
+          ] },
           ...(it.links.length ? [{ type: "text", text: linkChipLabels(it.links).map((k) => k.icon).join(""), size: "xs", flex: 0 }] : []),
         ] })),
         items.length > shown.length

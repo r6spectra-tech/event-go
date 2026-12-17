@@ -85,10 +85,21 @@ window.PAGES["detail"] = {
     // 一律圖示化，文字段落單純當文字顯示，不會被吃進連結裡）；點圖示開新分頁打開網址。
     function itineraryLineHtml(item){
       const timeHtml = item.time ? `<span class="itinerary-time">${item.time}</span>` : "";
-      if(item.type === "text") return `<li>${timeHtml}${item.text}</li>`;
+      // 名稱括號內容抽成 memo 小字放名稱下方（與分享卡/當日頁一致）
+      const memoHtml = (memo) => memo
+        ? `<div style="color:#888;font-size:.82rem;margin-top:2px;">${memo}</div>` : "";
+      if(item.type === "text"){
+        const nm = extractNameMemo(item.text);
+        return `<li>${timeHtml}${nm.name}${memoHtml(nm.memo)}</li>`;
+      }
 
+      const memos = [];
       const parts = item.segments.map(seg => {
-        if (seg.kind === "text") return seg.text;
+        if (seg.kind === "text"){
+          const nm = extractNameMemo(seg.text);
+          if (nm.memo) memos.push(nm.memo);
+          return nm.name;
+        }
         let icon = "🔗";
         if(seg.isYoutube) icon = "▶️";
         else if(seg.isMap) icon = "📍";
@@ -96,7 +107,7 @@ window.PAGES["detail"] = {
         else if(seg.isAppleMap) icon = "🗺️";
         return `<a class="itinerary-inline-link" href="${seg.url}" target="_blank" rel="noopener">${icon}</a>`;
       });
-      return `<li class="link-line">${timeHtml}${parts.join(" ")}</li>`;
+      return `<li class="link-line">${timeHtml}${parts.join(" ")}${memoHtml(memos.join("・"))}</li>`;
     }
 
     function itineraryBlock(a){

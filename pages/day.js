@@ -16,6 +16,7 @@ window.PAGES["day"] = {
     ".day-tab.on{background:#17233D;color:#F6F1E4}",
     ".day-item{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px dashed rgba(23,35,61,.16)}",
     ".day-item-name{flex:1;min-width:0}",
+    ".day-item-memo{color:#888;font-size:.82rem;margin-top:2px}",
     ".day-time{display:inline-block;width:3.4em;flex:0 0 auto;color:#2F7A72;font-weight:700}",
     ".day-chip{flex:0 0 auto;font-size:.78rem;font-weight:700;color:#2F7A72;border:1px solid rgba(47,122,114,.5);border-radius:999px;padding:3px 9px;text-decoration:none;background:#fff}",
     ".sugg-card{border:1.5px solid #17233D;border-radius:14px;padding:12px 14px;margin:10px 0;background:#fff}",
@@ -51,7 +52,8 @@ window.PAGES["day"] = {
       // 時間欄固定寬：沒寫時間的項目留空欄縮排，對齊有時間項目的文字起始位置
       const timeHtml = indent || item.time
         ? `<span class="day-time">${escHtml(item.time || "")}</span>` : "";
-      return `<div class="day-item">${timeHtml}<span class="day-item-name">${escHtml(item.name)}${extra || ""}</span>${chips}</div>`;
+      const memoHtml = item.memo ? `<div class="day-item-memo">${escHtml(item.memo)}</div>` : "";
+      return `<div class="day-item">${timeHtml}<span class="day-item-name">${escHtml(item.name)}${extra || ""}${memoHtml}</span>${chips}</div>`;
     }
 
     function suggestionHtml(sg) {
@@ -132,7 +134,7 @@ window.PAGES["day"] = {
       box.innerHTML = `<div class="day-form sugg-card">
         <label>第 ${dayNumber} 天主行程（管理員）</label>
         <textarea id="dayEditText"></textarea>
-        <p class="join-note">一行一個行程點。時間寫法：09:00|退房。連結直接貼在該行後面（Map／YouTube／IG 都可，一行可多個）。分類標記可寫行首：[地點] [景點] [餐廳] [住宿]，沒寫自動判斷。${legacy ? "這是舊格式活動：不能輸入 ||（分天符號），只會改這一天。" : ""}</p>
+        <p class="join-note">一行一個行程點。時間寫法：09:00|退房。連結直接貼在該行後面（Map／YouTube／IG 都可，一行可多個）。分類標記可寫行首：[地點] [景點] [餐廳] [住宿]，沒寫自動判斷。名稱後括號內容（如飯店(近車站)）會變成名稱下方小字。${legacy ? "這是舊格式活動：不能輸入 ||（分天符號），只會改這一天。" : ""}</p>
         <button type="button" class="btn btn-teal btn-block" id="dayEditSave" style="margin-top:10px;">儲存主行程</button>
         <button type="button" class="btn btn-ghost btn-block" id="dayEditCancel" style="margin-top:8px;">取消</button>
         <p class="join-note" id="dayEditMsg"></p>
