@@ -511,7 +511,7 @@ async function myLeaderApplicationStatus(env, activityId, userId) {
 // 資料表由 migrations/0006_group_log.sql 建立；表未建時 webhook 仍回 200、
 // token 發行回 null（分享照常，只是沒 token）、群組端點回 503。
 function groupLogSchemaMissing(err) {
-  return /(no such (column|table)|has no column named)[^\n]*(share_tokens|share_token_clicks|group_chats|group_events|group_members_seen|activity_group_bindings|group_check)/.test(String(err && err.message || err));
+  return /(no such (column|table)|has no column named)[^\n]*(share_tokens|share_token_clicks|group_chats|group_events|group_members_seen|activity_group_bindings|group_check|group_name|picture_url|member_count|summary_updated_at)/.test(String(err && err.message || err));
 }
 const GROUP_LOG_503 = "群組記錄功能尚未啟用（資料表未建立，請先執行 import-group-log SQL）";
 function maskTailId(v) {
@@ -530,6 +530,56 @@ async function fetchGroupMemberProfile(env, groupId, userId) {
     const data = resp.ok ? await resp.json().catch(() => ({})) : {};
     return { status: resp.status, displayName: s(data.displayName) };
   } catch { return { status: 0, displayName: "" }; }
+}
+
+// 群組名稱/頭像/人數：GET summary + members/count（room 用 /room/ 路徑）。
+// 任一成功就算 ok；全失敗回 null，呼叫端顯示快取舊值或未知，不擋頁面。
+async function fetchGroupSummary(env, groupId) {
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN) return null;
+  const kind = groupId.startsWith("R") ? "room" : "group";
+  const headers = { authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` };
+  const get = async (suffix) => {
+    try {
+      const resp = await fetch(
+        `${lineApiBase(env)}/v2/bot/${kind}/${encodeURIComponent(groupId)}${suffix}`, { headers });
+      return resp.ok ? await resp.json().catch(() => null) : null;
+    } catch { return null; }
+  };
+  const [summary, count] = await Promise.all([get("/summary"), get("/members/count")]);
+  if (!summary && !count) return null;
+  return {
+    groupName: summary ? s(summary.groupName) : "",
+    pictureUrl: summary ? s(summary.pictureUrl) : "",
+    memberCount: count && Number.isFinite(Number(count.count)) ? Number(count.count) : null,
+  };
+}
+
+// 即時查 summary/count 並快取回 group_chats（欄位未建就只回即時值、不存）。
+// 快取 10 分鐘內不重打 API；force=true（重新整理按鈕）一律重查。
+// bot 已離群的群組查不到，保留舊快取顯示。
+async function refreshGroupChatSummaries(env, chats, { force = false } = {}) {
+  const staleBefore = Date.now() - 10 * 60 * 1000;
+  await Promise.all((chats || []).slice(0, 20).map(async (g) => {
+    if (Number(g.bot_present) !== 1) return;
+    const cachedAt = g.summary_updated_at ? Date.parse(g.summary_updated_at) : NaN;
+    if (!force && Number.isFinite(cachedAt) && cachedAt > staleBefore) return;
+    const fresh = await fetchGroupSummary(env, g.group_id);
+    if (!fresh) return;
+    if (fresh.groupName) g.group_name = fresh.groupName;
+    if (fresh.pictureUrl) g.picture_url = fresh.pictureUrl;
+    if (fresh.memberCount != null) g.member_count = fresh.memberCount;
+    g.summary_updated_at = nowIso();
+    try {
+      await env.DB.prepare(
+        "UPDATE group_chats SET group_name=?,picture_url=?,member_count=?,summary_updated_at=? WHERE group_id=?"
+      ).bind(s(g.group_name), s(g.picture_url),
+        g.member_count == null ? null : Number(g.member_count),
+        g.summary_updated_at, g.group_id).run();
+    } catch (err) {
+      if (!groupLogSchemaMissing(err)) throw err;
+    }
+  }));
+  return chats;
 }
 
 async function recordGroupSeen(env, groupId, userId, { displayName = "", source = "", countMessage = false, left = false } = {}) {
@@ -600,6 +650,11 @@ async function logGroupWebhookEvent(env, ev) {
     }
   } else {
     await insertEvent(s(srcObj.userId).trim() || null);
+    // bot 剛進群就查一次群組名稱/人數存快取，記錄頁馬上看得到
+    if (type === "join") {
+      await refreshGroupChatSummaries(env,
+        [{ group_id: groupId, bot_present: 1 }], { force: true }).catch(() => {});
+    }
   }
   console.log("group log", type, maskTailId(groupId));
 }
@@ -1164,16 +1219,22 @@ export default {
             const { results } = await env.DB.prepare(
               `SELECT g.*,
                  (SELECT COUNT(*) FROM group_members_seen m WHERE m.group_id=g.group_id) AS member_seen,
+                 (SELECT COUNT(*) FROM group_members_seen m WHERE m.group_id=g.group_id AND m.left_at IS NULL) AS member_seen_in_group,
                  (SELECT COUNT(*) FROM group_events e WHERE e.group_id=g.group_id) AS event_count,
                  (SELECT a.title FROM activity_group_bindings b JOIN activities a ON a.id=b.activity_id
                    WHERE b.group_id=g.group_id LIMIT 1) AS bound_activity_title
                FROM group_chats g ORDER BY g.last_seen_at DESC`
             ).all();
+            await refreshGroupChatSummaries(env, results).catch(() => {});
             groups = results.map((g) => ({
               groupId: g.group_id, groupMasked: maskTailId(g.group_id),
+              groupName: s(g.group_name), pictureUrl: s(g.picture_url),
+              memberCount: g.member_count == null ? null : Number(g.member_count),
               botPresent: Number(g.bot_present) === 1,
               firstSeenAt: formatTaipei(g.first_seen_at), lastSeenAt: formatTaipei(g.last_seen_at),
-              memberSeen: Number(g.member_seen) || 0, eventCount: Number(g.event_count) || 0,
+              memberSeen: Number(g.member_seen) || 0,
+              memberSeenInGroup: Number(g.member_seen_in_group) || 0,
+              eventCount: Number(g.event_count) || 0,
               boundActivityTitle: s(g.bound_activity_title),
               isBoundHere: Boolean(bound && bound.group_id === g.group_id),
             }));
@@ -1184,10 +1245,14 @@ export default {
           }
           throw err;
         }
+        const boundGroup = bound ? groups.find((g) => g.groupId === bound.group_id) : null;
         const boundInfo = bound ? {
           bound: true, state: "bound", boundGroupMasked: maskTailId(bound.group_id),
+          boundGroupName: boundGroup ? boundGroup.groupName : "",
+          boundMemberCount: boundGroup ? boundGroup.memberCount : null,
           boundAt: formatTaipei(bound.bound_at),
-        } : { bound: false, state: "unbound", boundGroupMasked: "", boundAt: "" };
+        } : { bound: false, state: "unbound", boundGroupMasked: "", boundGroupName: "",
+              boundMemberCount: null, boundAt: "" };
         if (method === "GET") {
           return json({ ok: true, ...boundInfo, groups, ...roles, myApplicationStatus });
         }
@@ -1431,10 +1496,16 @@ export default {
       // ===== 群組記錄（bot 進群/發言者/token 點擊，管理者看 log 情形）=====
       if (method === "GET" && path === "/api/admin/group-log") {
         try {
-          const [{ results: chats }, { results: seen }, { results: events },
-                 { results: clicks }, { results: bindings }] = await Promise.all([
+          const [{ results: chats }, { results: seen }, { results: seenCounts },
+                 { results: events }, { results: clicks }, { results: bindings }] = await Promise.all([
             env.DB.prepare("SELECT * FROM group_chats ORDER BY last_seen_at DESC").all(),
             env.DB.prepare("SELECT * FROM group_members_seen ORDER BY last_seen_at DESC LIMIT 500").all(),
+            // 已取得 ID 人數：distinct userId 分在群內（left_at 空）/曾取得含離群
+            env.DB.prepare(
+              `SELECT group_id, COUNT(*) AS seen_total,
+                 SUM(CASE WHEN left_at IS NULL THEN 1 ELSE 0 END) AS seen_in_group
+               FROM group_members_seen GROUP BY group_id`
+            ).all(),
             env.DB.prepare("SELECT * FROM group_events ORDER BY created_at DESC, id DESC LIMIT 100").all(),
             env.DB.prepare(
               `SELECT c.*,a.title AS act_title FROM share_token_clicks c
@@ -1456,15 +1527,32 @@ export default {
           for (const b of bindings) (boundByGroup[b.group_id] ||= []).push({
             activityId: b.activity_id, activityTitle: s(b.act_title), boundAt: formatTaipei(b.bound_at),
           });
+          // 群組名稱/人數即時查 LINE API 並快取；?refresh=1 強制重查
+          await refreshGroupChatSummaries(env, chats,
+            { force: url.searchParams.get("refresh") === "1" }).catch(() => {});
+          const countsByGroup = {};
+          for (const c of seenCounts) countsByGroup[c.group_id] = {
+            seenTotal: Number(c.seen_total) || 0, seenInGroup: Number(c.seen_in_group) || 0,
+          };
           return json({
-            groups: chats.map((g) => ({
-              groupMasked: maskTailId(g.group_id), botPresent: Number(g.bot_present) === 1,
-              firstSeenAt: formatTaipei(g.first_seen_at), lastSeenAt: formatTaipei(g.last_seen_at),
-              joinedAt: formatTaipei(g.joined_at), leftAt: formatTaipei(g.left_at),
-              lastEventType: s(g.last_event_type),
-              members: seenByGroup[g.group_id] || [],
-              boundActivities: boundByGroup[g.group_id] || [],
-            })),
+            groups: chats.map((g) => {
+              const counts = countsByGroup[g.group_id] || { seenTotal: 0, seenInGroup: 0 };
+              const memberCount = g.member_count == null ? null : Number(g.member_count);
+              return {
+                groupMasked: maskTailId(g.group_id), botPresent: Number(g.bot_present) === 1,
+                groupName: s(g.group_name), pictureUrl: s(g.picture_url),
+                memberCount, summaryUpdatedAt: formatTaipei(g.summary_updated_at),
+                seenTotal: counts.seenTotal, seenInGroup: counts.seenInGroup,
+                seenLeft: counts.seenTotal - counts.seenInGroup,
+                missingCount: memberCount == null ? null
+                  : Math.max(0, memberCount - counts.seenInGroup),
+                firstSeenAt: formatTaipei(g.first_seen_at), lastSeenAt: formatTaipei(g.last_seen_at),
+                joinedAt: formatTaipei(g.joined_at), leftAt: formatTaipei(g.left_at),
+                lastEventType: s(g.last_event_type),
+                members: seenByGroup[g.group_id] || [],
+                boundActivities: boundByGroup[g.group_id] || [],
+              };
+            }),
             events: events.map((e) => ({
               groupMasked: maskTailId(e.group_id), type: e.type,
               userMasked: e.user_id ? maskTailId(e.user_id) : "",

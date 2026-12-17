@@ -16,10 +16,10 @@ function escHtml(v) {
   return String(v == null ? "" : v).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
-async function load() {
+async function load(refresh) {
   const app = document.getElementById("app");
   try {
-    const data = await fetchGroupLog();
+    const data = await fetchGroupLog(refresh);
     render(data);
   } catch (e) {
     app.innerHTML = `<div class="empty">讀取失敗：${escHtml(e.message || e)}<br>
@@ -30,9 +30,21 @@ function render(data) {
   const app = document.getElementById("app");
   const groupsHtml = data.groups.length ? data.groups.map((g) => `
     <div class="panel">
-      <p class="panel-title">群組 ${escHtml(g.groupMasked)}
+      <p class="panel-title" style="display:flex;align-items:center;gap:10px;">
+        ${g.pictureUrl ? `<img src="${escHtml(g.pictureUrl)}" alt="" style="width:36px;height:36px;border-radius:50%;object-fit:cover;flex:none;">` : ""}
+        <span>${escHtml(g.groupName || `群組 ${g.groupMasked}`)}</span>
         <span class="tag">${g.botPresent ? "bot 在群內" : "bot 已離群"}</span></p>
+      <p style="font-size:.95rem;margin:0 0 6px;">
+        ${g.memberCount != null
+          ? `群組 <strong>${g.memberCount}</strong> 人｜已取得 ID <strong>${g.seenInGroup}</strong> 人${
+              g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}${
+              g.missingCount != null ? `｜還差 <strong>${g.missingCount}</strong> 人未取得` : ""}`
+          : `群組人數未知（bot 離群或查詢失敗）｜已取得 ID <strong>${g.seenInGroup}</strong> 人${
+              g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}`}
+        ${g.summaryUpdatedAt ? `<span style="color:#999;font-size:.8rem;">｜人數更新 ${escHtml(g.summaryUpdatedAt)}</span>` : ""}
+      </p>
       <p style="font-size:.85rem;color:#666;margin:0 0 8px;">
+        群組 ${escHtml(g.groupMasked)}｜
         首次記錄 ${escHtml(g.firstSeenAt)}｜最後活動 ${escHtml(g.lastSeenAt)}
         ${g.joinedAt ? `｜bot 加入 ${escHtml(g.joinedAt)}` : ""}
         ${g.leftAt ? `｜bot 離開 ${escHtml(g.leftAt)}` : ""}
@@ -81,7 +93,7 @@ function render(data) {
     ${groupsHtml}
     <div class="panel"><p class="panel-title">最近群組事件</p>${eventsHtml}</div>
     <div class="panel"><p class="panel-title">最近分享 token 點擊</p>${clicksHtml}</div>`;
-  document.getElementById("reloadBtn").addEventListener("click", load);
+  document.getElementById("reloadBtn").addEventListener("click", () => load(true));
   document.getElementById("refreshNamesBtn").addEventListener("click", async (ev) => {
     ev.target.disabled = true;
     const msg = document.getElementById("opMsg");

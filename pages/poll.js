@@ -126,10 +126,10 @@ window.PAGES["poll"] = {
       if (groupBinding.canManage) {
         const groups = groupBinding.groups || [];
         const statusText = groupBinding.bound
-          ? `已綁定群組 ${escHtml(groupBinding.boundGroupMasked || "")}（${escHtml(groupBinding.boundAt || "")} 綁定）。參加調查/報名時後端會查核是否為該群組成員並標記。`
+          ? `已綁定群組 ${escHtml(groupBinding.boundGroupName || groupBinding.boundGroupMasked || "")}${groupBinding.boundMemberCount != null ? `（${groupBinding.boundMemberCount} 人）` : ""}（${escHtml(groupBinding.boundAt || "")} 綁定）。參加調查/報名時後端會查核是否為該群組成員並標記。`
           : "尚未綁定群組。先把官方帳號拉進活動群組（LINE Developers 開啟 Allow bot to join group chats），bot 進群後這裡會出現該群組可選綁定。";
         const options = groups.map((g) =>
-          `<option value="${escHtml(g.groupId)}" ${g.isBoundHere ? "selected" : ""}>群組 ${escHtml(g.groupMasked)}｜${g.botPresent ? "bot 在群內" : "bot 已離群"}｜看過 ${g.memberSeen} 人｜最後活動 ${escHtml(g.lastSeenAt)}${g.boundActivityTitle && !g.isBoundHere ? `｜已綁「${escHtml(g.boundActivityTitle)}」` : ""}</option>`).join("");
+          `<option value="${escHtml(g.groupId)}" ${g.isBoundHere ? "selected" : ""}>${escHtml(g.groupName || `群組 ${g.groupMasked}`)}｜${g.memberCount != null ? `群組 ${g.memberCount} 人` : "人數未知"}｜已取得 ID ${g.memberSeenInGroup != null ? g.memberSeenInGroup : g.memberSeen} 人｜${g.botPresent ? "bot 在群內" : "bot 已離群"}｜最後活動 ${escHtml(g.lastSeenAt)}${g.boundActivityTitle && !g.isBoundHere ? `｜已綁「${escHtml(g.boundActivityTitle)}」` : ""}</option>`).join("");
         const bindControls = groups.length
           ? `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
               <select id="groupBindSelect" style="flex:1;min-width:200px;padding:10px;border:1.5px solid #ccc;border-radius:10px;font-size:.95rem;">${options}</select>

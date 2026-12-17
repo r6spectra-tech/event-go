@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-49";
+const ASSETS_VERSION = "20261217-50";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -890,8 +890,9 @@ function pollUrl(poll, bind, token) {
 async function fetchGroupBinding(activityId) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/group-binding`, { auth: true });
 }
-async function fetchGroupLog() {
-  return cfApi("/api/admin/group-log", { auth: true });
+async function fetchGroupLog(refresh) {
+  // refresh=true 時後端強制重查群組名稱/人數（略過 10 分鐘快取）
+  return cfApi(`/api/admin/group-log${refresh ? "?refresh=1" : ""}`, { auth: true });
 }
 async function refreshGroupLogNames() {
   return cfApi("/api/admin/group-log/refresh-names", { method: "POST", auth: true, body: {} });
