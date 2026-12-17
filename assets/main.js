@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-76";
+const ASSETS_VERSION = "20261217-77";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1060,9 +1060,16 @@ async function sharePoll(activity, poll) {
     copyLink(pollUrl(poll));
     return;
   }
+  // 已綁定群組就不再需要「管理」按鈕引導綁定/申請車長，卡片只留查看名單；
+  // 未綁定維持管理按鈕。查詢失敗時保守保留管理按鈕，避免綁定入口消失。
+  let groupBound = false;
+  try {
+    const binding = await fetchGroupBinding(poll.activityId);
+    groupBound = Boolean(binding && binding.bound);
+  } catch (e) { console.warn("群組綁定狀態查詢失敗，保留管理按鈕", e); }
   const [viewToken, manageToken] = await Promise.all([
     issueShareToken(poll.activityId, poll.id, "poll"),
-    issueShareToken(poll.activityId, poll.id, "poll_manage"),
+    groupBound ? Promise.resolve("") : issueShareToken(poll.activityId, poll.id, "poll_manage"),
   ]);
   const links = pollLinks(poll);
   const kind = links.length ? pollLinkKind(links[0]) : null;
@@ -1078,10 +1085,10 @@ async function sharePoll(activity, poll) {
     footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "查看調查名單", uri: pollUrl(poll, false, viewToken) } },
-      // 管理：管理者/車長點 → 選已記錄群組綁定；非管理成員點 → 申請為本次活動車長
-      { type: "button", style: "secondary", height: "sm",
+      // 管理（未綁定群組才顯示）：管理者/車長點 → 選已記錄群組綁定；非管理成員點 → 申請車長
+      groupBound ? null : { type: "button", style: "secondary", height: "sm",
         action: { type: "uri", label: "管理", uri: pollUrl(poll, true, manageToken) } },
-    ] },
+    ].filter(Boolean) },
   };
   try {
     await liff.shareTargetPicker([
