@@ -729,11 +729,11 @@ function cleanGroupId(v) {
 
 
 // ---------- 行程群友建議＋讚 ----------
-// 建議綁活動某一天、分類 spot/food/stay；景點/餐廳不審直接顯示，
+// 建議綁活動某一天、分類 place/spot/food/stay；地點/景點/餐廳不審直接顯示，
 // 住宿送審（pending 僅提議者與管理者可見，核准才公開）。
 // 讚一人一次可取消，僅已報名成功者（registrations，不含候補）；離群 webhook 清讚。
 // 表未建回 503，不影響其他功能。
-const SUGGESTION_CATEGORIES = ["spot", "food", "stay"];
+const SUGGESTION_CATEGORIES = ["place", "spot", "food", "stay"];
 function suggestionSchemaMissing(err) {
   return /no such table: (itinerary_suggestions|itinerary_suggestion_hearts)/.test(String(err && err.message || err));
 }

@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-52";
+const ASSETS_VERSION = "20261217-53";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -2031,23 +2031,26 @@ async function shareCheckinRound(activity, round) {
 
 /* ============================================================
    分享行程（單日）＋群友建議＋讚
-   Flex carousel：第1頁當天時間表，後依景點/餐廳小吃/住宿分類卡；
+   Flex carousel：第1頁當天時間表，後依地點/景點/餐廳小吃/住宿分類卡
+   （分類卡只列有連結的項目，群友建議照常）；
    連結小按鈕放名稱後同列；群友建議依讚數排序。
-   分類關鍵字自動分，行首 [景點]/[餐廳]/[住宿] 可覆寫。
+   分類關鍵字自動分，行首 [地點]/[景點]/[餐廳]/[住宿] 可覆寫。
    住宿連住：只列一處視為連住，之後每天往前找最近住宿顯示。
    ============================================================ */
 const DAY_CATEGORIES = [
+  { key: "place", label: "地點", icon: "📍" },
   { key: "spot", label: "景點", icon: "🌿" },
   { key: "food", label: "餐廳/小吃", icon: "🍽️" },
   { key: "stay", label: "住宿", icon: "🏨" },
 ];
 function classifyItineraryItem(name) {
-  const m = String(name || "").match(/^\s*\[(景點|餐廳|小吃|住宿)\]\s*/);
-  if (m) return { category: m[1] === "景點" ? "spot" : m[1] === "住宿" ? "stay" : "food",
+  const m = String(name || "").match(/^\s*\[(地點|景點|餐廳|小吃|住宿)\]\s*/);
+  if (m) return { category: m[1] === "地點" ? "place" : m[1] === "景點" ? "spot" : m[1] === "住宿" ? "stay" : "food",
     name: String(name).slice(m[0].length).trim() };
   const n = String(name || "");
   if (/飯店|民宿|旅館|酒店|住宿|渡假村|度假村|青年旅舍|背包客棧/.test(n)) return { category: "stay", name: n };
   if (/餐廳|小吃|午餐|晚餐|早餐|夜市|食堂|麵|飯|咖啡|茶|燒烤|火鍋|私廚|炸雞|便當|市場/.test(n)) return { category: "food", name: n };
+  if (/集合|捷運|車站|出口|機場|碼頭|轉運站|高鐵|火車站|號站/.test(n)) return { category: "place", name: n };
   return { category: "spot", name: n };
 }
 // 活動天數與每天原始行：新格式 itineraryDays；舊格式 || 分隔視為逐日
@@ -2091,6 +2094,15 @@ function dayDateLabel(a, dayNumber) {
   const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3] + dayNumber - 1));
   const wk = ["日", "一", "二", "三", "四", "五", "六"][d.getUTCDay()];
   return `第 ${dayNumber} 天・${d.getUTCMonth() + 1}/${d.getUTCDate()}（週${wk}）`;
+}
+// 色卡第三行只顯示日期（無 eventDate 時回空字串）
+function dayDateOnlyLabel(a, dayNumber) {
+  if (!a.eventDate) return "";
+  const m = String(a.eventDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return "";
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3] + dayNumber - 1));
+  const wk = ["日", "一", "二", "三", "四", "五", "六"][d.getUTCDay()];
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}（週${wk}）`;
 }
 function dayUrl(activityId, dayNumber, tab, token, suggest) {
   return `https://liff.line.me/${RUNTIME.liffId}/index.html?page=day&id=${encodeURIComponent(activityId)}&day=${dayNumber}` +
@@ -2142,19 +2154,20 @@ function flexItemRow(item, extra) {
     ...flexLinkChips(item.links || []),
   ] };
 }
-// 每次分享隨機挑一組漸層色票：第1頁 hero 用後端產生的 PNG 漸層圖
-// （LINE Flex 不支援 SVG），分類卡標題與主按鈕用同色系深色呼應。
-// 色票順序與後端 GRADIENT_PALETTES 一致，accent 為每組深色。
+// 每次分享隨機挑一組漸層色票：第1頁色卡用 Flex box 的 linearGradient
+// 背景（LINE 官方支援），文字直接疊在色卡上；分類卡標題與主按鈕
+// 用同色系深色（每組第一色）呼應。色票與後端 GRADIENT_PALETTES 一致。
 const DAY_SHARE_PALETTES = [
-  "#2F7A72", "#17233D", "#D8572A", "#7B4397", "#0F766E", "#B45309",
-  "#9D4EDD", "#1D4ED8", "#BE185D", "#365314", "#334155", "#7C2D12",
+  ["#2F7A72", "#7FC8A9"], ["#17233D", "#3E6AE1"], ["#D8572A", "#F2A65A"],
+  ["#7B4397", "#DC2430"], ["#0F766E", "#2DD4BF"], ["#B45309", "#F59E0B"],
+  ["#9D4EDD", "#FF8FA3"], ["#1D4ED8", "#38BDF8"], ["#BE185D", "#FB923C"],
+  ["#365314", "#84CC16"], ["#334155", "#94A3B8"], ["#7C2D12", "#EA580C"],
 ];
 function buildDayShareCarousel(a, dayNumber, suggestions, token) {
   const items = dayItems(a, dayNumber);
   const dateLabel = dayDateLabel(a, dayNumber);
   const paletteIndex = Math.floor(Math.random() * DAY_SHARE_PALETTES.length);
-  const accent = DAY_SHARE_PALETTES[paletteIndex];
-  const gradientUrl = `${location.origin}/api/gradient/${paletteIndex}.png`;
+  const [accent, gradientEnd] = DAY_SHARE_PALETTES[paletteIndex];
   const head = (sub) => ([
     { type: "text", text: flexText(a.title, "旅行活動", 80), size: "xs", color: "#8a8a8a", wrap: true },
     { type: "text", text: flexText(sub, dateLabel, 60), weight: "bold", size: "lg", wrap: true, margin: "sm", color: accent },
@@ -2167,25 +2180,37 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
       action: { type: "uri", label: "＋ 我也提建議", uri: dayUrl(a.id, dayNumber, tab, token, true) } },
   ] });
   const bubbles = [];
-  // 第1頁：當天時間表（超過 10 列截斷）
+  // 第1頁：漸層色卡（第N天行程／活動標題／日期疊在色卡上）＋當天時間表（超過 10 列截斷）
   const shown = items.slice(0, 10);
+  const hasTime = shown.some((it) => it.time);
+  const dateOnly = dayDateOnlyLabel(a, dayNumber);
   bubbles.push({ type: "bubble", size: "mega",
-    hero: { type: "image", url: gradientUrl, size: "full", aspectRatio: "20:7", aspectMode: "cover" },
-    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
-      ...head(`🗓️ ${dateLabel}行程`),
-      ...shown.map((it) => ({ type: "box", layout: "horizontal", spacing: "sm", margin: "md", contents: [
-        { type: "text", text: it.time || "・", size: "xs", color: accent, weight: "bold", flex: 0 },
-        { type: "text", text: flexText(it.name, "", 60), size: "sm", wrap: true, flex: 1 },
-        ...(it.links.length ? [{ type: "text", text: linkChipLabels(it.links).map((k) => k.icon).join(""), size: "xs", flex: 0 }] : []),
-      ] })),
-      items.length > shown.length
-        ? { type: "text", text: `…還有 ${items.length - shown.length} 項，點開查看`, size: "xs", color: "#888888", margin: "md" } : null,
-    ].filter(Boolean) },
+    body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
+      { type: "box", layout: "vertical", spacing: "sm", paddingAll: "lg",
+        background: { type: "linearGradient", angle: "45deg", startColor: accent, endColor: gradientEnd },
+        contents: [
+          { type: "text", text: `第 ${dayNumber} 天行程`, weight: "bold", size: "xl", color: "#FFFFFF", wrap: true },
+          { type: "text", text: flexText(a.title, "旅行活動", 80), size: "sm", color: "#FFFFFF", wrap: true },
+          dateOnly ? { type: "text", text: `🗓️ ${dateOnly}`, size: "xs", color: "#FFFFFF" } : null,
+        ].filter(Boolean) },
+      { type: "box", layout: "vertical", spacing: "sm", paddingAll: "lg", contents: [
+        ...shown.map((it) => ({ type: "box", layout: "horizontal", spacing: "sm", margin: "md", contents: [
+          // 時間欄固定寬：沒寫時間的項目留空欄縮排，對齊有時間項目的文字起始位置
+          ...(hasTime ? [{ type: "text", text: it.time || " ", size: "xs", color: accent,
+            weight: "bold", flex: 0, width: "52px" }] : []),
+          { type: "text", text: flexText(it.name, "", 60), size: "sm", wrap: true, flex: 1 },
+          ...(it.links.length ? [{ type: "text", text: linkChipLabels(it.links).map((k) => k.icon).join(""), size: "xs", flex: 0 }] : []),
+        ] })),
+        items.length > shown.length
+          ? { type: "text", text: `…還有 ${items.length - shown.length} 項，點開查看`, size: "xs", color: "#888888", margin: "md" } : null,
+      ].filter(Boolean) },
+    ] },
     footer: footer(null) });
-  // 分類卡
+  // 分類卡：只列有連結的項目（無連結不列），群友建議照常；
+  // 兩者皆空的分類不產生卡片
   for (const cat of DAY_CATEGORIES) {
-    const catItems = cat.key === "stay" ? effectiveStayItems(a, dayNumber)
-      : items.filter((x) => x.category === cat.key);
+    const catItems = (cat.key === "stay" ? effectiveStayItems(a, dayNumber)
+      : items.filter((x) => x.category === cat.key)).filter((x) => x.links && x.links.length);
     const catSugg = (suggestions || [])
       .filter((x) => x.category === cat.key && x.status === "approved")
       .sort((x, y) => (y.likeCount || 0) - (x.likeCount || 0));
@@ -2194,7 +2219,7 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
     catItems.slice(0, 8).forEach((it) => contents.push(flexItemRow(it,
       it.consecutive ? `（連住・第 ${it.fromDay} 天起）` : "")));
     if (catSugg.length) {
-      contents.push({ type: "separator", margin: "lg" });
+      if (catItems.length) contents.push({ type: "separator", margin: "lg" });
       contents.push({ type: "text", text: "💡 群友建議（依讚數排序）", size: "xs", color: "#D8572A",
         weight: "bold", margin: "md" });
       catSugg.slice(0, 8).forEach((sg) => {
