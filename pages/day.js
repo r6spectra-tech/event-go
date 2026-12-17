@@ -3,7 +3,10 @@
    分類 tabs（地點/景點/餐廳小吃/住宿，點哪張分類卡進來就預設該分頁，
    分類區只列有連結的項目且不帶主行程時間、不縮排，行程列表照常全列含時間縮排）、
    群友建議＋讚（👍一人一次可取消，僅已報名成功者）、我也提建議。
-   提建議：已確認群組成員可提，景點/餐廳不審，住宿送審；管理員可刪/改分類/寫資訊/核准。 */
+   提建議：已確認群組成員可提，景點/餐廳不審，住宿送審；管理員可刪/改分類/寫資訊/核准。
+   分享卡「我也提建議」帶 suggest=1＋分類進來：直接彈窗就是新增表單（預選分類），
+   送出後關閉彈窗才看到當日行程頁（停在該分類、捲到群友建議區）；取消回當日頁。
+   當日頁內「我也提建議」按鈕同樣開彈窗。 */
 window.PAGES = window.PAGES || {};
 window.PAGES["day"] = {
   title: "當日行程",
@@ -34,6 +37,11 @@ window.PAGES["day"] = {
     ".day-form textarea{min-height:220px;line-height:1.6;font-family:inherit}",
     ".day-insert-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}",
     ".day-insert-btn{padding:7px 12px;border-radius:999px;border:1.5px solid #2F7A72;background:#fff;color:#2F7A72;font-weight:700;cursor:pointer;font-size:.88rem}",
+    ".day-sugg-overlay{position:fixed;inset:0;background:rgba(23,35,61,.55);display:flex;align-items:flex-end;justify-content:center;z-index:60;padding:0}",
+    ".day-sugg-card{background:#F6F1E4;border-radius:20px 20px 0 0;padding:20px 18px calc(18px + env(safe-area-inset-bottom));width:100%;max-width:560px;max-height:92dvh;overflow-y:auto;position:relative;box-sizing:border-box}",
+    ".day-sugg-title{font-size:1.15rem;font-weight:800;margin:0 36px 2px 0}",
+    ".day-sugg-sub{color:#666;font-size:.85rem;margin:0}",
+    ".day-sugg-close{position:absolute;top:12px;right:14px;background:none;border:none;font-size:1.15rem;color:#888;cursor:pointer;padding:6px}",
   ].join(""),
   html: "<div class=\"day-wrap\" id=\"dayContent\"><div class=\"loading\">載入當日行程中…</div></div>",
   mount: function (root, document) {
@@ -42,7 +50,8 @@ window.PAGES["day"] = {
     let dayNumber = Math.max(1, Number(params.get("day")) || 1);
     let tab = ["place", "spot", "food", "stay"].includes(params.get("tab")) ? params.get("tab") : "spot";
     const wantSuggest = params.get("suggest") === "1";
-    let activity = null, profile = null, suggData = null, showForm = wantSuggest;
+    let activity = null, profile = null, suggData = null;
+    let autoOpenSuggest = wantSuggest; // suggest=1 進來：首次 render 後直接彈表單，只彈一次
     let showEdit = false, managerChecked = false;
     const isManager = () => Boolean((suggData && suggData.isManager) || managerChecked);
     // 該天主行程原始文字：新格式 itineraryDaysRaw；舊格式 || 分段（<br> 還原成換行）
@@ -121,16 +130,15 @@ window.PAGES["day"] = {
         ${catItems.length ? catItems.map((it) =>
           itemRowHtml(it, it.consecutive ? ` <span style="color:#888;font-size:.82rem;">（連住・第 ${it.fromDay} 天起）</span>` : "", false)).join("")
           : `<p class="join-note">${catAll.length ? "這一類的行程沒有附連結" : "這天沒有列出這一類的行程"}</p>`}
-        <span class="section-label" style="margin-top:18px;">💡 群友建議（依讚數排序）</span>
+        <span class="section-label" id="daySuggSection" style="margin-top:18px;">💡 群友建議（依讚數排序）</span>
         ${sugg.length ? sugg.map(suggestionHtml).join("") : "<p class=\"join-note\">尚無群友建議，來提第一個吧</p>"}
         <p class="join-note">讚一人一次、可取消，僅已報名成功者可點（不含候補）；離群後讚自動取消。</p>
         <button type="button" class="btn btn-teal btn-block" id="daySuggestBtn" style="margin-top:10px;">＋ 我也提建議${tab === "stay" ? "（送審）" : ""}</button>
-        <div id="daySuggestForm"></div>
         <button type="button" class="btn btn-primary btn-block" id="dayShareBtn" style="margin-top:12px;">↗ 分享這天行程</button>
       `;
       wire();
-      if (showForm) renderForm();
       if (showEdit && isManager()) renderEditForm();
+      if (autoOpenSuggest) { autoOpenSuggest = false; try { openSuggestModal(); } catch (e) { console.warn("提建議彈窗開啟失敗", e); } }
     }
 
     function renderEditForm() {
@@ -145,7 +153,7 @@ window.PAGES["day"] = {
             `<button type="button" class="day-insert-btn" data-insert="${t}">${t}</button>`).join("")}
           <button type="button" class="day-insert-btn" data-insert="09:00|" data-select="2">09:00|</button>
         </div>
-        <p class="join-note">一行一個行程點。點上方按鈕會在游標處插入分類標記或時間格式。時間寫法：09:00|退房。連結直接貼在該行後面（Map／YouTube／IG 都可，一行可多個）。分類標記可寫行首：[地點] [景點] [餐廳] [住宿]，沒寫自動判斷。名稱後括號內容（如飯店(近車站)）會變成名稱下方小字。${legacy ? "這是舊格式活動：不能輸入 ||（分天符號），只會改這一天。" : ""}</p>
+        <p class="join-note">一行一個行程點。點上方按鈕會在游標處插入分類標記或時間格式。時間寫法：09:00|退房。連結直接貼在該行後面（Map／YouTube／IG／FB／脆都可，一行可多個）。分類標記可寫行首：[地點] [景點] [餐廳] [住宿]，沒寫自動判斷。名稱後括號內容（如飯店(近車站)）會變成名稱下方小字。${legacy ? "這是舊格式活動：不能輸入 ||（分天符號），只會改這一天。" : ""}</p>
         <button type="button" class="btn btn-teal btn-block" id="dayEditSave" style="margin-top:10px;">儲存主行程</button>
         <button type="button" class="btn btn-ghost btn-block" id="dayEditCancel" style="margin-top:8px;">取消</button>
         <p class="join-note" id="dayEditMsg"></p>
@@ -187,41 +195,70 @@ window.PAGES["day"] = {
       });
     }
 
-    function renderForm() {
-      const box = document.getElementById("daySuggestForm");
-      if (!box) return;
-      if (suggData && !suggData.canSuggest) {
-        box.innerHTML = `<p class="join-note">${suggData.groupBound
-          ? "只有已確認的群組成員可以提建議（請先加入本活動群組）。"
-          : "這個活動尚未綁定群組，目前只有管理者可以提建議。"}</p>`;
-        return;
-      }
-      box.innerHTML = `<div class="day-form sugg-card">
+    function closeSuggestModal() {
+      const m = document.getElementById("daySuggestModal");
+      if (m) m.remove();
+    }
+
+    // 提建議彈窗：分享卡 suggest=1 進來直接彈（預選分類），頁內按鈕同樣開彈窗。
+    // 送出後關閉彈窗、停在所選分類並捲到群友建議區看自己的建議；取消/✕/點背景回當日頁。
+    function openSuggestModal() {
+      closeSuggestModal();
+      const cat = DAY_CATEGORIES.find((c) => c.key === tab);
+      const overlay = document.createElement("div");
+      overlay.id = "daySuggestModal";
+      overlay.className = "day-sugg-overlay";
+      const canSuggest = !(suggData && !suggData.canSuggest);
+      overlay.innerHTML = `<div class="day-sugg-card day-form" role="dialog" aria-modal="true" aria-label="提建議">
+        <button type="button" class="day-sugg-close" id="sgClose" aria-label="關閉">✕</button>
+        <p class="day-sugg-title">💡 我也提建議</p>
+        <p class="day-sugg-sub">${escHtml(activity.title)}・第 ${dayNumber} 天${cat ? `・${cat.icon} ${cat.label}` : ""}</p>
+        ${canSuggest ? `
         <label>分類</label>
         <select id="sgCat">
           ${DAY_CATEGORIES.map((c) => `<option value="${c.key}"${tab === c.key ? " selected" : ""}>${c.icon} ${c.label}${c.key === "stay" ? "（送審）" : ""}</option>`).join("")}
         </select>
         <label>名稱</label>
         <input id="sgName" type="text" maxlength="100" placeholder="例如：加路蘭海岸">
-        <label>連結（選填，Map／YouTube／IG，可多個）</label>
+        <label>連結（選填，Map／YouTube／IG／FB／脆，可多個）</label>
         <div id="sgLinks">${pollLinkFieldsHtml()}</div>
         <button type="button" class="btn btn-teal btn-block" id="sgSubmit" style="margin-top:14px;">送出建議</button>
-        <p class="join-note" id="sgMsg"></p>
+        <button type="button" class="btn btn-ghost btn-block" id="sgCancel" style="margin-top:8px;">取消</button>
+        <p class="join-note" id="sgMsg"></p>`
+        : `<p class="join-note" style="margin-top:14px;">${suggData.groupBound
+            ? "只有已確認的群組成員可以提建議（請先加入本活動群組）。"
+            : "這個活動尚未綁定群組，目前只有管理者可以提建議。"}</p>
+        <button type="button" class="btn btn-teal btn-block" id="sgCancel" style="margin-top:14px;">知道了</button>`}
       </div>`;
-      const getLinks = wirePollLinkFields(document.getElementById("sgLinks"), []);
-      document.getElementById("sgSubmit").addEventListener("click", async (e) => {
-        const name = document.getElementById("sgName").value.trim();
-        const msg = document.getElementById("sgMsg");
-        if (!name) { msg.textContent = "請輸入名稱"; return; }
+      // 彈窗掛在頁面 root 內（position:fixed 不受影響）：mount 的 document 是 scoped 的，
+      // getElementById 只找 root 內，掛 body 會查不到 sgClose 等元素而丟錯、背景變錯誤訊息
+      root.appendChild(overlay);
+      const $ = (id) => overlay.querySelector("#" + id);
+      overlay.addEventListener("click", (e) => { if (e.target === overlay) closeSuggestModal(); });
+      $("sgClose").addEventListener("click", closeSuggestModal);
+      $("sgCancel").addEventListener("click", closeSuggestModal);
+      if (!canSuggest) return;
+      const getLinks = wirePollLinkFields($("sgLinks"), []);
+      const nameInput = $("sgName");
+      setTimeout(() => { try { nameInput.focus({ preventScroll: true }); } catch (e) { /* iOS 需手勢 */ } }, 60);
+      $("sgSubmit").addEventListener("click", async (e) => {
+        const name = nameInput.value.trim();
+        const msg = $("sgMsg");
+        if (!name) { msg.textContent = "請輸入名稱"; nameInput.focus(); return; }
+        const chosenCat = $("sgCat").value;
         e.target.disabled = true;
+        msg.textContent = "送出中…";
         try {
           const res = await createSuggestion(activityId, {
-            dayNumber, category: document.getElementById("sgCat").value,
+            dayNumber, category: chosenCat,
             name, links: getLinks(), displayName: profile && profile.displayName,
           });
-          showForm = false;
+          tab = chosenCat;
+          closeSuggestModal();
           await loadSuggestions();
           render();
+          const sec = document.getElementById("daySuggSection");
+          if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
           if (res.status === "pending") alert("住宿建議已送審，管理者核准後公開。");
         } catch (err) {
           msg.textContent = "送出失敗：" + (err.message || err);
@@ -237,16 +274,14 @@ window.PAGES["day"] = {
         btn.addEventListener("click", async () => {
           const d = Number(btn.dataset.daySwitch);
           if (!d || d === dayNumber) return;
-          dayNumber = d; showForm = false; showEdit = false;
+          dayNumber = d; showEdit = false; closeSuggestModal();
           await loadSuggestions(); render(); window.scrollTo(0, 0);
         }));
       document.querySelectorAll("[data-day-tab]").forEach((btn) =>
         btn.addEventListener("click", () => { tab = btn.dataset.dayTab; render(); }));
       const editBtn = document.getElementById("dayEditBtn");
       if (editBtn) editBtn.addEventListener("click", () => { showEdit = !showEdit; render(); });
-      document.getElementById("daySuggestBtn").addEventListener("click", () => {
-        showForm = !showForm; render();
-      });
+      document.getElementById("daySuggestBtn").addEventListener("click", openSuggestModal);
       document.getElementById("dayShareBtn").addEventListener("click", () => shareDay(activity, dayNumber));
       document.querySelectorAll("[data-sg-like]").forEach((btn) =>
         btn.addEventListener("click", async () => {
