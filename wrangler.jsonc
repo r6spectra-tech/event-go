@@ -32,5 +32,7 @@
   // Secret（在 Cloudflare 後台 Worker → Settings → Variables and Secrets 設定，
   // runtime 變數、不是 build 變數，不要寫進 repo）：
   //   LINE_CHANNEL_ACCESS_TOKEN（Messaging API 推播用）
+  //   TELEGRAM_BOT_TOKEN（secret，彩虹出任務 rainbow_mission_bot 通知用）
+  //   TELEGRAM_CHAT_ID（變數，收通知的個人 chat_id；群組記錄頁可取得）
   // 本地測試專用 ALLOW_DEV_AUTH 絕對不要設在正式環境。
 }

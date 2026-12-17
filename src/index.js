@@ -248,6 +248,52 @@ async function pushText(env, userId, text) {
   return { ok: resp.ok, status: resp.status };
 }
 
+// ---------- Telegram 個人通知（彩虹出任務 rainbow_mission_bot）----------
+// env：TELEGRAM_BOT_TOKEN（secret）、TELEGRAM_CHAT_ID（變數，先傳給管理者個人）。
+// 未設定任一就靜默跳過；通知失敗只 log，絕不擋報名/建議主流程。
+// chat_id 取得：對 bot 傳 /start 後，管理者在群組記錄頁按「取得 chat_id」，
+// 後端打 getUpdates 列出最近聊天（不設 webhook，簡單可靠）。
+function tgApiBase(env) { return env.TELEGRAM_API_BASE_URL || "https://api.telegram.org"; } // 本地 mock 用
+function tgEsc(v) {
+  return s(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function liffUrl(env, query) {
+  const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+  return `https://liff.line.me/${liffId}/index.html?${query}`;
+}
+async function sendTelegram(env, text, buttonText, buttonUrl) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+    return { ok: false, skipped: true, error: "尚未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID" };
+  }
+  const body = {
+    chat_id: env.TELEGRAM_CHAT_ID, text, parse_mode: "HTML",
+    disable_web_page_preview: true,
+  };
+  if (buttonText && buttonUrl) {
+    body.reply_markup = { inline_keyboard: [[{ text: buttonText, url: buttonUrl }]] };
+  }
+  const resp = await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5000),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.ok === false) {
+    return { ok: false, status: resp.status, error: s(data.description || resp.status) };
+  }
+  return { ok: true };
+}
+// 背景送通知：waitUntil 不拖慢回應，失敗只 log
+function notifyTelegram(ctx, env, text, buttonText, buttonUrl) {
+  const p = sendTelegram(env, text, buttonText, buttonUrl)
+    .then((r) => { if (!r.ok && !r.skipped) console.log("telegram notify failed", r.status || "", r.error || ""); })
+    .catch((e) => console.log("telegram notify error", String(e && e.message || e)));
+  if (ctx && ctx.waitUntil) ctx.waitUntil(p);
+  return p;
+}
+const SUGGESTION_CATEGORY_LABEL = { place: "📍 地點", spot: "🌿 景點", food: "🍽️ 餐廳/小吃", stay: "🏨 住宿" };
+
 // ---------- LINE webhook：文字指令「阿清旅遊」 ----------
 // 使用者在官方帳號聊天室輸入「阿清旅遊」→ reply 進行中活動 Flex 輪播（最多 5 個，
 // 分享給好友上限 5）。需在 Cloudflare runtime secrets 設 LINE_CHANNEL_SECRET，
@@ -1162,6 +1208,11 @@ export default {
         if (ins.meta.changes === 1) {
           await logVisit(env, { activityId: id, userId: user.userId, displayName, action: "joined" });
           ctx.waitUntil(purgeActivityCache(request, id));
+          notifyTelegram(ctx, env,
+            `🎉 <b>新報名</b>\n活動：${tgEsc(act.title)}${act.date_text ? `\n日期：${tgEsc(act.date_text)}` : ""}` +
+            `\n報名者：${tgEsc(displayName || "（未留名）")}` +
+            `\n目前人數：${Number(act.joined) || 0}${Number(act.capacity) ? ` / ${Number(act.capacity)}` : ""} 人`,
+            "查看活動詳情", liffUrl(env, `page=detail&id=${encodeURIComponent(id)}`));
           return json({ ok: true, already: false, groupUrl: s(act.group_url), inGroup, groupCheck });
         }
         const reg = await env.DB.prepare("SELECT 1 AS x FROM registrations WHERE activity_id=? AND user_id=?")
@@ -1227,6 +1278,13 @@ export default {
         const groupCheck = await applyRegistrationGroupCheck(env, id, user.userId);
         await logVisit(env, { activityId: id, userId: user.userId, displayName, action: "waitlist_confirmed_join" });
         ctx.waitUntil(purgeActivityCache(request, id));
+        if (ins.meta.changes === 1) {
+          notifyTelegram(ctx, env,
+            `🎉 <b>候補遞補報名</b>\n活動：${tgEsc(act.title)}${act.date_text ? `\n日期：${tgEsc(act.date_text)}` : ""}` +
+            `\n報名者：${tgEsc(displayName || "（未留名）")}` +
+            `\n目前人數：${Number(act.joined) || 0}${Number(act.capacity) ? ` / ${Number(act.capacity)}` : ""} 人`,
+            "查看活動詳情", liffUrl(env, `page=detail&id=${encodeURIComponent(id)}`));
+        }
         return json({ ok: true, groupUrl: s(act.group_url), inGroup: groupCheck === "member", groupCheck });
       }
       if (id && seg[3] === "payment" && (method === "GET" || method === "PUT")) {
@@ -1781,6 +1839,13 @@ export default {
            VALUES (?,?,?,?,?,?,?,?,?)`
         ).bind(id, day, category, name, JSON.stringify(links), status,
           user.userId, displayName, nowIso()).run());
+        notifyTelegram(ctx, env,
+          `💡 <b>新地點建議</b>${status === "pending" ? "（住宿待審核）" : ""}` +
+          `\n活動：${tgEsc(act.title)}\n第 ${day} 天・${SUGGESTION_CATEGORY_LABEL[category] || category}` +
+          `\n名稱：${tgEsc(name)}\n提供者：${tgEsc(displayName || "（未留名）")}` +
+          (links.length ? `\n連結：\n${links.map((u) => tgEsc(u)).join("\n")}` : ""),
+          "查看當日行程",
+          liffUrl(env, `page=day&id=${encodeURIComponent(id)}&day=${day}&tab=${category}`));
         return json({ ok: true, suggestionId: res.meta.last_row_id, status });
       }
       if (seg[1] === "suggestions" && seg[2] && seg.length >= 3) {
@@ -1930,6 +1995,49 @@ export default {
 
       // ===== 管理者 =====
       await requireManager(env, user);
+
+      // ===== Telegram 通知設定（彩虹出任務，管理者）=====
+      if (method === "GET" && path === "/api/admin/telegram") {
+        const out = {
+          tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN),
+          chatIdSet: Boolean(env.TELEGRAM_CHAT_ID),
+          chats: [], error: null,
+        };
+        if (out.tokenSet) {
+          try {
+            const resp = await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/getUpdates?limit=20`, {
+              signal: AbortSignal.timeout(5000),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok || data.ok === false) {
+              out.error = s(data.description || `Telegram API ${resp.status}`);
+            } else {
+              const seen = new Map();
+              for (const u of data.result || []) {
+                const msg = u.message || u.edited_message || u.my_chat_member || {};
+                const chat = msg.chat;
+                if (!chat || chat.id === undefined) continue;
+                seen.set(String(chat.id), {
+                  chatId: String(chat.id), type: s(chat.type),
+                  name: s(chat.title || [chat.first_name, chat.last_name].filter(Boolean).join(" ") || chat.username),
+                  username: s(chat.username),
+                  lastText: s(msg.text).slice(0, 60),
+                  at: msg.date ? formatTaipei(new Date(msg.date * 1000).toISOString()) : "",
+                });
+              }
+              out.chats = [...seen.values()].reverse();
+            }
+          } catch (e) { out.error = String(e && e.message || e); }
+        }
+        return json(out);
+      }
+      if (method === "POST" && path === "/api/admin/telegram/test") {
+        const r = await sendTelegram(env,
+          "🌈 <b>彩虹出任務</b>測試通知\n設定成功，之後活動報名與新地點建議會通知到這裡。");
+        if (r.skipped) throw new ApiError(400, "尚未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID");
+        if (!r.ok) throw new ApiError(502, `Telegram 送出失敗：${r.error || r.status}`);
+        return json({ ok: true });
+      }
 
       // ===== 群組記錄（bot 進群/發言者/token 點擊，管理者看 log 情形）=====
       if (method === "GET" && path === "/api/admin/group-log") {
