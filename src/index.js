@@ -261,28 +261,84 @@ function liffUrl(env, query) {
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
   return `https://liff.line.me/${liffId}/index.html?${query}`;
 }
+async function tgRecipients(env) {
+  const ids = new Set();
+  if (env.TELEGRAM_CHAT_ID) ids.add(String(env.TELEGRAM_CHAT_ID).trim());
+  try {
+    const { results } = await env.DB.prepare("SELECT chat_id FROM telegram_bindings").all();
+    for (const r of results) if (r.chat_id) ids.add(String(r.chat_id));
+  } catch { /* 資料表未建：只用變數 */ }
+  return [...ids].filter(Boolean);
+}
 async function sendTelegram(env, text, buttonText, buttonUrl) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
-    return { ok: false, skipped: true, error: "尚未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID" };
+  if (!env.TELEGRAM_BOT_TOKEN) return { ok: false, skipped: true, error: "尚未設定 TELEGRAM_BOT_TOKEN" };
+  const recipients = await tgRecipients(env);
+  if (!recipients.length) return { ok: false, skipped: true, error: "尚無已綁定管理者（也未設定 TELEGRAM_CHAT_ID）" };
+  let sent = 0, lastError = "";
+  for (const chatId of recipients) {
+    const body = { chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true };
+    if (buttonText && buttonUrl) body.reply_markup = { inline_keyboard: [[{ text: buttonText, url: buttonUrl }]] };
+    try {
+      const resp = await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.ok !== false) sent++;
+      else lastError = s(data.description || resp.status);
+    } catch (e) { lastError = String(e && e.message || e); }
   }
-  const body = {
-    chat_id: env.TELEGRAM_CHAT_ID, text, parse_mode: "HTML",
-    disable_web_page_preview: true,
-  };
-  if (buttonText && buttonUrl) {
-    body.reply_markup = { inline_keyboard: [[{ text: buttonText, url: buttonUrl }]] };
+  return sent ? { ok: true, sent, total: recipients.length }
+    : { ok: false, error: lastError || "送出失敗", sent: 0, total: recipients.length };
+}
+// 綁定隨機碼：一次性、10 分鐘。webhook secret 由 bot token 雜湊衍生，不另設變數。
+async function tgWebhookSecret(env) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("tg-webhook:" + env.TELEGRAM_BOT_TOKEN));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 48);
+}
+async function ensureTelegramWebhook(env, origin) {
+  if (!env.TELEGRAM_BOT_TOKEN || !origin) return;
+  try {
+    await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/setWebhook`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: origin + "/api/telegram/webhook",
+        secret_token: await tgWebhookSecret(env), allowed_updates: ["message"] }),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch (e) { console.log("telegram setWebhook failed", String(e && e.message || e)); }
+}
+async function handleTelegramWebhook(request, env) {
+  if (!env.TELEGRAM_BOT_TOKEN) return json({ ok: true });
+  const secret = request.headers.get("x-telegram-bot-api-secret-token") || "";
+  if (secret !== await tgWebhookSecret(env)) return json({ ok: false }, 401);
+  const update = await request.json().catch(() => ({}));
+  const msg = update.message || {};
+  const chat = msg.chat || {};
+  const m = s(msg.text).trim().match(/^\/start(?:@\w+)?\s+(\S+)$/);
+  if (m && chat.id !== undefined && env.DB) {
+    try {
+      const row = await env.DB.prepare(
+        "SELECT * FROM telegram_link_codes WHERE code=? AND used_at IS NULL AND expires_at>?")
+        .bind(m[1], nowIso()).first();
+      if (row) {
+        const tgName = s(chat.title || [chat.first_name, chat.last_name].filter(Boolean).join(" ") || chat.username);
+        await env.DB.batch([
+          env.DB.prepare("UPDATE telegram_link_codes SET used_at=? WHERE code=?").bind(nowIso(), m[1]),
+          env.DB.prepare(`INSERT INTO telegram_bindings (user_id,display_name,chat_id,tg_name,bound_at)
+            VALUES (?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name,
+            chat_id=excluded.chat_id,tg_name=excluded.tg_name,bound_at=excluded.bound_at`)
+            .bind(row.user_id, row.display_name || "", String(chat.id), tgName, nowIso()),
+        ]);
+        await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chat_id: chat.id,
+            text: `🌈 綁定成功${row.display_name ? "（" + row.display_name + "）" : ""}，之後活動報名與新地點建議會通知到這裡。` }),
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => {});
+      }
+    } catch (e) { console.log("telegram bind failed", String(e && e.message || e)); }
   }
-  const resp = await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(5000),
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok || data.ok === false) {
-    return { ok: false, status: resp.status, error: s(data.description || resp.status) };
-  }
-  return { ok: true };
+  return json({ ok: true });
 }
 // 背景送通知：waitUntil 不拖慢回應，失敗只 log
 function notifyTelegram(ctx, env, text, buttonText, buttonUrl) {
@@ -1197,6 +1253,9 @@ export default {
       }
       if (path === "/api/line/webhook" && method === "POST") {
         return handleLineWebhook(request, env);
+      }
+      if (path === "/api/telegram/webhook" && method === "POST") {
+        return handleTelegramWebhook(request, env);
       }
       if (!env.DB) throw new ApiError(503, "D1 尚未綁定（binding DB）");
       const body = ["POST", "PUT", "PATCH", "DELETE"].includes(method)
@@ -2191,47 +2250,45 @@ export default {
       // ===== 管理者 =====
       await requireManager(env, user);
 
-      // ===== Telegram 通知設定（彩虹出任務，管理者）=====
+      // ===== Telegram 通知設定（彩虹出任務，管理者綁定）=====
       if (method === "GET" && path === "/api/admin/telegram") {
-        const out = {
-          tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN),
-          chatIdSet: Boolean(env.TELEGRAM_CHAT_ID),
-          chats: [], error: null,
-        };
-        if (out.tokenSet) {
-          try {
-            const resp = await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/getUpdates?limit=20`, {
-              signal: AbortSignal.timeout(5000),
-            });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok || data.ok === false) {
-              out.error = s(data.description || `Telegram API ${resp.status}`);
-            } else {
-              const seen = new Map();
-              for (const u of data.result || []) {
-                const msg = u.message || u.edited_message || u.my_chat_member || {};
-                const chat = msg.chat;
-                if (!chat || chat.id === undefined) continue;
-                seen.set(String(chat.id), {
-                  chatId: String(chat.id), type: s(chat.type),
-                  name: s(chat.title || [chat.first_name, chat.last_name].filter(Boolean).join(" ") || chat.username),
-                  username: s(chat.username),
-                  lastText: s(msg.text).slice(0, 60),
-                  at: msg.date ? formatTaipei(new Date(msg.date * 1000).toISOString()) : "",
-                });
-              }
-              out.chats = [...seen.values()].reverse();
-            }
-          } catch (e) { out.error = String(e && e.message || e); }
-        }
-        return json(out);
+        let bindings = [], tableReady = true;
+        try {
+          const { results } = await env.DB.prepare(
+            "SELECT user_id,display_name,tg_name,bound_at FROM telegram_bindings ORDER BY bound_at").all();
+          bindings = results.map((r) => ({ userId: r.user_id, displayName: r.display_name || "",
+            tgName: r.tg_name || "", boundAt: formatTaipei(r.bound_at), mine: r.user_id === user.userId }));
+        } catch { tableReady = false; }
+        return json({ tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN),
+          chatIdSet: Boolean(env.TELEGRAM_CHAT_ID), tableReady, bindings });
+      }
+      if (method === "POST" && path === "/api/admin/telegram/link-code") {
+        if (!env.TELEGRAM_BOT_TOKEN) throw new ApiError(400, "尚未設定 TELEGRAM_BOT_TOKEN");
+        const code = [...crypto.getRandomValues(new Uint8Array(12))]
+          .map((b) => "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"[b % 56]).join("");
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+        try {
+          await env.DB.prepare(
+            "INSERT INTO telegram_link_codes (code,user_id,display_name,expires_at,created_at) VALUES (?,?,?,?,?)")
+            .bind(code, user.userId, user.displayName || s(body.displayName), expiresAt, nowIso()).run();
+        } catch { throw new ApiError(503, "Telegram 綁定資料表尚未建立，請先跑 SQL"); }
+        await ensureTelegramWebhook(env, new URL(request.url).origin);
+        return json({ ok: true, code, expiresAt,
+          url: `https://t.me/rainbow_mission_bot?start=${code}` });
+      }
+      if (method === "DELETE" && path.startsWith("/api/admin/telegram/binding/")) {
+        const target = decodeURIComponent(path.slice("/api/admin/telegram/binding/".length));
+        try {
+          await env.DB.prepare("DELETE FROM telegram_bindings WHERE user_id=?").bind(target).run();
+        } catch { throw new ApiError(503, "Telegram 綁定資料表尚未建立，請先跑 SQL"); }
+        return json({ ok: true });
       }
       if (method === "POST" && path === "/api/admin/telegram/test") {
         const r = await sendTelegram(env,
           "🌈 <b>彩虹出任務</b>測試通知\n設定成功，之後活動報名與新地點建議會通知到這裡。");
-        if (r.skipped) throw new ApiError(400, "尚未設定 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID");
+        if (r.skipped) throw new ApiError(400, r.error);
         if (!r.ok) throw new ApiError(502, `Telegram 送出失敗：${r.error || r.status}`);
-        return json({ ok: true });
+        return json({ ok: true, sent: r.sent, total: r.total });
       }
 
       // ===== 群組記錄（bot 進群/發言者/token 點擊，管理者看 log 情形）=====

@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-78";
+const ASSETS_VERSION = "20261217-79";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -955,6 +955,13 @@ async function fetchTelegramStatus() {
 }
 async function sendTelegramTest() {
   return cfApi("/api/admin/telegram/test", { method: "POST", auth: true, body: {} });
+}
+async function createTelegramLinkCode() {
+  return cfApi("/api/admin/telegram/link-code", { method: "POST", auth: true, body: {} });
+}
+async function removeTelegramBinding(userId) {
+  return cfApi(`/api/admin/telegram/binding/${encodeURIComponent(userId)}`,
+    { method: "DELETE", auth: true, body: {} });
 }
 async function removeBoundMember(activityId, userId) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/members/${encodeURIComponent(userId)}`,
@@ -2349,10 +2356,13 @@ function flexLinkChips(links) {
 function flexPollBadge(poll, token) {
   if (!poll) return null;
   const label = `+${poll.total || 0} 人`;
-  return { type: "box", layout: "horizontal", flex: 0, margin: "sm",
+  const w = Math.max(52, label.length * 9 + 16);
+  return { type: "box", layout: "horizontal", flex: 0, margin: "sm", width: `${w}px`,
     backgroundColor: "#E6F2EF", cornerRadius: "md", paddingAll: "4px",
+    justifyContent: "center", alignItems: "center",
     action: { type: "uri", label: label.slice(0, 20), uri: pollUrl(poll, false, token) },
-    contents: [{ type: "text", text: label, size: "xs", color: "#2F7A72", weight: "bold" }] };
+    contents: [{ type: "text", text: label, size: "xs", color: "#2F7A72", weight: "bold",
+      flex: 0, wrap: false, align: "center" }] };
 }
 function flexItemRow(item, extra, pollBadge) {
   return { type: "box", layout: "horizontal", spacing: "sm", margin: "md", contents: [
