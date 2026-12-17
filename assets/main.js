@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-50";
+const ASSETS_VERSION = "20261217-51";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -2027,4 +2027,193 @@ async function shareCheckinRound(activity, round) {
       { type: "flex", altText: `【${checkinTypeLabel(round.checkinType)}】${activity.title} 第${round.roundNumber}次`, contents: buildCheckinCarousel(activity, round) },
     ]);
   } catch (e) { console.error(e); }
+}
+
+/* ============================================================
+   分享行程（單日）＋群友建議＋讚
+   Flex carousel：第1頁當天時間表，後依景點/餐廳小吃/住宿分類卡；
+   連結小按鈕放名稱後同列；群友建議依讚數排序。
+   分類關鍵字自動分，行首 [景點]/[餐廳]/[住宿] 可覆寫。
+   住宿連住：只列一處視為連住，之後每天往前找最近住宿顯示。
+   ============================================================ */
+const DAY_CATEGORIES = [
+  { key: "spot", label: "景點", icon: "🌿" },
+  { key: "food", label: "餐廳/小吃", icon: "🍽️" },
+  { key: "stay", label: "住宿", icon: "🏨" },
+];
+function classifyItineraryItem(name) {
+  const m = String(name || "").match(/^\s*\[(景點|餐廳|小吃|住宿)\]\s*/);
+  if (m) return { category: m[1] === "景點" ? "spot" : m[1] === "住宿" ? "stay" : "food",
+    name: String(name).slice(m[0].length).trim() };
+  const n = String(name || "");
+  if (/飯店|民宿|旅館|酒店|住宿|渡假村|度假村|青年旅舍|背包客棧/.test(n)) return { category: "stay", name: n };
+  if (/餐廳|小吃|午餐|晚餐|早餐|夜市|食堂|麵|飯|咖啡|茶|燒烤|火鍋|私廚|炸雞|便當|市場/.test(n)) return { category: "food", name: n };
+  return { category: "spot", name: n };
+}
+// 活動天數與每天原始行：新格式 itineraryDays；舊格式 || 分隔視為逐日
+function activityDayLines(a) {
+  if (a.days > 0 && a.itineraryDays && a.itineraryDays.length) {
+    return a.itineraryDays.map((d) => d.lines || []);
+  }
+  if (a.itinerary && a.itinerary.length) {
+    return a.itinerary.map((chunk) => parseItineraryDayText(String(chunk).replace(/<br\s*\/?>/gi, "\n")));
+  }
+  return [];
+}
+function dayItems(a, dayNumber) {
+  const all = activityDayLines(a);
+  const lines = all[dayNumber - 1] || [];
+  return lines.map((line) => {
+    let name = "", links = [];
+    if (line.type === "text") name = line.text || "";
+    else {
+      name = (line.segments || []).filter((x) => x.kind === "text").map((x) => x.text).join(" ").trim();
+      links = (line.segments || []).filter((x) => x.kind === "link")
+        .flatMap((x) => x.url.split(/[|｜]/)).map((u) => u.trim()).filter((u) => /^https?:\/\//.test(u));
+    }
+    name = name.replace(/[|｜]\s*$/, "").trim();
+    const c = classifyItineraryItem(name);
+    return { time: line.time || "", name: c.name || name, category: c.category, links };
+  }).filter((x) => x.name || x.links.length);
+}
+// 住宿連住：往前找最近一天列出的住宿
+function effectiveStayItems(a, dayNumber) {
+  for (let d = dayNumber; d >= 1; d--) {
+    const stays = dayItems(a, d).filter((x) => x.category === "stay");
+    if (stays.length) return stays.map((x) => ({ ...x, fromDay: d, consecutive: d < dayNumber }));
+  }
+  return [];
+}
+function dayDateLabel(a, dayNumber) {
+  if (!a.eventDate) return `第 ${dayNumber} 天`;
+  const m = String(a.eventDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return `第 ${dayNumber} 天`;
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3] + dayNumber - 1));
+  const wk = ["日", "一", "二", "三", "四", "五", "六"][d.getUTCDay()];
+  return `第 ${dayNumber} 天・${d.getUTCMonth() + 1}/${d.getUTCDate()}（週${wk}）`;
+}
+function dayUrl(activityId, dayNumber, tab, token, suggest) {
+  return `https://liff.line.me/${RUNTIME.liffId}/index.html?page=day&id=${encodeURIComponent(activityId)}&day=${dayNumber}` +
+    (tab ? `&tab=${tab}` : "") + (suggest ? "&suggest=1" : "") +
+    (token ? `&st=${encodeURIComponent(token)}` : "");
+}
+async function fetchDaySuggestions(activityId, dayNumber) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/day-suggestions?day=${dayNumber}`, { auth: true });
+}
+async function createSuggestion(activityId, payload) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/day-suggestions`,
+    { method: "POST", auth: true, body: payload });
+}
+async function updateSuggestion(suggestionId, payload) {
+  return cfApi(`/api/suggestions/${encodeURIComponent(suggestionId)}`,
+    { method: "PATCH", auth: true, body: payload });
+}
+async function deleteSuggestion(suggestionId) {
+  return cfApi(`/api/suggestions/${encodeURIComponent(suggestionId)}`, { method: "DELETE", auth: true, body: {} });
+}
+async function toggleSuggestionLike(suggestionId) {
+  return cfApi(`/api/suggestions/${encodeURIComponent(suggestionId)}/like`, { method: "POST", auth: true, body: {} });
+}
+// 連結小按鈕標籤：同類型多個編號，單一不編號
+function linkChipLabels(links) {
+  const kinds = links.map((u) => {
+    const k = pollLinkKind(u);
+    const short = k.label === "Google Map" || k.label === "Apple Map" ? "Map"
+      : k.label === "Instagram" ? "IG" : k.label === "YouTube" ? "YT" : "官網";
+    return { url: u, icon: k.icon, short };
+  });
+  const counts = {};
+  kinds.forEach((k) => { counts[k.short] = (counts[k.short] || 0) + 1; });
+  const seen = {};
+  return kinds.map((k) => {
+    seen[k.short] = (seen[k.short] || 0) + 1;
+    return { ...k, label: counts[k.short] > 1 ? `${k.icon} ${k.short} ${seen[k.short]}` : `${k.icon} ${k.short}` };
+  });
+}
+function flexLinkChips(links) {
+  return linkChipLabels(links).map((k) => ({
+    type: "text", text: k.label, size: "xs", color: "#2F7A72", weight: "bold",
+    flex: 0, margin: "sm", action: { type: "uri", label: k.label.slice(0, 20), uri: k.url.slice(0, 1000) },
+  }));
+}
+function flexItemRow(item, extra) {
+  return { type: "box", layout: "horizontal", spacing: "sm", margin: "md", contents: [
+    { type: "text", text: flexText(item.name, "（未命名）", 60) + (extra || ""), size: "sm", wrap: true, flex: 1 },
+    ...flexLinkChips(item.links || []),
+  ] };
+}
+function buildDayShareCarousel(a, dayNumber, suggestions, token) {
+  const items = dayItems(a, dayNumber);
+  const dateLabel = dayDateLabel(a, dayNumber);
+  const head = (sub) => ([
+    { type: "text", text: flexText(a.title, "旅行活動", 80), size: "xs", color: "#8a8a8a", wrap: true },
+    { type: "text", text: flexText(sub, dateLabel, 60), weight: "bold", size: "lg", wrap: true, margin: "sm" },
+  ]);
+  const footer = (tab) => ({ type: "box", layout: "vertical", spacing: "sm", contents: [
+    { type: "button", style: "primary", color: "#17233D", height: "sm",
+      action: { type: "uri", label: `查看當日行程${tab ? "・" + DAY_CATEGORIES.find((c) => c.key === tab).label : ""}`,
+        uri: dayUrl(a.id, dayNumber, tab, token) } },
+    { type: "button", style: "secondary", height: "sm",
+      action: { type: "uri", label: "＋ 我也提建議", uri: dayUrl(a.id, dayNumber, tab, token, true) } },
+  ] });
+  const bubbles = [];
+  // 第1頁：當天時間表（超過 10 列截斷）
+  const shown = items.slice(0, 10);
+  bubbles.push({ type: "bubble", size: "mega",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      ...head(`🗓️ ${dateLabel}行程`),
+      ...shown.map((it) => ({ type: "box", layout: "horizontal", spacing: "sm", margin: "md", contents: [
+        { type: "text", text: it.time || "・", size: "xs", color: "#2F7A72", weight: "bold", flex: 0 },
+        { type: "text", text: flexText(it.name, "", 60), size: "sm", wrap: true, flex: 1 },
+        ...(it.links.length ? [{ type: "text", text: linkChipLabels(it.links).map((k) => k.icon).join(""), size: "xs", flex: 0 }] : []),
+      ] })),
+      items.length > shown.length
+        ? { type: "text", text: `…還有 ${items.length - shown.length} 項，點開查看`, size: "xs", color: "#888888", margin: "md" } : null,
+    ].filter(Boolean) },
+    footer: footer(null) });
+  // 分類卡
+  for (const cat of DAY_CATEGORIES) {
+    const catItems = cat.key === "stay" ? effectiveStayItems(a, dayNumber)
+      : items.filter((x) => x.category === cat.key);
+    const catSugg = (suggestions || [])
+      .filter((x) => x.category === cat.key && x.status === "approved")
+      .sort((x, y) => (y.likeCount || 0) - (x.likeCount || 0));
+    if (!catItems.length && !catSugg.length) continue;
+    const contents = [...head(`${cat.icon} ${cat.label}・${dateLabel}`)];
+    catItems.slice(0, 8).forEach((it) => contents.push(flexItemRow(it,
+      it.consecutive ? `（連住・第 ${it.fromDay} 天起）` : "")));
+    if (catSugg.length) {
+      contents.push({ type: "separator", margin: "lg" });
+      contents.push({ type: "text", text: "💡 群友建議（依讚數排序）", size: "xs", color: "#D8572A",
+        weight: "bold", margin: "md" });
+      catSugg.slice(0, 8).forEach((sg) => {
+        contents.push(flexItemRow({ name: sg.name, links: sg.links },
+          `（${sg.createdByName || "群友"}提供）👍 ${sg.likeCount || 0}`));
+        if (sg.managerNote) contents.push({ type: "text", text: flexText(sg.managerNote, "", 80),
+          size: "xs", color: "#555555", wrap: true, margin: "xs" });
+      });
+    }
+    bubbles.push({ type: "bubble", size: "mega",
+      body: { type: "box", layout: "vertical", spacing: "sm", contents },
+      footer: footer(cat.key) });
+  }
+  return { type: "carousel", contents: bubbles.slice(0, 12) };
+}
+async function shareDay(a, dayNumber) {
+  const ok = await ensureLiff();
+  if (ok && reopenInLiffIfNeeded(`index.html?page=day&id=${encodeURIComponent(a.id)}&day=${dayNumber}`)) return;
+  if (!ok || !liff.isApiAvailable("shareTargetPicker")) {
+    alert("目前環境不支援 LINE 分享，改為複製連結。");
+    copyLink(dayUrl(a.id, dayNumber, null, ""));
+    return;
+  }
+  let suggestions = [];
+  try { suggestions = (await fetchDaySuggestions(a.id, dayNumber)).suggestions || []; }
+  catch (e) { console.warn("建議載入失敗，分享卡不含群友建議", e); }
+  const token = await issueShareToken(a.id, null, `itinerary_day_${dayNumber}`);
+  try {
+    await liff.shareTargetPicker([{ type: "flex",
+      altText: flexText(`【${dayDateLabel(a, dayNumber)}行程】${a.title}`, "行程分享", 400),
+      contents: buildDayShareCarousel(a, dayNumber, suggestions, token) }]);
+  } catch (e) { reportShareError(e); }
 }

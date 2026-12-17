@@ -105,6 +105,8 @@ window.PAGES["detail"] = {
         return a.itineraryDays.map(day => `
           <div class="itinerary-day">
             <span class="section-label itinerary-day-title">第 ${day.dayNumber} 天行程</span>
+            <button type="button" class="btn btn-ghost" data-share-day="${day.dayNumber}" style="padding:4px 12px;font-size:.82rem;margin-left:8px;">↗ 分享這天</button>
+            <button type="button" class="btn btn-ghost" data-open-day="${day.dayNumber}" style="padding:4px 12px;font-size:.82rem;">當日行程・群友建議</button>
             <ul class="itinerary-list">
               ${day.lines.length ? day.lines.map(itineraryLineHtml).join("") : "<li>行程資訊準備中</li>"}
             </ul>
@@ -155,6 +157,10 @@ window.PAGES["detail"] = {
         </div>
       `;
       document.getElementById("shareBtn").addEventListener("click", ()=> shareOne(a));
+      document.querySelectorAll("[data-share-day]").forEach(btn =>
+        btn.addEventListener("click", ()=> shareDay(a, Number(btn.dataset.shareDay))));
+      document.querySelectorAll("[data-open-day]").forEach(btn =>
+        btn.addEventListener("click", ()=> goPage("day", { id: a.id, day: btn.dataset.openDay })));
       document.getElementById("openRsvpBtn").addEventListener("click", ()=> openRsvpModal(a));
       loadPolls(a);
     }

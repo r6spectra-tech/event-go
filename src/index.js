@@ -646,6 +646,17 @@ async function logGroupWebhookEvent(env, ev) {
       if (userId) {
         await recordGroupSeen(env, groupId, userId,
           { source: type, left: type === "memberLeft" });
+        // 離群後讚自動取消：刪該員對綁定此群組活動的建議讚（表未建就略過）
+        if (type === "memberLeft") {
+          try {
+            await env.DB.prepare(
+              `DELETE FROM itinerary_suggestion_hearts WHERE user_id=? AND suggestion_id IN
+               (SELECT s.id FROM itinerary_suggestions s
+                JOIN activity_group_bindings b ON b.activity_id=s.activity_id
+                WHERE b.group_id=?)`
+            ).bind(userId, groupId).run();
+          } catch { /* 建議表未建就略過 */ }
+        }
       }
     }
   } else {
@@ -714,6 +725,39 @@ async function applyRegistrationGroupCheck(env, activityId, userId) {
 function cleanGroupId(v) {
   const g = s(v).trim();
   return /^[A-Za-z0-9_-]{1,100}$/.test(g) ? g : "";
+}
+
+
+// ---------- 行程群友建議＋讚 ----------
+// 建議綁活動某一天、分類 spot/food/stay；景點/餐廳不審直接顯示，
+// 住宿送審（pending 僅提議者與管理者可見，核准才公開）。
+// 讚一人一次可取消，僅已報名成功者（registrations，不含候補）；離群 webhook 清讚。
+// 表未建回 503，不影響其他功能。
+const SUGGESTION_CATEGORIES = ["spot", "food", "stay"];
+function suggestionSchemaMissing(err) {
+  return /no such table: (itinerary_suggestions|itinerary_suggestion_hearts)/.test(String(err && err.message || err));
+}
+const SUGGESTION_503 = "群友建議功能尚未啟用（資料表未建立，請先執行 import-itinerary-suggestions SQL）";
+async function suggestionQuery(fn) {
+  try { return await fn(); }
+  catch (err) {
+    if (suggestionSchemaMissing(err)) throw new ApiError(503, SUGGESTION_503);
+    throw err;
+  }
+}
+function suggestionToObj(r, likeCount, likedByMe) {
+  return {
+    id: Number(r.id), activityId: r.activity_id, dayNumber: Number(r.day_number),
+    category: r.category, name: s(r.name), links: parsePollLinks(r.links_json),
+    status: r.status, managerNote: s(r.manager_memo),
+    createdByName: s(r.created_by_name), createdAt: formatTaipei(r.created_at),
+    likeCount: Number(likeCount) || 0, likedByMe: Boolean(likedByMe),
+  };
+}
+async function isRegistered(env, activityId, userId) {
+  const reg = await env.DB.prepare("SELECT 1 AS x FROM registrations WHERE activity_id=? AND user_id=?")
+    .bind(activityId, userId).first();
+  return Boolean(reg);
 }
 
 // ---------- 路由 ----------
@@ -1286,13 +1330,13 @@ export default {
       if (method === "POST" && path === "/api/share-tokens") {
         const activityId = s(body.activityId).trim();
         const purpose = s(body.purpose).trim();
-        if (!activityId || !["activity_detail", "poll", "poll_manage"].includes(purpose)) {
+        if (!activityId || !(["activity_detail", "poll", "poll_manage"].includes(purpose) || /^itinerary_day_\d{1,2}$/.test(purpose))) {
           throw new ApiError(400, "缺少 activityId 或 purpose 不正確");
         }
         const act = await getActivityRow(env, activityId);
         if (!act) throw new ApiError(404, "找不到這個活動");
         let pollId = null;
-        if (purpose !== "activity_detail") {
+        if (purpose === "poll" || purpose === "poll_manage") {
           pollId = Number(body.pollId) || null;
           const poll = pollId ? await getPollRow(env, pollId) : null;
           if (!poll || poll.activity_id !== activityId) throw new ApiError(404, "找不到這個調查");
@@ -1401,6 +1445,124 @@ export default {
         } catch (err) {
           if (groupSchemaMissing(err)) throw new ApiError(503, GROUP_BIND_503);
           throw err;
+        }
+      }
+
+
+      // ===== 行程群友建議＋讚 =====
+      if (id && seg[3] === "day-suggestions" && seg.length === 4 && ["GET", "POST"].includes(method)) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const viewerIsManager = await isManagerUser(env, user.userId);
+        if (method === "GET") {
+          const day = Number(url.searchParams.get("day")) || 1;
+          const { results } = await suggestionQuery(() => env.DB.prepare(
+            `SELECT s.*,
+               (SELECT COUNT(*) FROM itinerary_suggestion_hearts h WHERE h.suggestion_id=s.id) AS like_count,
+               EXISTS(SELECT 1 FROM itinerary_suggestion_hearts h WHERE h.suggestion_id=s.id AND h.user_id=?) AS liked
+             FROM itinerary_suggestions s WHERE s.activity_id=? AND s.day_number=?
+             ORDER BY like_count DESC, s.created_at, s.id`
+          ).bind(user.userId, id, day).all());
+          const visible = results.filter((r) =>
+            r.status === "approved" || viewerIsManager || r.created_by === user.userId);
+          const bound = await boundGroupRow(env, id).catch(() => null);
+          let groupCheck = null;
+          if (!viewerIsManager && bound) {
+            groupCheck = await checkActivityGroupMembership(env, id, user.userId).catch(() => "unknown");
+          }
+          return json({
+            dayNumber: day,
+            suggestions: visible.map((r) => ({
+              ...suggestionToObj(r, r.like_count, Number(r.liked) === 1),
+              isMine: r.created_by === user.userId,
+            })),
+            isManager: viewerIsManager,
+            canSuggest: viewerIsManager || groupCheck === "member",
+            groupBound: Boolean(bound), groupCheck,
+            canLike: await isRegistered(env, id, user.userId),
+          });
+        }
+        // POST 提建議：已確認群組成員（管理者亦可）
+        if (!viewerIsManager) {
+          const check = await checkActivityGroupMembership(env, id, user.userId).catch(() => "unknown");
+          if (check !== "member") {
+            throw new ApiError(403, check === null
+              ? "這個活動尚未綁定群組，只有管理者可以提建議"
+              : "只有已確認的群組成員可以提建議");
+          }
+        }
+        const day = Number(body.dayNumber);
+        const category = s(body.category).trim();
+        const name = s(body.name).trim().slice(0, 100);
+        if (!Number.isInteger(day) || day < 1 || day > 10) throw new ApiError(400, "天數不正確");
+        if (!SUGGESTION_CATEGORIES.includes(category)) throw new ApiError(400, "分類不正確");
+        if (!name) throw new ApiError(400, "請輸入名稱");
+        const links = normalizePollLinks({ linkUrls: body.links });
+        const status = category === "stay" && !viewerIsManager ? "pending" : "approved";
+        const res = await suggestionQuery(() => env.DB.prepare(
+          `INSERT INTO itinerary_suggestions
+           (activity_id,day_number,category,name,links_json,status,created_by,created_by_name,created_at)
+           VALUES (?,?,?,?,?,?,?,?,?)`
+        ).bind(id, day, category, name, JSON.stringify(links), status,
+          user.userId, displayName, nowIso()).run());
+        return json({ ok: true, suggestionId: res.meta.last_row_id, status });
+      }
+      if (seg[1] === "suggestions" && seg[2] && seg.length >= 3) {
+        const sid = Number(seg[2]);
+        const row = await suggestionQuery(() =>
+          env.DB.prepare("SELECT * FROM itinerary_suggestions WHERE id=?").bind(sid).first());
+        if (!row) throw new ApiError(404, "找不到這筆建議");
+        const viewerIsManager = await isManagerUser(env, user.userId);
+        const isMine = row.created_by === user.userId;
+        if (method === "POST" && seg[3] === "like" && seg.length === 4) {
+          if (!(await isRegistered(env, row.activity_id, user.userId))) {
+            throw new ApiError(403, "只有已報名成功的參加者可以按讚");
+          }
+          const existing = await env.DB.prepare(
+            "SELECT id FROM itinerary_suggestion_hearts WHERE suggestion_id=? AND user_id=?"
+          ).bind(sid, user.userId).first();
+          if (existing) {
+            await env.DB.prepare("DELETE FROM itinerary_suggestion_hearts WHERE id=?").bind(existing.id).run();
+          } else {
+            await env.DB.prepare(
+              "INSERT OR IGNORE INTO itinerary_suggestion_hearts (suggestion_id,user_id,created_at) VALUES (?,?,?)"
+            ).bind(sid, user.userId, nowIso()).run();
+          }
+          const cnt = await env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM itinerary_suggestion_hearts WHERE suggestion_id=?"
+          ).bind(sid).first();
+          return json({ ok: true, liked: !existing, likeCount: Number(cnt.n) || 0 });
+        }
+        if (method === "PATCH" && seg.length === 3) {
+          if (!viewerIsManager && !isMine) throw new ApiError(403, "只有提議者或管理者可以修改");
+          const sets = [], vals = [];
+          if (body.name !== undefined && s(body.name).trim()) { sets.push("name=?"); vals.push(s(body.name).trim().slice(0, 100)); }
+          if (body.links !== undefined) { sets.push("links_json=?"); vals.push(JSON.stringify(normalizePollLinks({ linkUrls: body.links }))); }
+          if (viewerIsManager && body.category !== undefined) {
+            if (!SUGGESTION_CATEGORIES.includes(s(body.category))) throw new ApiError(400, "分類不正確");
+            sets.push("category=?"); vals.push(s(body.category));
+            // 改成住宿且原本未核准維持待審；改離住宿直接公開
+            if (s(body.category) !== "stay" && row.status === "pending") sets.push("status='approved'");
+          }
+          if (viewerIsManager && body.managerNote !== undefined) {
+            sets.push("manager_memo=?"); vals.push(s(body.managerNote).trim().slice(0, 200));
+          }
+          if (viewerIsManager && body.approve === true) {
+            sets.push("status='approved'", "approved_by=?", "approved_at=?");
+            vals.push(user.userId, nowIso());
+          }
+          if (!sets.length) throw new ApiError(400, "沒有要修改的內容");
+          await env.DB.prepare(`UPDATE itinerary_suggestions SET ${sets.join(",")} WHERE id=?`)
+            .bind(...vals, sid).run();
+          return json({ ok: true });
+        }
+        if (method === "DELETE" && seg.length === 3) {
+          if (!viewerIsManager && !isMine) throw new ApiError(403, "只有提議者或管理者可以刪除");
+          await env.DB.batch([
+            env.DB.prepare("DELETE FROM itinerary_suggestion_hearts WHERE suggestion_id=?").bind(sid),
+            env.DB.prepare("DELETE FROM itinerary_suggestions WHERE id=?").bind(sid),
+          ]);
+          return json({ ok: true });
         }
       }
 

@@ -1,0 +1,235 @@
+/* 頁面：day（當日行程頁）
+   分享單日 Flex 卡點入：左上回活動詳情、右上明天（最後一天停用）、
+   分類 tabs（景點/餐廳小吃/住宿，點哪張分類卡進來就預設該分頁）、
+   群友建議＋讚（👍一人一次可取消，僅已報名成功者）、我也提建議。
+   提建議：已確認群組成員可提，景點/餐廳不審，住宿送審；管理員可刪/改分類/寫資訊/核准。 */
+window.PAGES = window.PAGES || {};
+window.PAGES["day"] = {
+  title: "當日行程",
+  style: [
+    ".day-wrap{max-width:640px;margin:0 auto;padding:16px 16px 48px}",
+    ".day-nav{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px}",
+    ".day-nav .btn{flex:0 0 auto}",
+    ".day-tabs{display:flex;gap:8px;margin:14px 0}",
+    ".day-tab{flex:1;padding:10px 4px;border-radius:999px;border:1.5px solid #17233D;background:#fff;font-weight:700;cursor:pointer}",
+    ".day-tab.on{background:#17233D;color:#F6F1E4}",
+    ".day-item{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px dashed rgba(23,35,61,.16)}",
+    ".day-item-name{flex:1;min-width:0}",
+    ".day-chip{flex:0 0 auto;font-size:.78rem;font-weight:700;color:#2F7A72;border:1px solid rgba(47,122,114,.5);border-radius:999px;padding:3px 9px;text-decoration:none;background:#fff}",
+    ".sugg-card{border:1.5px solid #17233D;border-radius:14px;padding:12px 14px;margin:10px 0;background:#fff}",
+    ".sugg-pending{opacity:.75;border-style:dashed}",
+    ".like-btn{flex:0 0 auto;border:1.5px solid #ccc;background:#fff;border-radius:999px;padding:5px 12px;font-weight:700;cursor:pointer}",
+    ".like-btn.liked{background:#2F7A72;color:#fff;border-color:#2F7A72}",
+    ".sugg-meta{color:#666;font-size:.82rem;margin-top:4px}",
+    ".sugg-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}",
+    ".sugg-actions .btn{flex:0 0 auto;padding:6px 12px;font-size:.85rem}",
+    ".day-form label{display:block;font-size:.85rem;font-weight:700;margin:12px 0 6px}",
+    ".day-form input,.day-form select{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff}",
+  ].join(""),
+  html: "<div class=\"day-wrap\" id=\"dayContent\"><div class=\"loading\">載入當日行程中…</div></div>",
+  mount: function (root, document) {
+    const params = getRealQueryParams();
+    const activityId = params.get("id");
+    let dayNumber = Math.max(1, Number(params.get("day")) || 1);
+    let tab = ["spot", "food", "stay"].includes(params.get("tab")) ? params.get("tab") : "spot";
+    const wantSuggest = params.get("suggest") === "1";
+    let activity = null, profile = null, suggData = null, showForm = wantSuggest;
+
+    function itemRowHtml(item, extra) {
+      const chips = linkChipLabels(item.links || []).map((k) =>
+        `<a class="day-chip" href="${escHtml(k.url)}" target="_blank" rel="noopener">${k.label}</a>`).join("");
+      return `<div class="day-item"><span class="day-item-name">${item.time ? `<b style="color:#2F7A72;">${escHtml(item.time)}</b> ` : ""}${escHtml(item.name)}${extra || ""}</span>${chips}</div>`;
+    }
+
+    function suggestionHtml(sg) {
+      const chips = linkChipLabels(sg.links || []).map((k) =>
+        `<a class="day-chip" href="${escHtml(k.url)}" target="_blank" rel="noopener">${k.label}</a>`).join("");
+      const pending = sg.status === "pending";
+      const managerBtns = suggData && suggData.isManager ? `
+        <div class="sugg-actions">
+          ${pending ? `<button type="button" class="btn btn-teal" data-sg-approve="${sg.id}">核准顯示</button>` : ""}
+          <button type="button" class="btn btn-ghost" data-sg-note="${sg.id}">寫資訊</button>
+          <button type="button" class="btn btn-ghost" data-sg-cat="${sg.id}">改分類</button>
+          <button type="button" class="btn btn-ghost" data-sg-del="${sg.id}">刪除</button>
+        </div>` : (sg.isMine ? `
+        <div class="sugg-actions">
+          <button type="button" class="btn btn-ghost" data-sg-del="${sg.id}">刪除我的建議</button>
+        </div>` : "");
+      return `<div class="sugg-card${pending ? " sugg-pending" : ""}">
+        <div class="day-item" style="border-bottom:none;padding:0;">
+          <span class="day-item-name"><b>${escHtml(sg.name)}</b>${sg.managerNote ? ` ${escHtml(sg.managerNote)}` : ""}</span>
+          ${chips}
+          <button type="button" class="like-btn${sg.likedByMe ? " liked" : ""}" data-sg-like="${sg.id}">👍 ${sg.likeCount || 0}</button>
+        </div>
+        <p class="sugg-meta">${escHtml(sg.createdByName || "群友")}提供${pending ? "・待審核（核准後公開）" : ""}</p>
+        ${managerBtns}
+      </div>`;
+    }
+
+    function render() {
+      const a = activity;
+      const totalDays = Math.max(1, activityDayLines(a).length);
+      dayNumber = Math.min(dayNumber, totalDays);
+      const items = dayItems(a, dayNumber);
+      const catItems = tab === "stay" ? effectiveStayItems(a, dayNumber)
+        : items.filter((x) => x.category === tab);
+      const sugg = ((suggData && suggData.suggestions) || [])
+        .filter((x) => x.category === tab)
+        .sort((x, y) => (y.likeCount || 0) - (x.likeCount || 0));
+      const isLast = dayNumber >= totalDays;
+      document.getElementById("dayContent").innerHTML = `
+        <div class="day-nav">
+          <button type="button" class="btn btn-ghost" id="dayBackBtn">‹ 回到活動詳情</button>
+          ${isLast
+            ? `<button type="button" class="btn btn-ghost" disabled>已是最後一天</button>`
+            : `<button type="button" class="btn btn-teal" id="dayNextBtn">明天 ›</button>`}
+        </div>
+        <p class="detail-title">${escHtml(a.title)}</p>
+        <p class="detail-meta">🗓️ ${escHtml(dayDateLabel(a, dayNumber))}（共 ${totalDays} 天）</p>
+        <span class="section-label">當天行程</span>
+        ${items.length ? items.map((it) => itemRowHtml(it)).join("") : "<p class=\"join-note\">行程資訊準備中</p>"}
+        <div class="day-tabs">
+          ${DAY_CATEGORIES.map((c) =>
+            `<button type="button" class="day-tab${tab === c.key ? " on" : ""}" data-day-tab="${c.key}">${c.icon} ${c.label}</button>`).join("")}
+        </div>
+        <span class="section-label">${DAY_CATEGORIES.find((c) => c.key === tab).label}</span>
+        ${catItems.length ? catItems.map((it) =>
+          itemRowHtml(it, it.consecutive ? ` <span style="color:#888;font-size:.82rem;">（連住・第 ${it.fromDay} 天起）</span>` : "")).join("")
+          : "<p class=\"join-note\">這天沒有列出這一類的行程</p>"}
+        <span class="section-label" style="margin-top:18px;">💡 群友建議（依讚數排序）</span>
+        ${sugg.length ? sugg.map(suggestionHtml).join("") : "<p class=\"join-note\">尚無群友建議，來提第一個吧</p>"}
+        <p class="join-note">讚一人一次、可取消，僅已報名成功者可點（不含候補）；離群後讚自動取消。</p>
+        <button type="button" class="btn btn-teal btn-block" id="daySuggestBtn" style="margin-top:10px;">＋ 我也提建議${tab === "stay" ? "（送審）" : ""}</button>
+        <div id="daySuggestForm"></div>
+        <button type="button" class="btn btn-primary btn-block" id="dayShareBtn" style="margin-top:12px;">↗ 分享這天行程</button>
+      `;
+      wire();
+      if (showForm) renderForm();
+    }
+
+    function renderForm() {
+      const box = document.getElementById("daySuggestForm");
+      if (!box) return;
+      if (suggData && !suggData.canSuggest) {
+        box.innerHTML = `<p class="join-note">${suggData.groupBound
+          ? "只有已確認的群組成員可以提建議（請先加入本活動群組）。"
+          : "這個活動尚未綁定群組，目前只有管理者可以提建議。"}</p>`;
+        return;
+      }
+      box.innerHTML = `<div class="day-form sugg-card">
+        <label>分類</label>
+        <select id="sgCat">
+          ${DAY_CATEGORIES.map((c) => `<option value="${c.key}"${tab === c.key ? " selected" : ""}>${c.icon} ${c.label}${c.key === "stay" ? "（送審）" : ""}</option>`).join("")}
+        </select>
+        <label>名稱</label>
+        <input id="sgName" type="text" maxlength="100" placeholder="例如：加路蘭海岸">
+        <label>連結（選填，Map／YouTube／IG，可多個）</label>
+        <div id="sgLinks">${pollLinkFieldsHtml()}</div>
+        <button type="button" class="btn btn-teal btn-block" id="sgSubmit" style="margin-top:14px;">送出建議</button>
+        <p class="join-note" id="sgMsg"></p>
+      </div>`;
+      const getLinks = wirePollLinkFields(document.getElementById("sgLinks"), []);
+      document.getElementById("sgSubmit").addEventListener("click", async (e) => {
+        const name = document.getElementById("sgName").value.trim();
+        const msg = document.getElementById("sgMsg");
+        if (!name) { msg.textContent = "請輸入名稱"; return; }
+        e.target.disabled = true;
+        try {
+          const res = await createSuggestion(activityId, {
+            dayNumber, category: document.getElementById("sgCat").value,
+            name, links: getLinks(), displayName: profile && profile.displayName,
+          });
+          showForm = false;
+          await loadSuggestions();
+          render();
+          if (res.status === "pending") alert("住宿建議已送審，管理者核准後公開。");
+        } catch (err) {
+          msg.textContent = "送出失敗：" + (err.message || err);
+          e.target.disabled = false;
+        }
+      });
+    }
+
+    function wire() {
+      document.getElementById("dayBackBtn").addEventListener("click", () =>
+        goPage("detail", { id: activityId }));
+      const next = document.getElementById("dayNextBtn");
+      if (next) next.addEventListener("click", async () => {
+        dayNumber += 1; showForm = false;
+        await loadSuggestions(); render(); window.scrollTo(0, 0);
+      });
+      document.querySelectorAll("[data-day-tab]").forEach((btn) =>
+        btn.addEventListener("click", () => { tab = btn.dataset.dayTab; render(); }));
+      document.getElementById("daySuggestBtn").addEventListener("click", () => {
+        showForm = !showForm; render();
+      });
+      document.getElementById("dayShareBtn").addEventListener("click", () => shareDay(activity, dayNumber));
+      document.querySelectorAll("[data-sg-like]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            const res = await toggleSuggestionLike(btn.dataset.sgLike);
+            const sg = suggData.suggestions.find((x) => String(x.id) === btn.dataset.sgLike);
+            if (sg) { sg.likedByMe = res.liked; sg.likeCount = res.likeCount; }
+            render();
+          } catch (e) { alert(e.message || e); btn.disabled = false; }
+        }));
+      document.querySelectorAll("[data-sg-del]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          if (!confirm("確定刪除這筆建議？")) return;
+          try { await deleteSuggestion(btn.dataset.sgDel); await loadSuggestions(); render(); }
+          catch (e) { alert("刪除失敗：" + (e.message || e)); }
+        }));
+      document.querySelectorAll("[data-sg-approve]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          try { await updateSuggestion(btn.dataset.sgApprove, { approve: true }); await loadSuggestions(); render(); }
+          catch (e) { alert("核准失敗：" + (e.message || e)); }
+        }));
+      document.querySelectorAll("[data-sg-note]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          const sg = suggData.suggestions.find((x) => String(x.id) === btn.dataset.sgNote);
+          const note = prompt("寫在名稱後面的資訊（例如：已訂 20 間雙人房，含早餐）", sg ? sg.managerNote || "" : "");
+          if (note === null) return;
+          try { await updateSuggestion(btn.dataset.sgNote, { managerNote: note }); await loadSuggestions(); render(); }
+          catch (e) { alert("儲存失敗：" + (e.message || e)); }
+        }));
+      document.querySelectorAll("[data-sg-cat]").forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          const input = prompt("改分類：輸入 景點／餐廳／住宿", "");
+          const map = { "景點": "spot", "餐廳": "food", "小吃": "food", "住宿": "stay" };
+          if (!input || !map[input.trim()]) { if (input) alert("分類請輸入景點、餐廳或住宿"); return; }
+          try {
+            await updateSuggestion(btn.dataset.sgCat, { category: map[input.trim()] });
+            tab = map[input.trim()]; await loadSuggestions(); render();
+          } catch (e) { alert("改分類失敗：" + (e.message || e)); }
+        }));
+    }
+
+    async function loadSuggestions() {
+      try { suggData = await fetchDaySuggestions(activityId, dayNumber); }
+      catch (e) {
+        console.warn("群友建議載入失敗", e);
+        suggData = { suggestions: [], canSuggest: false, isManager: false, groupBound: false, canLike: false };
+      }
+    }
+
+    (async function main() {
+      if (!activityId) {
+        document.getElementById("dayContent").innerHTML = `<div class="empty">缺少活動編號</div>`;
+        return;
+      }
+      try { profile = await requireLogin(); }
+      catch (e) { console.warn("LINE 登入未完成", e); }
+      try {
+        activity = await getActivityById(activityId);
+        if (!activity) throw new Error("找不到這個活動");
+        await loadSuggestions();
+        render();
+        recordShareTokenClick();
+      } catch (e) {
+        document.getElementById("dayContent").innerHTML =
+          `<div class="empty">當日行程讀取失敗：${escHtml(e.message || e)}</div>`;
+      }
+    })();
+  },
+};
