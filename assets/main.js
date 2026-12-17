@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 9 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 6 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-46";
+const ASSETS_VERSION = "20261217-47";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -92,6 +92,7 @@ async function cfApi(path, opts = {}) {
     const msg = (json && json.error) || API_ERROR_TEXT[res.status] || `請求失敗（${res.status}）`;
     const err = new Error(msg);
     err.status = res.status;
+    err.data = json || {};
     throw err;
   }
   return json;
@@ -451,6 +452,29 @@ async function requireLogin() {
   }
 }
 
+// LIFF 開啟來源：從 LINE 群組點開時 getContext() 回 { type:"group", groupId }。
+// 群組綁定與 +1 群組成員標記都靠這個 groupId（前端送出，可偽造，標記僅供參考）。
+// 本地開發：localhost 且 localStorage 有 DEV_GROUP_ID 時當作群組開啟（配合 DEV_USER_ID 測綁定流程）。
+async function getLiffGroupContext() {
+  if (["localhost", "127.0.0.1"].includes(location.hostname)) {
+    try {
+      const dev = localStorage.getItem("DEV_GROUP_ID");
+      if (dev) return { type: "group", groupId: dev };
+    } catch (e) {}
+  }
+  const ok = await ensureLiff();
+  if (!ok || !window.liff || !liff.getContext) return null;
+  try {
+    const ctx = liff.getContext();
+    if (ctx && ctx.type === "group" && ctx.groupId) return { type: "group", groupId: ctx.groupId };
+  } catch (e) {}
+  return null;
+}
+async function currentGroupId() {
+  const ctx = await getLiffGroupContext();
+  return ctx ? ctx.groupId : "";
+}
+
 /* ============================================================
    Flex Message 產生器（分享用）
    ============================================================ */
@@ -701,8 +725,9 @@ async function joinWaitlist(activityId) {
 // 後端只允許 notified 確認且重查名額：409 名額已滿、410 通知逾期，文案由後端回傳
 async function confirmWaitlistDecision(activityId, decision) {
   const { displayName } = await requireLogin();
+  const groupId = await currentGroupId();
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/waitlist/confirm`,
-    { method: "POST", auth: true, body: { decision, displayName } });
+    { method: "POST", auth: true, body: { decision, displayName, groupId } });
 }
 
 async function recordConfirmOpen(activityId) {
@@ -776,9 +801,11 @@ async function recordShare(activityId, userId, displayName) {
 
 async function joinActivity(activityId) {
   const { displayName } = await requireLogin();
+  const groupId = await currentGroupId();
   // 409 = 名額已滿（後端條件式 INSERT 防超賣），錯誤文案直接顯示給使用者
+  // groupId：從綁定的活動群組報名時，後端標記 registrations.in_group
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/join`,
-    { method: "POST", auth: true, body: { displayName } });
+    { method: "POST", auth: true, body: { displayName, groupId } });
 }
 
 async function fetchNextActivityId() {
@@ -823,8 +850,33 @@ function pollLinkKind(url) {
   if (/maps\.apple\.com/i.test(u)) return { icon: "🗺️", label: "Apple Map" };
   return { icon: "🔗", label: "連結" };
 }
-function pollUrl(poll) {
-  return `https://liff.line.me/${RUNTIME.liffId}/index.html?page=poll&pollId=${encodeURIComponent(poll.id)}&activityId=${encodeURIComponent(poll.activityId)}`;
+function pollUrl(poll, bind) {
+  return `https://liff.line.me/${RUNTIME.liffId}/index.html?page=poll&pollId=${encodeURIComponent(poll.id)}&activityId=${encodeURIComponent(poll.activityId)}${bind ? "&bind=1" : ""}`;
+}
+// 群組綁定：查詢狀態（不回傳 bound groupId 本身）／綁定或改綁／解除，限管理者或車長
+async function fetchGroupBinding(activityId, groupId) {
+  const qs = groupId ? `?groupId=${encodeURIComponent(groupId)}` : "";
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/group-binding${qs}`, { auth: true });
+}
+async function bindActivityGroup(activityId, groupId, confirmReplace) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/group-binding`,
+    { method: "POST", auth: true, body: { groupId, confirmReplace: Boolean(confirmReplace) } });
+}
+async function unbindActivityGroup(activityId) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/group-binding`,
+    { method: "DELETE", auth: true, body: {} });
+}
+// 車長申請：非管理成員點「管理」可申請；管理者審核待審清單
+async function applyLeader(activityId, displayName) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/leader-application`,
+    { method: "POST", auth: true, body: { displayName } });
+}
+async function fetchLeaderApplications(activityId) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/leader-applications`, { auth: true });
+}
+async function decideLeaderApplication(activityId, userId, decision) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/leader-applications`,
+    { method: "PATCH", auth: true, body: { userId, decision } });
 }
 async function fetchPolls(activityId) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/polls`, { auth: true });
@@ -879,8 +931,9 @@ async function fetchPoll(pollId) {
   return cfApi(`/api/polls/${encodeURIComponent(pollId)}`, { auth: true });
 }
 async function joinPoll(pollId, qty, noteNames, displayName) {
+  const groupId = await currentGroupId();
   return cfApi(`/api/polls/${encodeURIComponent(pollId)}/join`,
-    { method: "POST", auth: true, body: { qty, noteNames, displayName } });
+    { method: "POST", auth: true, body: { qty, noteNames, displayName, groupId } });
 }
 async function cancelPollEntry(pollId) {
   return cfApi(`/api/polls/${encodeURIComponent(pollId)}/cancel`, { method: "POST", auth: true, body: {} });
@@ -912,9 +965,12 @@ async function sharePoll(activity, poll) {
         size: "sm", color: "#2F7A72", weight: "bold", margin: "md", wrap: true },
       kind ? { type: "text", text: `${kind.icon} 附${links.length > 1 ? links.length + " 個" : kind.label}連結，點開名單頁可看`, size: "xs", color: "#888888", wrap: true } : null,
     ].filter(Boolean) },
-    footer: { type: "box", layout: "vertical", contents: [
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "查看調查名單", uri: pollUrl(poll) } },
+      // 管理：管理者/車長在群組裡點 → 綁定群組；非管理成員點 → 申請為本次活動車長
+      { type: "button", style: "secondary", height: "sm",
+        action: { type: "uri", label: "管理", uri: pollUrl(poll, true) } },
     ] },
   };
   try {

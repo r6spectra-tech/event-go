@@ -47,6 +47,13 @@ window.PAGES["poll"] = {
     ".poll-note-input{width:100%;box-sizing:border-box;margin-top:10px;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem}",
     ".poll-join-msg{font-size:.85rem;color:#D8572A;margin:8px 0 0;min-height:1em}",
     ".poll-danger{color:#D8572A;border-color:#D8572A}",
+    ".poll-group-badge{font-size:.68rem;font-weight:700;background:rgba(47,122,114,.14);color:#2F7A72;border:1px solid rgba(47,122,114,.45);border-radius:999px;padding:1px 7px;margin-left:6px;vertical-align:middle;white-space:nowrap}",
+    ".poll-group-area{border:1.5px solid var(--line);border-radius:14px;padding:12px 14px;margin:14px 0;background:#fff;text-align:left}",
+    ".poll-group-area p{margin:0 0 10px;line-height:1.5}",
+    ".poll-group-actions{display:flex;gap:10px;flex-wrap:wrap}",
+    ".poll-app-row{display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line)}",
+    ".poll-app-row .poll-app-name{flex:1;min-width:0;line-height:1.4}",
+    ".poll-app-row button{flex:0 0 auto}",
   ].join(""),
   html: `<div class="topbar topbar-compact"><div><span class="eyebrow">Poll</span></div></div>
 <div class="poll-wrap" id="pollContent"><div class="loading">讀取調查中…</div></div>
@@ -67,9 +74,15 @@ window.PAGES["poll"] = {
   mount: function (root, document) {
     const params = getRealQueryParams();
     const pollId = params.get("pollId");
+    const bindIntent = params.get("bind") === "1"; // 分享卡「管理」按鈕帶 bind=1
     let profile = null;
     let data = null;
     let selectedQty = 1;
+    let groupBinding = null;  // 後端回的綁定狀態/身分（不含 bound groupId 本身）
+    let groupCtx = null;      // LIFF context：在群組開啟時 { type:"group", groupId }
+    let leaderApps = null;    // 管理者看的待審車長申請
+    let bindHandled = false;
+    let applyDismissed = false;
 
     function shortDate(formatted) {
       // formatTaipei: yyyy/M/d HH:mm:ss → M/d
@@ -88,6 +101,7 @@ window.PAGES["poll"] = {
         : `<span class="poll-seq${e.afterEnd ? " poll-seq-after" : ""}">${e.seq}</span>`;
       const note = e.noteNames ? `<span class="poll-note">（${escHtml(e.noteNames)}）</span>` : "";
       const creator = e.isCreator ? `<span class="poll-creator-badge">發起人</span>` : "";
+      const inGroup = e.inGroup ? `<span class="poll-group-badge">群組成員</span>` : "";
       const rejoin = e.rejoinedFrom
         ? `<div class="poll-rejoin">${shortDate(e.rejoinedFrom)} 取消後再參加</div>` : "";
       const cancelBadge = cancelled
@@ -96,7 +110,7 @@ window.PAGES["poll"] = {
         ? `<button type="button" class="poll-cancel-btn" id="pollCancelBtn">取消</button>` : "";
       return `<div class="poll-row${cancelled ? " poll-row-cancelled" : ""}">
         ${seqHtml}
-        <div class="poll-name">${escHtml(e.displayName || "（未留名）")}${creator}${note} <span class="poll-qty">+${e.qty}</span>${rejoin}</div>
+        <div class="poll-name">${escHtml(e.displayName || "（未留名）")}${creator}${inGroup}${note} <span class="poll-qty">+${e.qty}</span>${rejoin}</div>
         ${cancelBadge}${cancelBtn}
       </div>`;
     }
@@ -106,6 +120,55 @@ window.PAGES["poll"] = {
       return `<div class="poll-divider${ev.type === "booked" ? " poll-divider-booked" : ""}">
         <span>${fullDate(ev.createdAt)} ${label}${ev.total != null ? `（共 ${ev.total} 人）` : ""}</span>
       </div>`;
+    }
+
+    function groupAreaHtml() {
+      if (!groupBinding) return "";
+      if (groupBinding.canManage) {
+        const statusText = groupBinding.state === "same"
+          ? "已綁定目前群組，從這個群組點 +1 的人會標記為群組成員。"
+          : groupBinding.bound
+            ? "這個活動已綁定群組，從綁定群組點 +1 的人會標記為群組成員。"
+            : "尚未綁定群組。在活動群組裡點分享卡「管理」即可綁定，之後從該群組點 +1 的人會標記為群組成員。";
+        const bindBtn = groupCtx && groupBinding.state !== "same"
+          ? `<button type="button" class="btn btn-teal" id="groupBindBtn">${groupBinding.bound ? "改綁到目前群組" : "綁定目前群組"}</button>` : "";
+        const unbindBtn = groupBinding.bound
+          ? `<button type="button" class="btn btn-ghost poll-danger" id="groupUnbindBtn">解除綁定</button>` : "";
+        const apps = groupBinding.isManager && leaderApps && leaderApps.length
+          ? `<p style="margin-top:14px;font-weight:800;">待審車長申請（${leaderApps.length}）</p>` +
+            leaderApps.map((a) => `<div class="poll-app-row">
+              <div class="poll-app-name">${escHtml(a.displayName || "（未留名）")}
+                <div class="poll-note">${escHtml(a.createdAt)} 申請</div></div>
+              <button type="button" class="btn btn-teal" data-app-decide="approved" data-app-user="${escHtml(a.userId)}" data-app-name="${escHtml(a.displayName || "")}">核准</button>
+              <button type="button" class="btn btn-ghost poll-danger" data-app-decide="rejected" data-app-user="${escHtml(a.userId)}" data-app-name="${escHtml(a.displayName || "")}">拒絕</button>
+            </div>`).join("")
+          : "";
+        return `<div class="poll-group-area">
+          <p><strong>群組綁定</strong>：${statusText}</p>
+          ${bindBtn || unbindBtn ? `<div class="poll-group-actions">${bindBtn}${unbindBtn}</div>` : ""}
+          ${apps}
+        </div>`;
+      }
+      if (bindIntent && !applyDismissed) {
+        if (groupBinding.myApplicationStatus === "pending") {
+          return `<div class="poll-group-area">
+            <p>你已申請為本次活動的車長，待管理者審核。核准後就能綁定活動群組。</p>
+            <div class="poll-group-actions">
+              <button type="button" class="btn btn-ghost" id="leaderApplyDismiss">知道了</button>
+            </div>
+          </div>`;
+        }
+        const rejected = groupBinding.myApplicationStatus === "rejected"
+          ? "你之前的車長申請已被拒絕，可以重新申請。" : "";
+        return `<div class="poll-group-area">
+          <p>你非管理成員，要申請為本次活動的車長嗎？${rejected}</p>
+          <div class="poll-group-actions">
+            <button type="button" class="btn btn-teal" id="leaderApplyBtn">申請成為車長</button>
+            <button type="button" class="btn btn-ghost" id="leaderApplyDismiss">稍後再說</button>
+          </div>
+        </div>`;
+      }
+      return "";
     }
 
     function render() {
@@ -132,6 +195,7 @@ window.PAGES["poll"] = {
           ${canManage ? `<button type="button" class="btn btn-ghost" id="pollEditBtn">✏️ 修改調查</button>
           <button type="button" class="btn btn-ghost poll-danger" id="pollDeleteBtn">刪除調查</button>` : ""}
         </div>
+        ${groupAreaHtml()}
         ${canManage ? `<div id="pollEditForm" style="display:none;text-align:left;margin-top:14px;">
           <label style="display:block;font-size:.85rem;font-weight:700;margin:0 0 6px;">調查標題</label>
           <input id="pollEditTitle" type="text" maxlength="100" style="width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;">
@@ -154,6 +218,26 @@ window.PAGES["poll"] = {
       `;
       document.getElementById("pollShareBtn").addEventListener("click", () =>
         sharePoll(activity || { title: "" }, poll));
+      const groupBindBtn = document.getElementById("groupBindBtn");
+      if (groupBindBtn) groupBindBtn.addEventListener("click", () => {
+        if (groupBinding.bound) {
+          if (confirm("這個活動已綁定另一個群組，確定要改綁到目前群組嗎？之後只有從目前群組點 +1 的人才會新標記為群組成員，已標記的保留。")) doBind(true);
+        } else if (confirm("把目前 LINE 群組綁定為這個活動的群組嗎？之後從這個群組點 +1 的人會標記為群組成員。")) {
+          doBind(false);
+        }
+      });
+      const groupUnbindBtn = document.getElementById("groupUnbindBtn");
+      if (groupUnbindBtn) groupUnbindBtn.addEventListener("click", onUnbind);
+      const leaderApplyBtn = document.getElementById("leaderApplyBtn");
+      if (leaderApplyBtn) leaderApplyBtn.addEventListener("click", onApplyLeader);
+      const leaderApplyDismiss = document.getElementById("leaderApplyDismiss");
+      if (leaderApplyDismiss) leaderApplyDismiss.addEventListener("click", () => {
+        applyDismissed = true;
+        render();
+      });
+      document.querySelectorAll("[data-app-decide]").forEach((btn) =>
+        btn.addEventListener("click", () =>
+          onDecideLeader(btn.dataset.appUser, btn.dataset.appDecide, btn.dataset.appName)));
       const cancelBtn = document.getElementById("pollCancelBtn");
       if (cancelBtn) cancelBtn.addEventListener("click", onCancel);
       const delBtn = document.getElementById("pollDeleteBtn");
@@ -208,6 +292,122 @@ window.PAGES["poll"] = {
       checkIsManager(profile && profile.userId).then(({ status }) => {
         if (status === "approved" && !data.isManager) { data.isManager = true; render(); }
       }).catch(() => {});
+    }
+
+    function activityIdOf() {
+      return (data && data.activity && data.activity.id) || params.get("activityId");
+    }
+
+    async function refreshGroupBinding(handleBind) {
+      const actId = activityIdOf();
+      if (!actId) return;
+      groupCtx = await getLiffGroupContext();
+      try {
+        groupBinding = await fetchGroupBinding(actId, groupCtx && groupCtx.groupId);
+      } catch (e) {
+        if (e.status === 503 && e.data) {
+          // SQL 未跑：仍依後端回的身分顯示申請提示/管理區，實際操作時後端回 503 文案
+          groupBinding = {
+            bound: false, state: "unbound", schemaMissing: true,
+            isManager: Boolean(e.data.isManager), isLeader: Boolean(e.data.isLeader),
+            canManage: Boolean(e.data.canManage),
+            myApplicationStatus: e.data.myApplicationStatus || null,
+          };
+          render();
+          if (handleBind && bindIntent && groupBinding.canManage && !bindHandled) {
+            bindHandled = true;
+            alert("群組綁定功能尚未啟用，請管理者先在 D1 執行 import-group-bind SQL。");
+          }
+        }
+        return;
+      }
+      if (groupBinding.isManager) {
+        try { leaderApps = await fetchLeaderApplications(actId); } catch (e) { leaderApps = null; }
+      }
+      render();
+      if (handleBind && bindIntent && !bindHandled) {
+        bindHandled = true;
+        handleBindIntent();
+      }
+    }
+
+    function handleBindIntent() {
+      if (!groupBinding || !groupBinding.canManage) return; // 非管理成員：申請提示已顯示在頁面上
+      if (!groupCtx) {
+        alert("請在活動的 LINE 群組裡點分享卡的「管理」，才能綁定該群組。");
+        return;
+      }
+      if (groupBinding.state === "same") {
+        alert("這個活動已綁定目前群組。從這個群組點 +1 的人會標記為群組成員。");
+      } else if (groupBinding.state === "other") {
+        if (confirm("這個活動已綁定另一個群組，確定要改綁到目前群組嗎？之後只有從目前群組點 +1 的人才會新標記為群組成員，已標記的保留。")) doBind(true);
+      } else if (confirm("把目前 LINE 群組綁定為這個活動的群組嗎？之後從這個群組點 +1 的人會標記為群組成員。")) {
+        doBind(false);
+      }
+    }
+
+    async function doBind(confirmReplace) {
+      const actId = activityIdOf();
+      if (!actId || !groupCtx) return;
+      try {
+        await bindActivityGroup(actId, groupCtx.groupId, confirmReplace);
+        alert("已綁定目前群組。從這個群組點 +1 的人會標記為群組成員。");
+        await refreshGroupBinding(false);
+      } catch (e) {
+        if (e.status === 409 && e.data && e.data.state === "other" && !confirmReplace) {
+          if (confirm("這個活動已綁定另一個群組，確定要改綁到目前群組嗎？")) doBind(true);
+          return;
+        }
+        alert("綁定失敗：" + (e.message || e));
+      }
+    }
+
+    async function onUnbind() {
+      const actId = activityIdOf();
+      if (!actId) return;
+      if (!confirm("確定解除群組綁定嗎？已標記的群組成員標籤會保留，之後從原群組點 +1 不再新標記。")) return;
+      try {
+        await unbindActivityGroup(actId);
+        alert("已解除群組綁定。");
+        await refreshGroupBinding(false);
+      } catch (e) {
+        alert("解除綁定失敗：" + (e.message || e));
+      }
+    }
+
+    async function onApplyLeader(ev) {
+      const actId = activityIdOf();
+      if (!actId) return;
+      ev.target.disabled = true;
+      try {
+        await applyLeader(actId, profile && profile.displayName);
+        groupBinding.myApplicationStatus = "pending";
+        render();
+        alert("已送出車長申請，待管理者審核。核准後再到活動群組點「管理」綁定群組。");
+      } catch (e) {
+        if (e.status === 409 && e.data && e.data.status === "pending") {
+          groupBinding.myApplicationStatus = "pending";
+          render();
+          alert("你已申請為本次活動車長，待管理者審核。");
+          return;
+        }
+        alert("申請失敗：" + (e.message || e));
+        ev.target.disabled = false;
+      }
+    }
+
+    async function onDecideLeader(userId, decision, name) {
+      const actId = activityIdOf();
+      if (!actId) return;
+      const label = decision === "approved" ? "核准" : "拒絕";
+      if (!confirm(`確定${label}「${name || "這位申請人"}」的車長申請嗎？${decision === "approved" ? "核准後他就是本次活動車長，可以綁定群組。" : ""}`)) return;
+      try {
+        await decideLeaderApplication(actId, userId, decision);
+        alert(`已${label}車長申請。`);
+        await refreshGroupBinding(false);
+      } catch (e) {
+        alert("審核失敗：" + (e.message || e));
+      }
     }
 
     async function onJoin() {
@@ -291,6 +491,8 @@ window.PAGES["poll"] = {
       }
       try {
         await reload();
+        // 群組綁定狀態/車長申請提示；bind=1 且管理者/車長在群組開啟時跳綁定確認
+        refreshGroupBinding(true).catch(() => {});
       } catch (e) {
         document.getElementById("pollContent").innerHTML =
           `<div class="empty">調查讀取失敗：${escHtml(e.message || e)}</div>`;

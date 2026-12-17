@@ -24,7 +24,7 @@ const CACHE_PRIVATE = "private, no-store";
 const NOTIFY_EXPIRE_HOURS = 24;
 
 class ApiError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, extra) { super(message); this.status = status; this.extra = extra || null; }
 }
 
 function json(body, status = 200, cache = CACHE_PRIVATE) {
@@ -437,6 +437,96 @@ async function getPollRow(env, pollId) {
   return pollQuery(() => env.DB.prepare("SELECT * FROM polls WHERE id=?").bind(Number(pollId)).first());
 }
 
+// ---------- 群組綁定與車長申請 ----------
+// 綁定：管理者（approved）或該活動車長在 LINE 群組裡點分享卡「管理」,
+// 前端送 LIFF getContext() 的 groupId 來綁 activities.bound_group_id。
+// 車長判定（現有資料可判定者）：
+//   (a) rosters 任一車次 leader_no 對應到本人 checkins.roster_number（同車次）;
+//   (b) leader_applications 本活動 status='approved'（管理者核准的申請）。
+// registrations 沒有項次欄位，無法由報名紀錄判定車長。
+// groupId 由前端送，可偽造：綁定限管理者/車長，+1 標記僅供參考。
+// 欄位/表未建（SQL 未跑）時群組端點回 503，不影響其他功能；
+// +1/報名的標記寫入失敗（欄位未建）一律吞掉，主流程照常。
+function groupSchemaMissing(err) {
+  return /(no such (column|table)|has no column named)[^\n]*(bound_group_id|in_group|leader_applications)/.test(String(err && err.message || err));
+}
+const GROUP_BIND_503 = "群組綁定功能尚未啟用（欄位未建立，請先執行 import-group-bind SQL）";
+async function isManagerUser(env, userId) {
+  const row = await env.DB.prepare("SELECT status FROM managers WHERE user_id=?").bind(userId).first();
+  return Boolean(row && row.status === "approved");
+}
+async function isActivityLeader(env, activityId, userId) {
+  const byCheckin = await env.DB.prepare(
+    `SELECT 1 AS x FROM rosters r
+     JOIN checkins c ON c.activity_id=r.activity_id AND c.bus_label=r.bus_label
+       AND c.roster_number<>'' AND CAST(c.roster_number AS INTEGER)=r.leader_no
+     WHERE r.activity_id=? AND r.leader_no IS NOT NULL AND c.user_id=? LIMIT 1`
+  ).bind(activityId, userId).first();
+  if (byCheckin) return true;
+  try {
+    const byApp = await env.DB.prepare(
+      "SELECT 1 AS x FROM leader_applications WHERE activity_id=? AND user_id=? AND status='approved'"
+    ).bind(activityId, userId).first();
+    return Boolean(byApp);
+  } catch (err) {
+    if (groupSchemaMissing(err)) return false;
+    throw err;
+  }
+}
+async function groupRoles(env, activityId, userId) {
+  const [isManager, isLeader] = await Promise.all([
+    isManagerUser(env, userId), isActivityLeader(env, activityId, userId),
+  ]);
+  return { isManager, isLeader, canManage: isManager || isLeader };
+}
+async function myLeaderApplicationStatus(env, activityId, userId) {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT status FROM leader_applications WHERE activity_id=? AND user_id=?"
+    ).bind(activityId, userId).first();
+    return row ? row.status : null;
+  } catch (err) {
+    if (groupSchemaMissing(err)) return null;
+    throw err;
+  }
+}
+// 讀綁定群組；欄位未建回 null 並標記 missing（標記流程用，不擋主流程）
+async function boundGroupIdOrNull(env, activityId) {
+  try {
+    const row = await env.DB.prepare("SELECT bound_group_id FROM activities WHERE id=?")
+      .bind(activityId).first();
+    return row ? s(row.bound_group_id).trim() : "";
+  } catch (err) {
+    if (groupSchemaMissing(err)) return null;
+    throw err;
+  }
+}
+function cleanGroupId(v) {
+  const g = s(v).trim();
+  return /^[A-Za-z0-9_-]{1,100}$/.test(g) ? g : "";
+}
+// 從綁定群組進來參加/報名時標記 in_group=1；已標記不清除；失敗不擋主流程
+async function markRegistrationInGroup(env, activityId, userId, groupId) {
+  const g = cleanGroupId(groupId);
+  try {
+    if (g) {
+      const bound = await boundGroupIdOrNull(env, activityId);
+      if (bound && bound === g) {
+        await env.DB.prepare("UPDATE registrations SET in_group=1 WHERE activity_id=? AND user_id=?")
+          .bind(activityId, userId).run();
+      }
+    }
+    // 回傳目前儲存狀態（已標記不清除，從別處再 join 也仍是 true）
+    const row = await env.DB.prepare(
+      "SELECT in_group FROM registrations WHERE activity_id=? AND user_id=?"
+    ).bind(activityId, userId).first();
+    return Boolean(row && Number(row.in_group) === 1);
+  } catch (err) {
+    if (groupSchemaMissing(err)) return false;
+    throw err;
+  }
+}
+
 // ---------- 路由 ----------
 export default {
   async fetch(request, env, ctx) {
@@ -585,14 +675,15 @@ export default {
         ).bind(user.userId, displayName, nowIso(), id).run();
         const act = await getActivityRow(env, id);
         if (!act) throw new ApiError(404, "找不到這個活動");
+        const inGroup = await markRegistrationInGroup(env, id, user.userId, body.groupId);
         if (ins.meta.changes === 1) {
           await logVisit(env, { activityId: id, userId: user.userId, displayName, action: "joined" });
           ctx.waitUntil(purgeActivityCache(request, id));
-          return json({ ok: true, already: false, groupUrl: s(act.group_url) });
+          return json({ ok: true, already: false, groupUrl: s(act.group_url), inGroup });
         }
         const reg = await env.DB.prepare("SELECT 1 AS x FROM registrations WHERE activity_id=? AND user_id=?")
           .bind(id, user.userId).first();
-        if (reg) return json({ ok: true, already: true, groupUrl: s(act.group_url) });
+        if (reg) return json({ ok: true, already: true, groupUrl: s(act.group_url), inGroup });
         throw new ApiError(409, "活動名額已滿，請改為加入候補名單");
       }
       if (method === "POST" && id && seg[3] === "waitlist" && seg.length === 4) {
@@ -650,9 +741,10 @@ export default {
         }
         await env.DB.prepare("UPDATE waitlist SET status='joined',responded_at=? WHERE activity_id=? AND user_id=?")
           .bind(nowIso(), id, user.userId).run();
+        const inGroup = await markRegistrationInGroup(env, id, user.userId, body.groupId);
         await logVisit(env, { activityId: id, userId: user.userId, displayName, action: "waitlist_confirmed_join" });
         ctx.waitUntil(purgeActivityCache(request, id));
-        return json({ ok: true, groupUrl: s(act.group_url) });
+        return json({ ok: true, groupUrl: s(act.group_url), inGroup });
       }
       if (id && seg[3] === "payment" && (method === "GET" || method === "PUT")) {
         const act = await getActivityRow(env, id);
@@ -833,6 +925,7 @@ export default {
             displayName: s(e.display_name), qty: Number(e.qty) || 1,
             noteNames: s(e.note_names), status: e.status,
             isMine: e.user_id === user.userId,
+            inGroup: Number(e.in_group) === 1,
             isCreator: e.user_id === poll.created_by,
             afterEnd: Boolean(firstEndedAt && e.created_at > firstEndedAt),
             createdAt: formatTaipei(e.created_at), createdTs: new Date(e.created_at).getTime() || 0,
@@ -861,20 +954,48 @@ export default {
         const qty = Number(body.qty);
         if (!Number.isInteger(qty) || qty < 1 || qty > 4) throw new ApiError(400, "人數請選 +1 到 +4");
         const noteNames = qty >= 2 ? s(body.noteNames).trim().slice(0, 100) : "";
-        const existing = await env.DB.prepare(
-          "SELECT id FROM poll_entries WHERE poll_id=? AND user_id=? AND status='active' ORDER BY created_at DESC, id DESC LIMIT 1"
-        ).bind(pollId, user.userId).first();
-        if (existing) {
-          // 改 +N：更新自己那列，編號位置不變
-          await env.DB.prepare(
-            "UPDATE poll_entries SET qty=?,note_names=?,display_name=?,updated_at=? WHERE id=?"
-          ).bind(qty, noteNames, displayName, nowIso(), existing.id).run();
-          return json({ ok: true, updated: true, entryId: Number(existing.id), qty });
+        // 從綁定的群組點 +1 → 標記群組成員；不相符/非群組不標記，已標記不清除
+        const reqGroupId = cleanGroupId(body.groupId);
+        const boundGroupId = reqGroupId ? await boundGroupIdOrNull(env, poll.activity_id) : "";
+        const markInGroup = Boolean(reqGroupId && boundGroupId && boundGroupId === reqGroupId);
+        let existing = null;
+        try {
+          existing = await env.DB.prepare(
+            "SELECT id,in_group FROM poll_entries WHERE poll_id=? AND user_id=? AND status='active' ORDER BY created_at DESC, id DESC LIMIT 1"
+          ).bind(pollId, user.userId).first();
+        } catch (err) {
+          if (!groupSchemaMissing(err)) throw err;
+          existing = await env.DB.prepare(
+            "SELECT id FROM poll_entries WHERE poll_id=? AND user_id=? AND status='active' ORDER BY created_at DESC, id DESC LIMIT 1"
+          ).bind(pollId, user.userId).first();
         }
-        const ins = await env.DB.prepare(
-          "INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,status,created_at,updated_at) VALUES (?,?,?,?,?,'active',?,?)"
-        ).bind(pollId, user.userId, displayName, qty, noteNames, nowIso(), nowIso()).run();
-        return json({ ok: true, updated: false, entryId: Number(ins.meta.last_row_id), qty });
+        if (existing) {
+          // 改 +N：更新自己那列，編號位置不變；in_group 只升不降
+          try {
+            await env.DB.prepare(
+              "UPDATE poll_entries SET qty=?,note_names=?,display_name=?,updated_at=?,in_group=CASE WHEN ? THEN 1 ELSE in_group END WHERE id=?"
+            ).bind(qty, noteNames, displayName, nowIso(), markInGroup ? 1 : 0, existing.id).run();
+          } catch (err) {
+            if (!groupSchemaMissing(err)) throw err;
+            await env.DB.prepare(
+              "UPDATE poll_entries SET qty=?,note_names=?,display_name=?,updated_at=? WHERE id=?"
+            ).bind(qty, noteNames, displayName, nowIso(), existing.id).run();
+          }
+          return json({ ok: true, updated: true, entryId: Number(existing.id), qty,
+            inGroup: markInGroup || Number(existing.in_group) === 1 });
+        }
+        let ins;
+        try {
+          ins = await env.DB.prepare(
+            "INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,status,in_group,created_at,updated_at) VALUES (?,?,?,?,?,'active',?,?,?)"
+          ).bind(pollId, user.userId, displayName, qty, noteNames, markInGroup ? 1 : 0, nowIso(), nowIso()).run();
+        } catch (err) {
+          if (!groupSchemaMissing(err)) throw err;
+          ins = await env.DB.prepare(
+            "INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,status,created_at,updated_at) VALUES (?,?,?,?,?,'active',?,?)"
+          ).bind(pollId, user.userId, displayName, qty, noteNames, nowIso(), nowIso()).run();
+        }
+        return json({ ok: true, updated: false, entryId: Number(ins.meta.last_row_id), qty, inGroup: markInGroup });
       }
       if (pollId && method === "POST" && seg[3] === "cancel") {
         const poll = await getPollRow(env, pollId);
@@ -884,6 +1005,111 @@ export default {
         ).bind(nowIso(), nowIso(), pollId, user.userId).run();
         if (res.meta.changes < 1) throw new ApiError(409, "目前沒有可取消的參加紀錄");
         return json({ ok: true, cancelledAt: formatTaipei(nowIso()) });
+      }
+
+      // ===== 群組綁定 / 車長申請（管理者或車長；申請限非管理成員）=====
+      if (id && seg[3] === "group-binding" && seg.length === 4 &&
+          ["GET", "POST", "DELETE"].includes(method)) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const roles = await groupRoles(env, id, user.userId);
+        const myApplicationStatus = await myLeaderApplicationStatus(env, id, user.userId);
+        let bound = null;
+        try {
+          const row = await env.DB.prepare("SELECT bound_group_id FROM activities WHERE id=?")
+            .bind(id).first();
+          bound = s(row && row.bound_group_id).trim();
+        } catch (err) {
+          if (groupSchemaMissing(err)) {
+            throw new ApiError(503, GROUP_BIND_503, { ...roles, myApplicationStatus });
+          }
+          throw err;
+        }
+        if (method === "GET") {
+          // 不回傳 bound_group_id 本身，避免被拿去偽造 +1 標記；只回相對狀態
+          const cur = cleanGroupId(url.searchParams.get("groupId"));
+          const state = !bound ? "unbound" : !cur ? "bound" : cur === bound ? "same" : "other";
+          return json({ ok: true, bound: Boolean(bound), state, ...roles, myApplicationStatus });
+        }
+        if (!roles.canManage) throw new ApiError(403, "只有管理者或本活動車長可以綁定/解除群組", { ...roles, myApplicationStatus });
+        if (method === "DELETE") {
+          await env.DB.prepare("UPDATE activities SET bound_group_id=NULL WHERE id=?").bind(id).run();
+          return json({ ok: true, bound: false, state: "unbound", ...roles, myApplicationStatus });
+        }
+        const groupId = cleanGroupId(body.groupId);
+        if (!groupId) throw new ApiError(400, "缺少群組資訊，請在 LINE 群組裡點「管理」再綁定");
+        if (bound === groupId) {
+          return json({ ok: true, bound: true, state: "same", already: true, ...roles, myApplicationStatus });
+        }
+        if (bound && body.confirmReplace !== true) {
+          throw new ApiError(409, "這個活動已綁定另一個群組，確定要改綁到目前群組嗎？",
+            { bound: true, state: "other", ...roles, myApplicationStatus });
+        }
+        await env.DB.prepare("UPDATE activities SET bound_group_id=? WHERE id=?").bind(groupId, id).run();
+        return json({ ok: true, bound: true, state: "same", replaced: Boolean(bound), ...roles, myApplicationStatus });
+      }
+      if (method === "POST" && id && seg[3] === "leader-application" && seg.length === 4) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const roles = await groupRoles(env, id, user.userId);
+        if (roles.canManage) {
+          return json({ ok: true, already: true, status: "approved", ...roles });
+        }
+        let existing = null;
+        try {
+          existing = await env.DB.prepare(
+            "SELECT status FROM leader_applications WHERE activity_id=? AND user_id=?"
+          ).bind(id, user.userId).first();
+        } catch (err) {
+          if (groupSchemaMissing(err)) throw new ApiError(503, GROUP_BIND_503, { ...roles });
+          throw err;
+        }
+        if (existing && existing.status === "pending") {
+          throw new ApiError(409, "你已申請為本次活動車長，待管理者審核", { status: "pending", ...roles });
+        }
+        if (existing && existing.status === "approved") {
+          return json({ ok: true, already: true, status: "approved", ...roles });
+        }
+        // 無紀錄或曾被拒絕：建立/重送 pending
+        await env.DB.prepare(
+          `INSERT INTO leader_applications (activity_id,user_id,display_name,status,created_at)
+           VALUES (?,?,?,'pending',?)
+           ON CONFLICT(activity_id,user_id) DO UPDATE SET
+             display_name=excluded.display_name,status='pending',
+             created_at=excluded.created_at,decided_at=NULL,decided_by=NULL`
+        ).bind(id, user.userId, displayName, nowIso()).run();
+        return json({ ok: true, status: "pending", ...roles });
+      }
+      if (id && seg[3] === "leader-applications" && seg.length === 4 &&
+          ["GET", "PATCH"].includes(method)) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        if (!(await isManagerUser(env, user.userId))) {
+          throw new ApiError(403, "只有管理者可以審核車長申請");
+        }
+        try {
+          if (method === "GET") {
+            const { results } = await env.DB.prepare(
+              "SELECT user_id,display_name,status,created_at FROM leader_applications WHERE activity_id=? AND status='pending' ORDER BY created_at"
+            ).bind(id).all();
+            return json(results.map((r) => ({
+              userId: r.user_id, displayName: s(r.display_name), status: r.status,
+              createdAt: formatTaipei(r.created_at),
+            })));
+          }
+          const target = s(body.userId).trim();
+          const decision = body.decision === "approved" ? "approved"
+            : body.decision === "rejected" ? "rejected" : "";
+          if (!target || !decision) throw new ApiError(400, "缺少申請人或審核結果");
+          const res = await env.DB.prepare(
+            "UPDATE leader_applications SET status=?,decided_at=?,decided_by=? WHERE activity_id=? AND user_id=? AND status='pending'"
+          ).bind(decision, nowIso(), user.userId, id, target).run();
+          if (res.meta.changes !== 1) throw new ApiError(409, "這筆申請已審核或不存在");
+          return json({ ok: true, userId: target, status: decision });
+        } catch (err) {
+          if (groupSchemaMissing(err)) throw new ApiError(503, GROUP_BIND_503);
+          throw err;
+        }
       }
 
       // ===== 管理者 =====
@@ -1104,10 +1330,18 @@ export default {
         });
       }
       if (method === "GET" && id && seg[3] === "registrations") {
-        const [{ results }, delayRes] = await Promise.all([
-          env.DB.prepare(
+        let regRows;
+        try {
+          regRows = (await env.DB.prepare(
+            "SELECT user_id,display_name,source,created_at,in_group FROM registrations WHERE activity_id=? ORDER BY created_at DESC"
+          ).bind(id).all()).results;
+        } catch (err) {
+          if (!groupSchemaMissing(err)) throw err;
+          regRows = (await env.DB.prepare(
             "SELECT user_id,display_name,source,created_at FROM registrations WHERE activity_id=? ORDER BY created_at DESC"
-          ).bind(id).all(),
+          ).bind(id).all()).results;
+        }
+        const [delayRes] = await Promise.all([
           env.DB.prepare(
             "SELECT * FROM checkin_delays WHERE activity_id=? ORDER BY created_at"
           ).bind(id).all(),
@@ -1117,8 +1351,9 @@ export default {
           delayMinutes:Number(r.delay_minutes)||0, rosterNumber:s(r.roster_number),
           busLabel:s(r.bus_label), roundNumber:Number(r.round_number), createdAt:formatTaipei(r.created_at),
         };
-        return json(results.map((r) => ({
+        return json(regRows.map((r) => ({
           userId: r.user_id, displayName: s(r.display_name), source: r.source, joinedAt: formatTaipei(r.created_at),
+          inGroup: Number(r.in_group) === 1,
           delay: delayByUser[r.user_id] || null,
         })));
       }
@@ -1320,7 +1555,7 @@ export default {
 
       throw new ApiError(404, "not_found");
     } catch (err) {
-      if (err instanceof ApiError) return json({ error: err.message }, err.status);
+      if (err instanceof ApiError) return json({ error: err.message, ...(err.extra || {}) }, err.status);
       console.error(err);
       return json({ error: String(err && err.message || err) }, 500);
     }
