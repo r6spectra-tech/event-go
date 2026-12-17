@@ -2265,6 +2265,15 @@ export default {
             .sort((a, b) => String(b.lastClickedAtRaw || b.createdAtRaw)
               .localeCompare(String(a.lastClickedAtRaw || a.createdAtRaw)))
             .map(({ createdAtRaw, lastClickedAtRaw, ...g }) => g);
+          // 最近事件顯示名稱：已見成員/點卡綁定/本地留名交叉補齊
+          const eventNameMap = {};
+          for (const m of seen) if (s(m.display_name)) eventNameMap[m.user_id] = s(m.display_name);
+          for (const m of boundMembers) if (s(m.display_name) && !eventNameMap[m.user_id]) eventNameMap[m.user_id] = s(m.display_name);
+          const eventMissingIds = events.map((e) => e.user_id).filter((id) => id && !eventNameMap[id]);
+          if (eventMissingIds.length) {
+            const knownEv = await knownDisplayNames(env, eventMissingIds).catch(() => ({}));
+            Object.assign(eventNameMap, knownEv);
+          }
           return json({
             lineTokenSet: Boolean(lineAccessToken(env)),
             nameBackfill,
@@ -2295,6 +2304,7 @@ export default {
             events: events.map((e) => ({
               groupMasked: maskTailId(e.group_id), type: e.type,
               userMasked: e.user_id ? maskTailId(e.user_id) : "",
+              displayName: e.user_id ? s(eventNameMap[e.user_id]) : "",
               createdAt: formatTaipei(e.created_at),
             })),
             activities: ongoing.map((a) => ({
