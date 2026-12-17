@@ -100,7 +100,7 @@ window.PAGES["poll"] = {
         : `<span class="poll-seq${e.afterEnd ? " poll-seq-after" : ""}">${e.seq}</span>`;
       const note = e.noteNames ? `<span class="poll-note">（${escHtml(e.noteNames)}）</span>` : "";
       const creator = e.isCreator ? `<span class="poll-creator-badge">發起人</span>` : "";
-      const inGroup = groupCheckBadgeHtml(e.groupCheck || (e.inGroup ? "member" : null));
+      const inGroup = groupCheckBadgeHtml(e.groupCheck || (e.inGroup ? "member" : null), e.memberSource);
       const rejoin = e.rejoinedFrom
         ? `<div class="poll-rejoin">${shortDate(e.rejoinedFrom)} 取消後再參加</div>` : "";
       const cancelBadge = cancelled

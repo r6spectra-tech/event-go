@@ -892,7 +892,7 @@ const GROUP_CHECK_UNKNOWN_TTL_MS = 3600 * 1000;
 // 查核並記錄：未綁群組回 null；快取未過期直接用記錄；過期/無記錄才打 LINE API，
 // 結果（含非成員）寫回 activity_member_checks，成員另寫 activity_members source='group'。
 // 快取表未建（SQL 未跑）退回即時查核，主流程照常。
-async function checkActivityGroupMembership(env, activityId, userId) {
+async function checkActivityGroupMembership(env, activityId, userId, opts = {}) {
   const bound = await boundGroupRow(env, activityId);
   if (!bound) return null;
   let cached = null;
@@ -901,7 +901,7 @@ async function checkActivityGroupMembership(env, activityId, userId) {
       "SELECT * FROM activity_member_checks WHERE activity_id=? AND user_id=?"
     ).bind(activityId, userId).first();
   } catch (err) { if (!groupLogSchemaMissing(err)) throw err; }
-  if (cached && cached.group_id === bound.group_id) {
+  if (!opts.force && cached && cached.group_id === bound.group_id) {
     const age = Date.now() - Date.parse(cached.checked_at);
     const ttl = cached.group_check === "unknown" ? GROUP_CHECK_UNKNOWN_TTL_MS : GROUP_CHECK_TTL_MS;
     if (Number.isFinite(age) && age < ttl) return cached.group_check;
@@ -963,6 +963,35 @@ async function applyRegistrationGroupCheck(env, activityId, userId) {
     } catch { /* in_group 未建就略過 */ }
   }
   return check;
+}
+// 名單 unknown 自動重查：+1/報名當時 API 故障（如 token 401）存成 unknown，
+// token 修好後查看名單時強制重查並回寫，避免永遠標「群組未知」。
+// rows 需有 user_id/group_check；updateSql 為回寫語句（bind: check, userId）。
+async function refreshUnknownGroupChecks(env, activityId, rows, updateSql, extraBinds = []) {
+  const unknownIds = [...new Set((rows || [])
+    .filter((r) => r.group_check === "unknown" && r.user_id)
+    .map((r) => r.user_id))].slice(0, 50);
+  if (!unknownIds.length) return;
+  const bound = await boundGroupRow(env, activityId).catch(() => null);
+  if (!bound) return;
+  for (const uid of unknownIds) {
+    const check = await checkActivityGroupMembership(env, activityId, uid, { force: true })
+      .catch(() => "unknown");
+    if (!check || check === "unknown") continue;
+    for (const r of rows) if (r.user_id === uid) r.group_check = check;
+    try { await env.DB.prepare(updateSql).bind(check, ...extraBinds, uid).run(); }
+    catch (err) { if (!groupLogSchemaMissing(err)) throw err; }
+  }
+}
+// 成員來源對照（activity_members）：group=群組查核確認、token_click=點卡綁定
+async function memberSourceMap(env, activityId) {
+  const out = {};
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT user_id,source FROM activity_members WHERE activity_id=?").bind(activityId).all();
+    for (const r of results) out[r.user_id] = s(r.source);
+  } catch (err) { if (!groupLogSchemaMissing(err)) throw err; }
+  return out;
 }
 function cleanGroupId(v) {
   const g = s(v).trim();
@@ -1522,6 +1551,10 @@ export default {
           env.DB.prepare("SELECT * FROM poll_entries WHERE poll_id=? ORDER BY created_at, id").bind(pollId).all(),
           env.DB.prepare("SELECT * FROM poll_events WHERE poll_id=? ORDER BY created_at, id").bind(pollId).all(),
         ]);
+        await refreshUnknownGroupChecks(env, poll.activity_id, entries,
+          "UPDATE poll_entries SET group_check=? WHERE poll_id=? AND user_id=?", [pollId])
+          .catch(() => {});
+        const pollMemberSources = await memberSourceMap(env, poll.activity_id).catch(() => ({}));
         const firstEndedAt = (events.find((e) => e.type === "ended") || {}).created_at || null;
         const cancelledByUser = {};
         for (const e of entries) {
@@ -1538,6 +1571,7 @@ export default {
             isMine: e.user_id === user.userId,
             groupCheck: e.group_check || (Number(e.in_group) === 1 ? "member" : null),
             inGroup: (e.group_check || (Number(e.in_group) === 1 ? "member" : null)) === "member",
+            memberSource: pollMemberSources[e.user_id] || null,
             isCreator: e.user_id === poll.created_by,
             afterEnd: Boolean(firstEndedAt && e.created_at > firstEndedAt),
             createdAt: formatTaipei(e.created_at), createdTs: new Date(e.created_at).getTime() || 0,
@@ -2622,6 +2656,10 @@ export default {
             "SELECT user_id,display_name,source,created_at FROM registrations WHERE activity_id=? ORDER BY created_at DESC"
           ).bind(id).all()).results;
         }
+        await refreshUnknownGroupChecks(env, id, regRows,
+          "UPDATE registrations SET group_check=? WHERE activity_id=? AND user_id=?", [id])
+          .catch(() => {});
+        const regMemberSources = await memberSourceMap(env, id).catch(() => ({}));
         const [delayRes] = await Promise.all([
           env.DB.prepare(
             "SELECT * FROM checkin_delays WHERE activity_id=? ORDER BY created_at"
@@ -2636,6 +2674,7 @@ export default {
           userId: r.user_id, displayName: s(r.display_name), source: r.source, joinedAt: formatTaipei(r.created_at),
           groupCheck: r.group_check || null,
           inGroup: r.group_check === "member",
+          memberSource: regMemberSources[r.user_id] || null,
           delay: delayByUser[r.user_id] || null,
         })));
       }

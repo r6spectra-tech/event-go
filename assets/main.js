@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-73";
+const ASSETS_VERSION = "20261217-74";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -504,9 +504,12 @@ async function recordShareTokenClick() {
   }
 }
 // 群組成員查核標籤（後端 LINE API 查核結果）：member/nonmember/unknown
-function groupCheckBadgeHtml(check) {
+function groupCheckBadgeHtml(check, source) {
   const base = "font-size:.68rem;font-weight:700;border-radius:999px;padding:1px 7px;margin-left:6px;vertical-align:middle;white-space:nowrap;";
-  if (check === "member") return `<span style="${base}background:rgba(47,122,114,.14);color:#2F7A72;border:1px solid rgba(47,122,114,.45);">群組成員</span>`;
+  const badges = [];
+  if (check === "member" || source === "group") badges.push(`<span style="${base}background:rgba(47,122,114,.14);color:#2F7A72;border:1px solid rgba(47,122,114,.45);">群組成員</span>`);
+  if (source === "token_click") badges.push(`<span style="${base}background:rgba(23,35,61,.08);color:#17233D;border:1px solid rgba(23,35,61,.35);">點卡綁定</span>`);
+  if (badges.length) return badges.join("");
   if (check === "nonmember") return `<span style="${base}background:rgba(216,87,42,.10);color:#D8572A;border:1px solid rgba(216,87,42,.4);">非群組</span>`;
   if (check === "unknown") return `<span style="${base}background:#eee;color:#888;border:1px solid #ccc;">群組未知</span>`;
   return "";
