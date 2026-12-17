@@ -511,7 +511,7 @@ async function myLeaderApplicationStatus(env, activityId, userId) {
 // 資料表由 migrations/0006_group_log.sql 建立；表未建時 webhook 仍回 200、
 // token 發行回 null（分享照常，只是沒 token）、群組端點回 503。
 function groupLogSchemaMissing(err) {
-  return /(no such (column|table)|has no column named)[^\n]*(share_tokens|share_token_clicks|group_chats|group_events|group_members_seen|activity_group_bindings|group_check|group_name|picture_url|member_count|summary_updated_at|activity_members|expires_at)/.test(String(err && err.message || err));
+  return /(no such (column|table)|has no column named)[^\n]*(share_tokens|share_token_clicks|group_chats|group_events|group_members_seen|activity_group_bindings|group_check|group_name|picture_url|member_count|summary_updated_at|activity_members|activity_member_checks|expires_at)/.test(String(err && err.message || err));
 }
 const GROUP_LOG_503 = "群組記錄功能尚未啟用（資料表未建立，請先執行 import-group-log SQL）";
 function maskTailId(v) {
@@ -658,6 +658,17 @@ async function logGroupWebhookEvent(env, ev) {
                 WHERE b.group_id=?)`
             ).bind(userId, groupId).run();
           } catch { /* 建議表未建就略過 */ }
+          // 離群即失效：清查核快取與群組來源的成員記錄（點卡綁定是另一種資格，保留）
+          try {
+            await env.DB.batch([
+              env.DB.prepare("DELETE FROM activity_member_checks WHERE user_id=? AND group_id=?")
+                .bind(userId, groupId),
+              env.DB.prepare(
+                `DELETE FROM activity_members WHERE user_id=? AND source='group'
+                 AND activity_id IN (SELECT activity_id FROM activity_group_bindings WHERE group_id=?)`
+              ).bind(userId, groupId),
+            ]);
+          } catch { /* 表未建就略過 */ }
         }
       }
     }
@@ -735,11 +746,19 @@ async function boundMemberRow(env, activityId, userId) {
 }
 // 成員資格（提建議/發起調查共用）：bot 查核群組成員 OR 點管理者分享卡綁定。
 // source 區分 'group'（群組查核）/'token_click'（點卡綁定）；groupCheck 保留原三態供標籤。
+// 查核時機：查看活動詳情點「查看報名情形」（my-status）或開當日行程頁時自動查核並記錄，
+// 不必等調查 Flex 發出；結果快取 activity_member_checks，24 小時內不重打 LINE API
+// （unknown 只快取 1 小時），到期重查避免離群仍有效；離群 webhook 會即時清記錄。
 async function activityMembership(env, activityId, userId) {
   const groupCheck = await checkActivityGroupMembership(env, activityId, userId).catch(() => "unknown");
   if (groupCheck === "member") return { isMember: true, source: "group", groupCheck };
   const bound = await boundMemberRow(env, activityId, userId);
-  if (bound) return { isMember: true, source: "token_click", groupCheck };
+  if (bound && bound.source === "token_click") return { isMember: true, source: "token_click", groupCheck };
+  // 曾查核確認的群組成員，LINE API 暫時查不到（unknown）時先沿用，不因 API 故障被擋；
+  // 已查核為非成員（nonmember）或活動已解除綁定（null）則不沿用。
+  if (bound && bound.source === "group" && groupCheck === "unknown") {
+    return { isMember: true, source: "group", groupCheck };
+  }
   return { isMember: false, source: null, groupCheck };
 }
 
@@ -752,18 +771,67 @@ async function boundGroupRow(env, activityId) {
     throw err;
   }
 }
-// 真查核：未綁群組回 null；綁了就打 LINE API，失敗回 unknown（不擋參加）
+const GROUP_CHECK_TTL_MS = 24 * 3600 * 1000;
+const GROUP_CHECK_UNKNOWN_TTL_MS = 3600 * 1000;
+// 查核並記錄：未綁群組回 null；快取未過期直接用記錄；過期/無記錄才打 LINE API，
+// 結果（含非成員）寫回 activity_member_checks，成員另寫 activity_members source='group'。
+// 快取表未建（SQL 未跑）退回即時查核，主流程照常。
 async function checkActivityGroupMembership(env, activityId, userId) {
   const bound = await boundGroupRow(env, activityId);
   if (!bound) return null;
+  let cached = null;
+  try {
+    cached = await env.DB.prepare(
+      "SELECT * FROM activity_member_checks WHERE activity_id=? AND user_id=?"
+    ).bind(activityId, userId).first();
+  } catch (err) { if (!groupLogSchemaMissing(err)) throw err; }
+  if (cached && cached.group_id === bound.group_id) {
+    const age = Date.now() - Date.parse(cached.checked_at);
+    const ttl = cached.group_check === "unknown" ? GROUP_CHECK_UNKNOWN_TTL_MS : GROUP_CHECK_TTL_MS;
+    if (Number.isFinite(age) && age < ttl) return cached.group_check;
+  }
   const prof = await fetchGroupMemberProfile(env, bound.group_id, userId);
-  if (prof.status === 200) {
+  const result = prof.status === 200 ? "member" : prof.status === 404 ? "nonmember" : "unknown";
+  const now = nowIso();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO activity_member_checks (activity_id,user_id,group_id,group_check,display_name,checked_at)
+       VALUES (?,?,?,?,?,?)
+       ON CONFLICT(activity_id,user_id) DO UPDATE SET
+         group_id=excluded.group_id,group_check=excluded.group_check,
+         display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name
+                           ELSE activity_member_checks.display_name END,
+         checked_at=excluded.checked_at`
+    ).bind(activityId, userId, bound.group_id, result, prof.displayName || "", now).run();
+  } catch (err) { if (!groupLogSchemaMissing(err)) throw err; }
+  if (result === "member") {
     await recordGroupSeen(env, bound.group_id, userId,
       { displayName: prof.displayName, source: "check" }).catch(() => {});
-    return "member";
+    try {
+      await env.DB.prepare(
+        `INSERT INTO activity_members (activity_id,user_id,display_name,source,share_token,bound_at)
+         VALUES (?,?,?,'group',NULL,?)
+         ON CONFLICT(activity_id,user_id) DO UPDATE SET
+           display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name
+                             ELSE activity_members.display_name END`
+      ).bind(activityId, userId, prof.displayName || "", now).run();
+    } catch (err) { if (!groupLogSchemaMissing(err)) throw err; }
+  } else if (result === "nonmember") {
+    // 已確認不在群組：清掉舊的群組來源記錄（點卡綁定保留）
+    try {
+      await env.DB.prepare(
+        "DELETE FROM activity_members WHERE activity_id=? AND user_id=? AND source='group'"
+      ).bind(activityId, userId).run();
+    } catch (err) { if (!groupLogSchemaMissing(err)) throw err; }
   }
-  if (prof.status === 404) return "nonmember";
-  return "unknown";
+  return result;
+}
+// 改綁/解除綁定後舊查核記錄失效，下次查看重新查核
+async function clearActivityMemberChecks(env, activityId) {
+  try {
+    await env.DB.prepare("DELETE FROM activity_member_checks WHERE activity_id=?")
+      .bind(activityId).run();
+  } catch (err) { if (!groupLogSchemaMissing(err)) throw err; }
 }
 // 報名後寫入查核結果；group_check 欄位未建就吞掉，主流程照常
 async function applyRegistrationGroupCheck(env, activityId, userId) {
@@ -1035,8 +1103,15 @@ export default {
         const joined = Boolean(reg) || waitlistStatus === "joined";
         const capacity = Number(act.capacity) || 0;
         const joinedCount = Number(act.joined) || 0;
+        // 查看詳情（點查看報名情形）即自動查核並記錄群組成員資格，
+        // 之後提建議/發起調查直接用記錄；查核失敗不擋報名狀態顯示。
+        const membership = await activityMembership(env, id, user.userId)
+          .catch(() => ({ isMember: false, source: null, groupCheck: "unknown" }));
+        const bound = await boundGroupRow(env, id).catch(() => null);
         return json({
           joined, waitlistStatus, capacity, joinedCount,
+          groupBound: Boolean(bound), groupCheck: membership.groupCheck,
+          memberSource: membership.source, isMember: membership.isMember,
           baselineJoined: Number(act.baseline_joined) || 0,
           registeredCount: Number(act.registered_count) || 0,
           waitlistOpen: s(act.waitlist_status).trim().toLowerCase() !== "closed",
@@ -1462,6 +1537,7 @@ export default {
         if (!roles.canManage) throw new ApiError(403, "只有管理者或本活動車長可以綁定/解除群組", { ...roles, myApplicationStatus });
         if (method === "DELETE") {
           await env.DB.prepare("DELETE FROM activity_group_bindings WHERE activity_id=?").bind(id).run();
+          await clearActivityMemberChecks(env, id);
           return json({ ok: true, bound: false, state: "unbound", ...roles, myApplicationStatus });
         }
         const groupId = cleanGroupId(body.groupId);
@@ -1481,6 +1557,7 @@ export default {
            ON CONFLICT(activity_id) DO UPDATE SET group_id=excluded.group_id,
              bound_by=excluded.bound_by,bound_at=excluded.bound_at`
         ).bind(id, groupId, user.userId, nowIso()).run();
+        await clearActivityMemberChecks(env, id);
         return json({ ok: true, bound: true, state: "bound",
           boundGroupMasked: maskTailId(groupId), replaced: Boolean(bound),
           ...roles, myApplicationStatus });
@@ -1651,6 +1728,15 @@ export default {
         const viewerIsManager = await isManagerUser(env, user.userId);
         if (method === "GET") {
           const day = Number(url.searchParams.get("day")) || 1;
+          // 開當日行程頁即自動查核並記錄群組成員資格（建議表未建也先記錄）
+          const bound = await boundGroupRow(env, id).catch(() => null);
+          let groupCheck = null, memberSource = null, isMember = false;
+          if (!viewerIsManager) {
+            const membership = await activityMembership(env, id, user.userId);
+            groupCheck = membership.groupCheck;
+            memberSource = membership.source;
+            isMember = membership.isMember;
+          }
           const { results } = await suggestionQuery(() => env.DB.prepare(
             `SELECT s.*,
                (SELECT COUNT(*) FROM itinerary_suggestion_hearts h WHERE h.suggestion_id=s.id) AS like_count,
@@ -1660,14 +1746,6 @@ export default {
           ).bind(user.userId, id, day).all());
           const visible = results.filter((r) =>
             r.status === "approved" || viewerIsManager || r.created_by === user.userId);
-          const bound = await boundGroupRow(env, id).catch(() => null);
-          let groupCheck = null, memberSource = null, isMember = false;
-          if (!viewerIsManager) {
-            const membership = await activityMembership(env, id, user.userId);
-            groupCheck = membership.groupCheck;
-            memberSource = membership.source;
-            isMember = membership.isMember;
-          }
           return json({
             dayNumber: day,
             suggestions: visible.map((r) => ({
@@ -1880,10 +1958,29 @@ export default {
           let boundMembers = [], managerTokens = [];
           try {
             boundMembers = (await env.DB.prepare(
-              `SELECT m.*,a.title AS act_title FROM activity_members m
+              `SELECT m.*,a.title AS act_title,c.group_check,c.checked_at
+               FROM activity_members m
                LEFT JOIN activities a ON a.id=m.activity_id
+               LEFT JOIN activity_member_checks c
+                 ON c.activity_id=m.activity_id AND c.user_id=m.user_id
                ORDER BY m.bound_at DESC LIMIT 500`).all()).results;
-          } catch (e) { if (!groupLogSchemaMissing(e)) throw e; }
+          } catch (e) {
+            if (!groupLogSchemaMissing(e)) throw e;
+            try { // 查核表未建：退回只查成員名單
+              boundMembers = (await env.DB.prepare(
+                `SELECT m.*,a.title AS act_title FROM activity_members m
+                 LEFT JOIN activities a ON a.id=m.activity_id
+                 ORDER BY m.bound_at DESC LIMIT 500`).all()).results;
+            } catch (e2) { if (!groupLogSchemaMissing(e2)) throw e2; }
+          }
+          // 進行中活動（未過期或未填日期）：群組列「綁定活動」選單用
+          const ongoing = (await env.DB.prepare(
+            `SELECT a.id,a.title,a.date_text,a.event_date,b.group_id AS bound_group_id
+             FROM activities a
+             LEFT JOIN activity_group_bindings b ON b.activity_id=a.id
+             WHERE a.event_date IS NULL OR a.event_date='' OR substr(a.event_date,1,10)>=?
+             ORDER BY (a.event_date IS NULL OR a.event_date=''), a.event_date, a.id`
+          ).bind(todayTaipei()).all()).results;
           try {
             managerTokens = (await env.DB.prepare(
               `SELECT t.*,a.title AS act_title FROM share_tokens t
@@ -1914,6 +2011,7 @@ export default {
               const counts = countsByGroup[g.group_id] || { seenTotal: 0, seenInGroup: 0 };
               const memberCount = g.member_count == null ? null : Number(g.member_count);
               return {
+                groupId: g.group_id,
                 groupMasked: maskTailId(g.group_id), botPresent: Number(g.bot_present) === 1,
                 groupName: s(g.group_name), pictureUrl: s(g.picture_url),
                 memberCount, summaryUpdatedAt: formatTaipei(g.summary_updated_at),
@@ -1933,11 +2031,17 @@ export default {
               userMasked: e.user_id ? maskTailId(e.user_id) : "",
               createdAt: formatTaipei(e.created_at),
             })),
+            activities: ongoing.map((a) => ({
+              activityId: a.id, title: s(a.title), dateText: s(a.date_text),
+              eventDate: s(a.event_date).slice(0, 10),
+              boundGroupMasked: a.bound_group_id ? maskTailId(a.bound_group_id) : "",
+            })),
             boundMembers: boundMembers.map((m) => ({
               activityId: m.activity_id, activityTitle: s(m.act_title),
               userId: m.user_id, userMasked: maskTailId(m.user_id),
               displayName: s(m.display_name), source: s(m.source),
               boundAt: formatTaipei(m.bound_at),
+              groupCheck: s(m.group_check), checkedAt: formatTaipei(m.checked_at),
             })),
             managerTokens: managerTokens.map((tk) => ({
               token: tk.token, activityId: tk.activity_id, activityTitle: s(tk.act_title),
@@ -2210,6 +2314,7 @@ export default {
             env.DB.prepare("DELETE FROM share_tokens WHERE activity_id=?").bind(id),
             env.DB.prepare("DELETE FROM activity_group_bindings WHERE activity_id=?").bind(id),
             env.DB.prepare("DELETE FROM activity_members WHERE activity_id=?").bind(id),
+            env.DB.prepare("DELETE FROM activity_member_checks WHERE activity_id=?").bind(id),
             env.DB.prepare("DELETE FROM leader_applications WHERE activity_id=?").bind(id),
           ]);
         } catch (e) { if (!groupLogSchemaMissing(e) && !groupSchemaMissing(e)) throw e; }

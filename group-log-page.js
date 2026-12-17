@@ -40,7 +40,7 @@ async function load(refresh) {
 }
 function render(data) {
   const app = document.getElementById("app");
-  const groupsHtml = data.groups.length ? data.groups.map((g) => `
+  const groupsHtml = data.groups.length ? data.groups.map((g, gi) => `
     <div class="panel">
       <p class="panel-title" style="display:flex;align-items:center;gap:10px;">
         ${g.pictureUrl ? `<img src="${escHtml(g.pictureUrl)}" alt="" style="width:36px;height:36px;border-radius:50%;object-fit:cover;flex:none;">` : ""}
@@ -61,9 +61,25 @@ function render(data) {
         ${g.joinedAt ? `｜bot 加入 ${escHtml(g.joinedAt)}` : ""}
         ${g.leftAt ? `｜bot 離開 ${escHtml(g.leftAt)}` : ""}
         ${g.boundActivities.length
-          ? `<br>已綁定活動：${g.boundActivities.map((b) => escHtml(b.activityTitle || b.activityId)).join("、")}`
-          : "<br>尚未綁定活動（到調查清單頁管理區選此群組綁定）"}
+          ? `<br>已綁定活動：${g.boundActivities.map((b) =>
+              `${escHtml(b.activityTitle || b.activityId)}
+               <button class="btn btn-ghost" data-unbind-activity="${escHtml(b.activityId)}"
+                 data-unbind-title="${escHtml(b.activityTitle || b.activityId)}">解除綁定</button>`).join("、")}`
+          : "<br>尚未綁定活動"}
       </p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 10px;">
+        <select id="bindSel-${gi}" style="flex:1;min-width:180px;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;background:#fff;">
+          <option value="">選擇要綁定的進行中活動…</option>
+          ${(data.activities || [])
+            .filter((a) => !g.boundActivities.some((b) => b.activityId === a.activityId))
+            .map((a) => `<option value="${escHtml(a.activityId)}"
+              data-bound-masked="${escHtml(a.boundGroupMasked || "")}"
+              data-title="${escHtml(a.title || a.activityId)}">${escHtml(a.title || a.activityId)}${
+              a.dateText || a.eventDate ? `（${escHtml(a.dateText || a.eventDate)}）` : ""}${
+              a.boundGroupMasked ? `｜已綁其他群組 ${escHtml(a.boundGroupMasked)}` : ""}</option>`).join("")}
+        </select>
+        <button class="btn btn-primary" data-bind-group="${escHtml(g.groupId)}" data-bind-sel="bindSel-${gi}">綁定活動</button>
+      </div>
       ${g.members.length ? `<div>${g.members.map((m) => `
         <div style="display:flex;gap:8px;align-items:baseline;padding:7px 0;border-top:1px solid rgba(23,35,61,.1);">
           <div style="flex:1;min-width:0;">
@@ -96,9 +112,11 @@ function render(data) {
   const boundHtml = (data.boundMembers || []).length ? data.boundMembers.map((m) => `
     <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
       <span style="flex:1;">${escHtml(m.displayName || "（未留名）")}（${escHtml(m.userMasked)}）
-        ｜${escHtml(m.activityTitle || m.activityId)}｜點卡綁定 ${escHtml(m.boundAt)}</span>
+        ｜${escHtml(m.activityTitle || m.activityId)}
+        ｜${m.source === "group" ? "群組查核確認" : "點卡綁定"} ${escHtml(m.boundAt)}
+        ${m.checkedAt ? `｜最後查核 ${escHtml(m.checkedAt)}` : ""}</span>
       <button class="btn btn-ghost" data-remove-member="${escHtml(m.activityId)}|${escHtml(m.userId)}">移除</button>
-    </div>`).join("") : `<p style="color:#999;">尚無點卡綁定成員（管理者分享活動/行程/調查卡，有人點開就會綁定）</p>`;
+    </div>`).join("") : `<p style="color:#999;">尚無成員資格記錄（群友查看活動詳情/當日行程會自動查核記錄，管理者分享卡點開也會綁定）</p>`;
   const tokensHtml = (data.managerTokens || []).length ? data.managerTokens.map((tk) => `
     <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
       <span style="flex:1;">${escHtml(purposeLabel(tk.purpose))}｜${escHtml(tk.activityTitle || tk.activityId)}
@@ -118,13 +136,33 @@ function render(data) {
     </div>
     ${groupsHtml}
     <div class="panel"><p class="panel-title">最近群組事件</p>${eventsHtml}</div>
-    <div class="panel"><p class="panel-title">點卡綁定成員</p>${boundHtml}</div>
+    <div class="panel"><p class="panel-title">成員資格記錄</p>${boundHtml}</div>
     <div class="panel"><p class="panel-title">管理者分享 token</p>${tokensHtml}</div>
     <div class="panel"><p class="panel-title">最近分享 token 點擊</p>${clicksHtml}</div>`;
   document.getElementById("reloadBtn").addEventListener("click", () => load(true));
+  app.querySelectorAll("[data-bind-group]").forEach((btn) => btn.addEventListener("click", async () => {
+    const sel = document.getElementById(btn.dataset.bindSel);
+    const activityId = sel && sel.value;
+    if (!activityId) { alert("請先選擇要綁定的活動"); return; }
+    const opt = sel.options[sel.selectedIndex];
+    const title = (opt && opt.dataset.title) || activityId;
+    const boundMasked = opt && opt.dataset.boundMasked;
+    if (boundMasked && !confirm(`「${title}」已綁定其他群組（${boundMasked}），確定改綁到這個群組嗎？`)) return;
+    btn.disabled = true;
+    try {
+      await bindActivityGroup(activityId, btn.dataset.bindGroup, Boolean(boundMasked));
+      await load();
+    } catch (e) { alert("綁定失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
+  app.querySelectorAll("[data-unbind-activity]").forEach((btn) => btn.addEventListener("click", async () => {
+    if (!confirm(`解除「${btn.dataset.unbindTitle}」與這個群組的綁定？解除後群組成員資格查核停止（點卡綁定不受影響）。`)) return;
+    btn.disabled = true;
+    try { await unbindActivityGroup(btn.dataset.unbindActivity); await load(); }
+    catch (e) { alert("解除失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
   app.querySelectorAll("[data-remove-member]").forEach((btn) => btn.addEventListener("click", async () => {
     const [activityId, userId] = btn.dataset.removeMember.split("|");
-    if (!confirm("移除這位綁定成員？移除後他失去點卡綁定資格（群組查核不受影響）。")) return;
+    if (!confirm("移除這位綁定成員？移除後他失去這筆成員資格（下次查看詳情/當日行程會重新查核）。")) return;
     btn.disabled = true;
     try { await removeBoundMember(activityId, userId); await load(); }
     catch (e) { alert("移除失敗：" + (e.message || e)); btn.disabled = false; }
