@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261217-53";
+const ASSETS_VERSION = "20261217-54";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -2185,7 +2185,7 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
   const hasTime = shown.some((it) => it.time);
   const dateOnly = dayDateOnlyLabel(a, dayNumber);
   bubbles.push({ type: "bubble", size: "mega",
-    body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
+    body: { type: "box", layout: "vertical", paddingAll: "none", contents: [
       { type: "box", layout: "vertical", spacing: "sm", paddingAll: "lg",
         background: { type: "linearGradient", angle: "45deg", startColor: accent, endColor: gradientEnd },
         contents: [
@@ -2196,9 +2196,9 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
       { type: "box", layout: "vertical", spacing: "sm", paddingAll: "lg", contents: [
         ...shown.map((it) => ({ type: "box", layout: "horizontal", spacing: "sm", margin: "md", contents: [
           // 時間欄固定寬：沒寫時間的項目留空欄縮排，對齊有時間項目的文字起始位置
-          ...(hasTime ? [{ type: "text", text: it.time || " ", size: "xs", color: accent,
-            weight: "bold", flex: 0, width: "52px" }] : []),
-          { type: "text", text: flexText(it.name, "", 60), size: "sm", wrap: true, flex: 1 },
+          ...(hasTime ? [{ type: "box", layout: "vertical", width: "52px", flex: 0, contents: [
+            { type: "text", text: it.time || "・", size: "xs", color: it.time ? accent : "#CCCCCC", weight: "bold" }] }] : []),
+          { type: "text", text: flexText(it.name, "（行程）", 60), size: "sm", wrap: true, flex: 1 },
           ...(it.links.length ? [{ type: "text", text: linkChipLabels(it.links).map((k) => k.icon).join(""), size: "xs", flex: 0 }] : []),
         ] })),
         items.length > shown.length
@@ -2225,7 +2225,7 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token) {
       catSugg.slice(0, 8).forEach((sg) => {
         contents.push(flexItemRow({ name: sg.name, links: sg.links },
           `（${sg.createdByName || "群友"}提供）👍 ${sg.likeCount || 0}`));
-        if (sg.managerNote) contents.push({ type: "text", text: flexText(sg.managerNote, "", 80),
+        if (sg.managerNote && String(sg.managerNote).trim()) contents.push({ type: "text", text: flexText(sg.managerNote, "（備註）", 80),
           size: "xs", color: "#555555", wrap: true, margin: "xs" });
       });
     }
@@ -2248,8 +2248,9 @@ async function shareDay(a, dayNumber) {
   catch (e) { console.warn("建議載入失敗，分享卡不含群友建議", e); }
   const token = await issueShareToken(a.id, null, `itinerary_day_${dayNumber}`);
   try {
-    await liff.shareTargetPicker([{ type: "flex",
+    const res = await liff.shareTargetPicker([{ type: "flex",
       altText: flexText(`【${dayDateLabel(a, dayNumber)}行程】${a.title}`, "行程分享", 400),
       contents: buildDayShareCarousel(a, dayNumber, suggestions, token) }]);
+    if (!res || res.status !== "success") alert("分享未送出（已取消或 LINE 未接受），請再試一次。");
   } catch (e) { reportShareError(e); }
 }
