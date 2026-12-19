@@ -14,3 +14,4 @@ pages/poll.js
 group-log-page.js
 pages/day.js
 pages/photos.js
+pages/backup.js

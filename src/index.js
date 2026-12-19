@@ -347,6 +347,40 @@ async function handleTelegramWebhook(request, env) {
     }
     return json({ ok: true });
   }
+  const inv = s(msg.text).trim().match(/^\/start(?:@\w+)?\s+inv_(\S+)$/);
+  if (inv && chat.id !== undefined && env.DB) {
+    const send = async (text) => fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chat.id, text, disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(5000) }).catch(() => {});
+    try {
+      const row = await env.DB.prepare(
+        "SELECT * FROM tg_invite_codes WHERE code=? AND used_at IS NULL AND expires_at>?")
+        .bind(inv[1], nowIso()).first();
+      if (!row) { await send("這個邀請連結已失效或已使用，請回 LINE 活動頁重新取得。"); return json({ ok: true }); }
+      const bind = await tgTopicBinding(env);
+      if (!bind) { await send("小飛機群組尚未綁定，請聯繫主辦人。"); return json({ ok: true }); }
+      const resp = await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/createChatInviteLink`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: bind.chat_id, member_limit: 1,
+          expire_date: Math.floor(Date.now() / 1000) + 86400,
+          name: ("event-go " + s(row.display_name)).slice(0, 32) }),
+        signal: AbortSignal.timeout(5000) });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.result?.invite_link) {
+        console.log("tg invite link failed", resp.status, s(data.description));
+        await send("產生群組邀請連結失敗，請聯繫主辦人（機器人需有邀請成員權限）。");
+        return json({ ok: true });
+      }
+      await env.DB.prepare("UPDATE tg_invite_codes SET used_at=?,tg_chat_id=? WHERE code=?")
+        .bind(nowIso(), String(chat.id), inv[1]).run();
+      await send(`🌈 歡迎${row.display_name ? " " + row.display_name : ""}！這是活動照片備份群組的專屬邀請連結（一次性、24 小時內有效，請勿轉傳）：\n${data.result.invite_link}\n加入後在話題裡就能看群組照片相簿。`);
+    } catch (e) {
+      console.log("tg invite failed", String(e && e.message || e));
+      await send("處理邀請時發生問題，請回 LINE 活動頁重新取得，或聯繫主辦人。");
+    }
+    return json({ ok: true });
+  }
   const m = s(msg.text).trim().match(/^\/start(?:@\w+)?\s+(\S+)$/);
   if (m && chat.id !== undefined && env.DB) {
     try {
@@ -596,6 +630,14 @@ async function forwardGroupImageToTelegram(env, ev) {
   } catch (e) { console.log("group image binding lookup failed", String(e && e.message || e)); return; }
   if (!acts.length) return; // 未綁定群組不抓圖
   const userId = s(srcObj.userId).trim();
+  // 照片備份同意：預設同意；明確不同意者不抓不轉。表未建視為預設同意。
+  if (userId) {
+    try {
+      const c = await env.DB.prepare(
+        "SELECT consent FROM photo_backup_consent WHERE user_id=?").bind(userId).first();
+      if (c && Number(c.consent) === 0) { console.log("group image skipped: backup opt-out", userId.slice(-6)); return; }
+    } catch { /* 表未建：預設同意 */ }
+  }
   // 傳圖者名稱：已見成員 → 本地已知 → LINE 成員資料 → userId 尾碼
   let senderName = "";
   if (userId) {
@@ -2946,6 +2988,75 @@ export default {
           env.DB.prepare("DELETE FROM polls WHERE id=?").bind(pollId),
         ]);
         return json({ ok: true, pollId, title: s(poll.title) });
+      }
+
+      // ===== 照片備份同意 / 查看小飛機 =====
+      if (id && seg[3] === "backup-consent" && seg.length === 4 && (method === "GET" || method === "POST")) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const user = await authenticate(request, env);
+        if (method === "POST") {
+          const consent = body.consent ? 1 : 0;
+          try {
+            await env.DB.prepare(`INSERT INTO photo_backup_consent (user_id,display_name,consent,updated_at)
+              VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name,
+              consent=excluded.consent,updated_at=excluded.updated_at`)
+              .bind(user.userId, user.displayName || "", consent, nowIso()).run();
+          } catch (e) {
+            if (/no such table/.test(String(e && e.message || e)))
+              throw new ApiError(503, "備份同意功能尚未啟用（請管理者執行 import-backup-consent SQL）");
+            throw e;
+          }
+        }
+        let row = null, tableReady = true;
+        try {
+          row = await env.DB.prepare("SELECT consent,updated_at FROM photo_backup_consent WHERE user_id=?")
+            .bind(user.userId).first();
+        } catch { tableReady = false; }
+        const check = await checkActivityGroupMembership(env, id, user.userId).catch(() => "unknown");
+        let memberRow = null;
+        try {
+          memberRow = await env.DB.prepare(
+            "SELECT 1 AS x FROM activity_members WHERE activity_id=? AND user_id=?").bind(id, user.userId).first();
+        } catch {}
+        const isMgr = await isManagerUser(env, user.userId).catch(() => false);
+        return json({ ok: true, tableReady,
+          consent: row ? Boolean(Number(row.consent)) : true, // 預設同意
+          explicit: Boolean(row), updatedAt: row ? formatTaipei(row.updated_at) : null,
+          displayName: user.displayName || "",
+          activityTitle: s(act.title),
+          isGroupMember: check === "member" || Boolean(memberRow) || isMgr,
+          groupCheck: check,
+          tgTopicBound: Boolean(await tgTopicBinding(env)) });
+      }
+      if (id && seg[3] === "tg-invite-code" && seg.length === 4 && method === "POST") {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const user = await authenticate(request, env);
+        const check = await checkActivityGroupMembership(env, id, user.userId).catch(() => "unknown");
+        let memberRow = null;
+        try {
+          memberRow = await env.DB.prepare(
+            "SELECT 1 AS x FROM activity_members WHERE activity_id=? AND user_id=?").bind(id, user.userId).first();
+        } catch {}
+        const isMgr = await isManagerUser(env, user.userId).catch(() => false);
+        if (check !== "member" && !memberRow && !isMgr)
+          throw new ApiError(403, "只有活動群組成員可以取得小飛機邀請");
+        if (!(await tgTopicBinding(env)))
+          throw new ApiError(503, "小飛機群組尚未綁定，請聯繫主辦人");
+        const code = [...crypto.getRandomValues(new Uint8Array(12))]
+          .map((b) => "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"[b % 54]).join("");
+        try {
+          await env.DB.prepare(`INSERT INTO tg_invite_codes
+            (code,activity_id,user_id,display_name,expires_at,created_at) VALUES (?,?,?,?,?,?)`)
+            .bind(code, id, user.userId, user.displayName || "",
+              new Date(Date.now() + 86400000).toISOString(), nowIso()).run();
+        } catch (e) {
+          if (/no such table/.test(String(e && e.message || e)))
+            throw new ApiError(503, "小飛機邀請功能尚未啟用（請管理者執行 import-backup-consent SQL）");
+          throw e;
+        }
+        return json({ ok: true, botUrl: `https://t.me/rainbow_mission_bot?start=inv_${code}` });
       }
 
       // ===== 活動照片牆 =====
