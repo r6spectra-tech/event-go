@@ -38,5 +38,10 @@
   //   LINE_CHANNEL_ACCESS_TOKEN（Messaging API 推播用）
   //   TELEGRAM_BOT_TOKEN（secret，彩虹出任務 rainbow_mission_bot 通知用）
   //   TELEGRAM_CHAT_ID（變數，收通知的個人 chat_id；群組記錄頁可取得）
+  // 照片讀取直連（選填，未設自動降級）：
+  //   R2_PUBLIC_BASE_URL（變數，公開照片直連網域，如 https://pub-xxxx.r2.dev 或自訂網域；
+  //     需在 R2 bucket 設定開啟公開存取；未設時公開照片走 Worker 邊緣快取）
+  //   R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY（不公開/遮罩照片 presigned
+  //     短效直連用，R2 後台 Manage R2 API Tokens 建立；未設時走 Worker 簽名短效連結）
   // 本地測試專用 ALLOW_DEV_AUTH 絕對不要設在正式環境。
 }

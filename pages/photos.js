@@ -188,7 +188,7 @@ window.PAGES["photos"] = {
       const rows = [];
       for (let i = 0; i < list.length; i += 3) {
         rows.push({ type: "box", layout: "horizontal", spacing: "xs",
-          contents: list.slice(i, i + 3).map((p) => ({ type: "image", url: location.origin + p.thumbUrl,
+          contents: list.slice(i, i + 3).map((p) => ({ type: "image", url: /^https?:/.test(p.thumbUrl) ? p.thumbUrl : location.origin + p.thumbUrl,
             size: "full", aspectMode: "cover", aspectRatio: "1:1", flex: 1 })) });
       }
       const bubble = { type: "bubble", size: "mega",
@@ -215,7 +215,7 @@ window.PAGES["photos"] = {
         p.commentCount ? `評論 ${p.commentCount}` : "",
       ].filter(Boolean).join("・");
       const bubble = { type: "bubble", size: "mega",
-        hero: { type: "image", url: location.origin + p.largeUrl, size: "full", aspectMode: "cover", aspectRatio: "4:3" },
+        hero: { type: "image", url: /^https?:/.test(p.largeUrl) ? p.largeUrl : location.origin + p.largeUrl, size: "full", aspectMode: "cover", aspectRatio: "4:3" },
         body: { type: "box", layout: "vertical", spacing: "sm", contents: [
           { type: "text", text: flexText(p.placeName || "活動照片", "活動照片", 60), weight: "bold", size: "lg", wrap: true },
           { type: "text", text: flexText(activity ? activity.title : "", "", 80), size: "sm", color: "#888888", wrap: true },

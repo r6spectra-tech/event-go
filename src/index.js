@@ -1469,11 +1469,104 @@ async function canUploadPhoto(env,activityId,user){
   const m=await activityMembership(env,activityId,user.userId).catch(()=>null);
   return Boolean(m&&m.isMember);
 }
-function photoToObj(r,extra={}){
+
+// ---------- 照片讀取：公開走快取/直連、不公開與遮罩走短效連結 ----------
+// 公開照片：設 R2_PUBLIC_BASE_URL（R2 公開 bucket 網域或自訂網域）時回直連 URL，
+// 完全不經 Worker、走 Cloudflare CDN 快取；未設時走 Worker + Cache API 邊緣快取。
+// 不公開/遮罩：設 R2 S3 憑證（R2_ACCOUNT_ID/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY）時
+// 回 10 分鐘 presigned 直連 R2；未設時回 Worker 簽名短效連結（?t=，10 分鐘，HMAC）。
+const PHOTO_URL_TTL=600;
+async function hmacHex(secret,msg){
+  const key=await crypto.subtle.importKey("raw",new TextEncoder().encode(secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  const mac=await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(msg));
+  return [...new Uint8Array(mac)].map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+function photoSigningSecret(env){return env.PHOTO_SIGNING_SECRET||env.LINE_CHANNEL_SECRET||env.LINE_CHANNEL_ACCESS_TOKEN||"event-go-photo";}
+async function signedPhotoUrl(env,row,kind){
+  const exp=Math.floor(Date.now()/1000)+PHOTO_URL_TTL;
+  const sig=await hmacHex(photoSigningSecret(env),`${row.id}/${kind}/${exp}`);
+  return `/api/photos/file/${encodeURIComponent(row.id)}/${kind}?exp=${exp}&sig=${sig.slice(0,32)}`;
+}
+async function presignedR2Url(env,key){
+  // AWS SigV4 presigned GET，region=auto，service=s3
+  const account=env.R2_ACCOUNT_ID,ak=env.R2_ACCESS_KEY_ID,sk=env.R2_SECRET_ACCESS_KEY;
+  const bucket=env.R2_BUCKET_NAME||"event-go-photos";
+  const host=`${account}.r2.cloudflarestorage.com`;
+  const now=new Date(),pad=n=>String(n).padStart(2,"0");
+  const amz=`${now.getUTCFullYear()}${pad(now.getUTCMonth()+1)}${pad(now.getUTCDate())}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
+  const date=amz.slice(0,8);
+  const scope=`${date}/auto/s3/aws4_request`;
+  const uri=`/${bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
+  const qs=new URLSearchParams({"X-Amz-Algorithm":"AWS4-HMAC-SHA256","X-Amz-Credential":`${ak}/${scope}`,
+    "X-Amz-Date":amz,"X-Amz-Expires":String(PHOTO_URL_TTL),"X-Amz-SignedHeaders":"host"});
+  const canonical=`GET\n${uri}\n${qs.toString()}\nhost:${host}\n\nhost\nUNSIGNED-PAYLOAD`;
+  const hashBuf=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(canonical));
+  const canonHash=[...new Uint8Array(hashBuf)].map(b=>b.toString(16).padStart(2,"0")).join("");
+  const toSign=`AWS4-HMAC-SHA256\n${amz}\n${scope}\n${canonHash}`;
+  let k=new TextEncoder().encode("AWS4"+sk);
+  for(const part of [date,"auto","s3","aws4_request"]){
+    const signKey=await crypto.subtle.importKey("raw",k,{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+    k=new Uint8Array(await crypto.subtle.sign("HMAC",signKey,new TextEncoder().encode(part)));
+  }
+  const signKey=await crypto.subtle.importKey("raw",k,{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  const sigBuf=await crypto.subtle.sign("HMAC",signKey,new TextEncoder().encode(toSign));
+  const sig=[...new Uint8Array(sigBuf)].map(b=>b.toString(16).padStart(2,"0")).join("");
+  return `https://${host}${uri}?${qs.toString()}&X-Amz-Signature=${sig}`;
+}
+async function photoFileUrl(env,row,kind){
+  const key=kind==="thumb"?row.thumb_key:row.large_key;
+  const isPublic=row.is_public&&!row.masked;
+  if(isPublic){
+    if(env.R2_PUBLIC_BASE_URL)return `${String(env.R2_PUBLIC_BASE_URL).replace(/\/$/,"")}/${key}`;
+    return `/api/photos/file/${encodeURIComponent(row.id)}/${kind}`;
+  }
+  if(env.R2_ACCOUNT_ID&&env.R2_ACCESS_KEY_ID&&env.R2_SECRET_ACCESS_KEY){
+    try{return await presignedR2Url(env,key);}catch(e){console.log("presign failed",String(e&&e.message||e));}
+  }
+  return signedPhotoUrl(env,row,kind);
+}
+// ---------- R2 用量統計 + TG 門檻告警 + 99% 停上傳 ----------
+const R2_FREE_BYTES=10*1024*1024*1024;
+const USAGE_THRESHOLDS=[20,40,60,80,90,99];
+async function photoUsage(env){
+  try{
+    const r=await env.DB.prepare("SELECT COALESCE(SUM(bytes),0) AS b FROM photo_usage_events").first();
+    const stop=await env.DB.prepare("SELECT value FROM photo_settings WHERE key='upload_stop'").first().catch(()=>null);
+    const bytes=Number(r&&r.b)||0;
+    return {bytes,pct:bytes/R2_FREE_BYTES*100,stop:stop&&stop.value==="1",tracked:true};
+  }catch(e){
+    // 用量表未建：以照片數估算（每張約 330KB），告警停用、停上傳仍以估算判斷
+    try{const c=await env.DB.prepare("SELECT COUNT(*) AS n FROM activity_photos").first();
+      const bytes=(Number(c&&c.n)||0)*330*1024;
+      return {bytes,pct:bytes/R2_FREE_BYTES*100,stop:false,tracked:false,estimated:true};
+    }catch(_){return {bytes:0,pct:0,stop:false,tracked:false};}
+  }
+}
+async function recordPhotoUsage(ctx,env,bytes){
+  if(!bytes)return;
+  try{await env.DB.prepare("INSERT INTO photo_usage_events (bytes,created_at) VALUES (?,?)").bind(bytes,nowIso()).run();}
+  catch(e){return;}
+  const u=await photoUsage(env);
+  for(const t of USAGE_THRESHOLDS){
+    if(u.pct<t)continue;
+    const ins=await env.DB.prepare("INSERT OR IGNORE INTO photo_usage_alerts (threshold,sent_at) VALUES (?,?)")
+      .bind(t,nowIso()).run().catch(()=>null);
+    if(ins&&ins.meta&&ins.meta.changes>0){
+      notifyTelegram(ctx,env,`📷 R2 照片用量已達 ${t}%（約 ${(u.bytes/1024/1024).toFixed(0)} MB / 免費 10 GB）${t>=99?"，已自動停止上傳照片，避免超額計費。":""}`);
+      if(t>=99)await env.DB.prepare("INSERT INTO photo_settings (key,value) VALUES ('upload_stop','1') ON CONFLICT(key) DO UPDATE SET value='1'").run().catch(()=>{});
+    }
+  }
+}
+async function assertPhotoUploadAllowed(env){
+  const u=await photoUsage(env);
+  if(u.stop||u.pct>=99)throw new ApiError(409,"照片儲存用量已達免費額度上限，暫停上傳（管理者確認後可恢復）");
+  return u;
+}
+async function photoToObj(env,r,extra={}){
   return {id:r.id,activityId:r.activity_id,dayNumber:r.day_number==null?null:Number(r.day_number),
     placeName:s(r.place_name),uploaderId:r.uploader_id,uploaderName:s(r.uploader_name),
-    thumbUrl:`/api/photos/file/${encodeURIComponent(r.id)}/thumb`,
-    largeUrl:`/api/photos/file/${encodeURIComponent(r.id)}/large`,
+    thumbUrl:await photoFileUrl(env,r,"thumb"),
+    largeUrl:await photoFileUrl(env,r,"large"),
     hash:s(r.hash),isPublic:!!r.is_public,isCover:!!r.is_cover,masked:!!r.masked,
     aiStatus:s(r.ai_status),downloadCount:Number(r.download_count)||0,
     likeCount:Number(r.like_count)||0,commentCount:Number(r.comment_count)||0,
@@ -1483,6 +1576,7 @@ async function getPhotoRow(env,id){return photoQuery(()=>env.DB.prepare("SELECT 
 async function handlePhotoUpload(request,env,ctx,activityId){
   const user=await authenticate(request,env);
   requireR2(env);
+  await assertPhotoUploadAllowed(env);
   const act=await getActivityRow(env,activityId); if(!act)throw new ApiError(404,"找不到這個活動");
   if(!(await canUploadPhoto(env,activityId,user)))throw new ApiError(403,"僅管理者、已報名者或綁定群組成員可上傳照片");
   const form=await request.formData();
@@ -1516,9 +1610,10 @@ async function handlePhotoUpload(request,env,ctx,activityId){
       s(form.get("isPublic"))==="1"&&!masked?1:0,masked,ai.status,nowIso()).run());
   if(ai.flagged&&hash)await env.DB.prepare("INSERT OR IGNORE INTO photo_flagged_hashes (hash,reason,created_at) VALUES (?,?,?)")
     .bind(hash,"ai_flagged",nowIso()).run().catch(()=>{});
+  await recordPhotoUsage(ctx,env,thumbBytes.byteLength+largeBytes.byteLength);
   if(ai.flagged)notifyTelegram(ctx,env,`📷 照片 AI 標記：活動 ${s(act.title)}，上傳者 ${user.displayName||user.userId}，已強制遮罩，管理者可至 photos 頁下架或不處理。`);
   const row=await getPhotoRow(env,id);
-  return json({ok:true,photo:photoToObj(row),aiFlagged:ai.flagged});
+  return json({ok:true,photo:await photoToObj(env,row),aiFlagged:ai.flagged});
 }
 async function handleCoverUpload(request,env,activityId){
   const user=await authenticate(request,env); await requireManager(env,user); requireR2(env);
@@ -1533,13 +1628,31 @@ async function handleCoverUpload(request,env,activityId){
   await purgeActivityCache(request,activityId).catch(()=>{});
   return json({ok:true,cover:url});
 }
-async function servePhotoFile(env,id,kind){
+async function servePhotoFile(request,env,ctx,id,kind){
   requireR2(env);
   const row=await getPhotoRow(env,id); if(!row)throw new ApiError(404,"找不到照片");
+  const isPublic=row.is_public&&!row.masked;
+  const url=new URL(request.url);
+  if(!isPublic){
+    const exp=Number(url.searchParams.get("exp"))||0,sig=url.searchParams.get("sig")||"";
+    const expect=(await hmacHex(photoSigningSecret(env),`${id}/${kind}/${exp}`)).slice(0,32);
+    if(!exp||exp<Math.floor(Date.now()/1000)||sig!==expect)
+      throw new ApiError(403,"照片連結已過期，請回照片牆重新開啟");
+  }
   const key=kind==="thumb"?row.thumb_key:row.large_key;
+  if(isPublic&&typeof caches!=="undefined"){
+    const cache=caches.default,cacheKey=new Request(url.origin+url.pathname);
+    const hit=await cache.match(cacheKey).catch(()=>null);
+    if(hit)return hit;
+    const obj=await env.PHOTOS.get(key); if(!obj)throw new ApiError(404,"照片檔案不存在");
+    const res=new Response(obj.body,{headers:{"content-type":"image/jpeg",
+      "cache-control":"public, max-age=31536000, s-maxage=31536000, immutable"}});
+    if(ctx&&ctx.waitUntil)ctx.waitUntil(cache.put(cacheKey,res.clone()).catch(()=>{}));
+    return res;
+  }
   const obj=await env.PHOTOS.get(key); if(!obj)throw new ApiError(404,"照片檔案不存在");
   return new Response(obj.body,{headers:{"content-type":"image/jpeg",
-    "cache-control":row.is_public?"public, max-age=86400":"private, max-age=3600"}});
+    "cache-control":isPublic?"public, max-age=31536000, immutable":"private, max-age=600"}});
 }
 
 // ---------- 路由 ----------
@@ -1574,13 +1687,13 @@ export default {
       }
       if (!env.DB) throw new ApiError(503, "D1 尚未綁定（binding DB）");
       const photoFileMatch = path.match(/^\/api\/photos\/file\/([^/]+)\/(thumb|large)$/);
-      if (method === "GET" && photoFileMatch) return await servePhotoFile(env, decodeURIComponent(photoFileMatch[1]), photoFileMatch[2]);
+      if (method === "GET" && photoFileMatch) return await servePhotoFile(request, env, ctx, decodeURIComponent(photoFileMatch[1]), photoFileMatch[2]);
       const coverFileMatch = path.match(/^\/api\/photos\/cover\/([^/]+)$/);
       if (method === "GET" && coverFileMatch) {
         requireR2(env);
         const obj = await env.PHOTOS.get(`covers/${decodeURIComponent(coverFileMatch[1])}.jpg`);
         if (!obj) throw new ApiError(404, "找不到封面圖片");
-        return new Response(obj.body, { headers: { "content-type": "image/jpeg", "cache-control": "public, max-age=86400" } });
+        return new Response(obj.body, { headers: { "content-type": "image/jpeg", "cache-control": "public, max-age=31536000, s-maxage=31536000, immutable" } });
       }
       const photoUploadMatch = path.match(/^\/api\/activities\/([^/]+)\/photos\/upload$/);
       if (method === "POST" && photoUploadMatch) return await handlePhotoUpload(request, env, ctx, decodeURIComponent(photoUploadMatch[1]));
@@ -2621,7 +2734,7 @@ export default {
             comments = (await env.DB.prepare("SELECT user_id,display_name,text,created_at FROM photo_comments WHERE photo_id=? ORDER BY created_at").bind(r.id).all()).results
               .map((c) => ({ userId: c.user_id, displayName: s(c.display_name), text: s(c.text), createdAt: formatTaipei(c.created_at) }));
           }
-          photos.push(photoToObj(r, { myLike, tags, comments, mine: Boolean(viewer && r.uploader_id === viewer.userId) }));
+          photos.push(await photoToObj(env,r, { myLike, tags, comments, mine: Boolean(viewer && r.uploader_id === viewer.userId) }));
         }
         let members = [];
         if (viewer && tableReady) {
@@ -2644,9 +2757,21 @@ export default {
         }
         for (const c of Object.values(covers)) if (!c.cover) c.cover = photos.find((p) => (p.placeName || "未分類") === c.placeName && p.isPublic && !p.masked) || null;
         return json({ ok: true, r2Bound: Boolean(env.PHOTOS), tableReady, isManager: viewerIsManager,
+          usage: await photoUsage(env).catch(() => null),
           me: viewer ? { userId: viewer.userId, displayName: viewer.displayName } : null,
           canUpload: viewer ? await canUploadPhoto(env, id, viewer).catch(() => false) : false,
           photos, covers: Object.values(covers), members });
+      }
+      if (seg[1] === "admin" && seg[2] === "photo-usage") {
+        const user = await authenticate(request, env); await requireManager(env, user);
+        if (method === "POST") {
+          const stop = body.stop ? "1" : "0";
+          await photoQuery(() => env.DB.prepare(
+            "INSERT INTO photo_settings (key,value) VALUES ('upload_stop',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            .bind(stop).run());
+          if (!body.stop) await env.DB.prepare("DELETE FROM photo_usage_alerts WHERE threshold>=99").run().catch(() => {});
+        }
+        return json({ ok: true, usage: await photoUsage(env), freeBytes: R2_FREE_BYTES, thresholds: USAGE_THRESHOLDS });
       }
       if (seg[1] === "photos" && seg[2] && seg[2] !== "file" && seg[2] !== "cover") {
         const photoId = decodeURIComponent(seg[2]);
@@ -2689,7 +2814,7 @@ export default {
           if (body.dayNumber !== undefined) { sets.push("day_number=?"); binds.push(body.dayNumber ? Number(body.dayNumber) : null); }
           if (!sets.length) throw new ApiError(400, "沒有要修改的欄位");
           await photoQuery(() => env.DB.prepare(`UPDATE activity_photos SET ${sets.join(",")} WHERE id=?`).bind(...binds, photoId).run());
-          return json({ ok: true, photo: photoToObj(await getPhotoRow(env, photoId)) });
+          return json({ ok: true, photo: await photoToObj(env, await getPhotoRow(env, photoId)) });
         }
         if (method === "DELETE" && seg.length === 3) {
           if (!isOwner && !mgr) throw new ApiError(403, "僅提供者或管理者可刪除");
