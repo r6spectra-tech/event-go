@@ -24,7 +24,7 @@ window.PAGES["backup"] = {
 
     async function load() {
       try {
-        state = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/backup-consent`, { auth: true });
+        state = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/backup-consent${action ? `?action=${encodeURIComponent(action)}` : ""}`, { auth: true });
       } catch (e) {
         el().innerHTML = `<p>載入失敗：${escHtml(e.message)}</p>
           <button class="btn btn-ghost" onclick="history.back()">‹ 返回</button>`;
@@ -54,7 +54,7 @@ window.PAGES["backup"] = {
                <p class="bk-status">${state.explicit ? "已記錄你同意自動備份。" : "預設同意備份。"}</p>`
             : `<p>${escHtml(name)}，已記錄你不同意自動備份活動期間自己發的照片到小飛機上。</p>
                <p>之後你在群組貼的照片不會被轉傳，其他人不受影響。</p>`}
-          <div class="bk-note">註：自你同意後的照片才會備份，同意前的照片不補備份。你可隨時回到這一頁進行變更，變更立即生效。</div>
+          <div class="bk-note">註：未表態視為同意，可隨時回到這一頁進行變更，變更立即生效。</div>
           <div class="bk-row">
             ${state.consent
               ? '<button class="btn" id="bkOptOut" style="background:#D8572A;color:#fff;">不同意備份</button>'
@@ -103,7 +103,7 @@ window.PAGES["backup"] = {
         { type: "text", wrap: true, size: "md",
           text: "我將請機器人將活動群組內的照片壓縮約 300KB，自動備份到小飛機（Telegram）上。如果你不同意你貼的照片被自動備份，請點下面的「不同意」按鈕。" },
         { type: "text", wrap: true, size: "sm", color: "#888888",
-          text: "註：自你同意後的照片才會備份。未表態視為同意，可隨時變更。" },
+          text: "註：未表態視為同意，可隨時變更。" },
       ] }, footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
         { type: "button", style: "primary", color: "#D8572A", height: "sm",
           action: { type: "uri", label: "不同意", uri: base + "&action=optout" } },

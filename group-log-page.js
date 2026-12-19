@@ -301,7 +301,7 @@ function render(data) {
     <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
       <span style="flex:1;">${escHtml(m.displayName || "（未留名）")}（${escHtml(m.userMasked)}）
         ｜${escHtml(m.activityTitle || m.activityId)}
-        ｜${m.source === "group" ? "群組查核確認" : "點卡綁定"} ${escHtml(m.boundAt)}
+        ｜${m.source === "group" ? "群組查核確認" : m.source === "backup_card" ? "備份卡點擊" : "點卡綁定"} ${escHtml(m.boundAt)}
         ${m.checkedAt ? `｜最後查核 ${escHtml(m.checkedAt)}` : ""}</span>
       <button class="btn btn-ghost" data-remove-member="${escHtml(m.activityId)}|${escHtml(m.userId)}" style="flex:none;padding:3px 12px;font-size:.8rem;line-height:1.4;">移除</button>
     </div>`).join("") : `<p style="color:#999;">尚無成員資格記錄（群友查看活動詳情/當日行程會自動查核記錄，管理者分享卡點開也會綁定）</p>`;

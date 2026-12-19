@@ -1528,6 +1528,19 @@ async function bindActivityMember(env, activityId, userId, displayName, token) {
     throw err;
   }
 }
+// 點備份說明卡（不同意/查看小飛機）記錄 userId 到 activity_members（source='backup_card'），
+// 計入群組已取得 ID；不覆蓋既有 group/token_click 來源，也不因此取得群組成員資格
+// （小飛機邀請查核只認 group/token_click）。表未建靜默略過。
+async function recordBackupCardMember(env, activityId, userId, displayName) {
+  try {
+    await env.DB.prepare(
+      `INSERT INTO activity_members (activity_id,user_id,display_name,source,share_token,bound_at)
+       VALUES (?,?,?,'backup_card',NULL,?)
+       ON CONFLICT(activity_id,user_id) DO UPDATE SET
+         display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name ELSE activity_members.display_name END`
+    ).bind(activityId, userId, displayName || "", nowIso()).run();
+  } catch (err) { if (!groupLogSchemaMissing(err)) console.log("recordBackupCardMember failed", String(err && err.message || err)); }
+}
 async function boundMemberRow(env, activityId, userId) {
   try {
     return await env.DB.prepare(
@@ -3071,6 +3084,10 @@ export default {
         const act = await getActivityRow(env, id);
         if (!act) throw new ApiError(404, "找不到這個活動");
         const user = await authenticate(request, env);
+        const cardAction = new URL(request.url).searchParams.get("action") || "";
+        if (method === "POST" || cardAction === "optout" || cardAction === "view") {
+          await recordBackupCardMember(env, id, user.userId, user.displayName);
+        }
         if (method === "POST") {
           const consent = body.consent ? 1 : 0;
           let prevConsent = null;
@@ -3105,7 +3122,7 @@ export default {
         let memberRow = null;
         try {
           memberRow = await env.DB.prepare(
-            "SELECT 1 AS x FROM activity_members WHERE activity_id=? AND user_id=?").bind(id, user.userId).first();
+            "SELECT 1 AS x FROM activity_members WHERE activity_id=? AND user_id=? AND source IN ('group','token_click')").bind(id, user.userId).first();
         } catch {}
         const isMgr = await isManagerUser(env, user.userId).catch(() => false);
         return json({ ok: true, tableReady,
@@ -3125,7 +3142,7 @@ export default {
         let memberRow = null;
         try {
           memberRow = await env.DB.prepare(
-            "SELECT 1 AS x FROM activity_members WHERE activity_id=? AND user_id=?").bind(id, user.userId).first();
+            "SELECT 1 AS x FROM activity_members WHERE activity_id=? AND user_id=? AND source IN ('group','token_click')").bind(id, user.userId).first();
         } catch {}
         const isMgr = await isManagerUser(env, user.userId).catch(() => false);
         if (check !== "member" && !memberRow && !isMgr)
@@ -3144,6 +3161,7 @@ export default {
             throw new ApiError(503, "小飛機邀請功能尚未啟用（請管理者執行 import-backup-consent SQL）");
           throw e;
         }
+        await recordBackupCardMember(env, id, user.userId, user.displayName);
         return json({ ok: true, botUrl: `https://t.me/rainbow_mission_bot?start=inv_${code}` });
       }
 
