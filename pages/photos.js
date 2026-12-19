@@ -1,0 +1,530 @@
+/* 頁面：photos（活動照片牆）?page=photos&id=<activityId>[&place=][&uploader=][&photo=]
+   上傳：挑照片→選地點→逐張公開/不公開→宣告→背景壓縮上傳（30K縮圖+300K大圖，canvas手機端）。
+   R2 未綁定 / SQL 未跑時顯示友善提示，不擋其他功能。 */
+window.PAGES = window.PAGES || {};
+window.PAGES["photos"] = {
+  title: "活動照片",
+  style: [
+    ".ph-wrap{max-width:640px;margin:0 auto;padding:16px}",
+    ".ph-nav{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}",
+    ".ph-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}",
+    ".ph-cell{position:relative;aspect-ratio:1;border-radius:10px;overflow:hidden;background:#ddd;cursor:pointer}",
+    ".ph-cell img{width:100%;height:100%;object-fit:cover;display:block}",
+    ".ph-like{position:absolute;left:4px;bottom:4px;background:rgba(0,0,0,.55);color:#fff;border-radius:999px;padding:1px 8px;font-size:.75rem}",
+    ".ph-cached{position:absolute;right:4px;top:4px;background:#2F7A72;color:#fff;border-radius:50%;width:20px;height:20px;text-align:center;font-size:.7rem;line-height:20px}",
+    ".ph-cover-badge{position:absolute;left:4px;top:4px;background:#D8572A;color:#fff;border-radius:999px;padding:1px 8px;font-size:.7rem}",
+    ".ph-mask{position:absolute;inset:0;background:#8a8a8a;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff;font-size:.85rem}",
+    ".ph-mask i{width:6px;height:6px;border-radius:50%;background:#fff;display:inline-block;margin:2px;animation:phblink 1s infinite alternate}",
+    "@keyframes phblink{from{opacity:.2}to{opacity:1}}",
+    ".ph-chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}",
+    ".ph-chip{border:1.5px solid #17233D;border-radius:999px;padding:4px 12px;background:#fff;cursor:pointer;font-size:.85rem}",
+    ".ph-chip.on{background:#17233D;color:#fff}",
+    ".ph-note{background:#fff7e0;border:1px solid #E7C77A;border-radius:12px;padding:12px;margin:10px 0;font-size:.9rem}",
+    ".ph-lb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:50;overflow:auto;color:#fff;padding:14px}",
+    ".ph-lb img.main{width:100%;border-radius:12px}",
+    ".ph-row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.ph-row .btn{flex:1}",
+    ".ph-comment{background:rgba(255,255,255,.12);border-radius:10px;padding:8px 10px;margin:6px 0;font-size:.9rem}",
+    ".ph-up-row{display:flex;gap:10px;align-items:center;background:#fff;border-radius:12px;padding:8px;margin:8px 0}",
+    ".ph-up-row img{width:56px;height:56px;object-fit:cover;border-radius:8px}",
+    ".ph-up-row.dup{opacity:.45}",
+    "select.ph-sel,input.ph-in{padding:9px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff;width:100%;box-sizing:border-box}",
+  ].join(""),
+  html: '<div class="ph-wrap" id="phRoot">載入活動照片中…</div>',
+  mount: function (root, document) {
+    const params = new URLSearchParams(location.search);
+    const activityId = params.get("id") || params.get("activityId") || "";
+    let filterPlace = params.get("place") || "";
+    let filterUploader = params.get("uploader") || "";
+    let filterMode = params.get("mode") || ""; // mentioned | mine
+    let data = null, activity = null;
+    const blobCache = new Map(); // photoId -> Blob（本機暫存大圖）
+    const revealed = new Set();
+    const el = () => document.getElementById("phRoot");
+
+    async function load() {
+      try {
+        activity = await getActivityById(activityId);
+        data = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/photos`, { auth: true });
+      } catch (e) {
+        el().innerHTML = `<p>活動照片載入失敗：${escHtml(e.message)}</p>
+          <button class="btn btn-ghost" onclick="history.back()">‹ 返回</button>`;
+        return;
+      }
+      render();
+      const pid = params.get("photo");
+      if (pid) { const p = data.photos.find((x) => x.id === pid); if (p) openLightbox(p); }
+    }
+
+    function places() {
+      const map = new Map();
+      (data.photos || []).forEach((p) => {
+        const k = p.placeName || "未分類";
+        map.set(k, (map.get(k) || 0) + 1);
+      });
+      return [...map.entries()];
+    }
+    function uploaders() {
+      const map = new Map();
+      (data.photos || []).forEach((p) => map.set(p.uploaderId, { name: p.uploaderName || "群友", n: (map.get(p.uploaderId)?.n || 0) + 1 }));
+      return [...map.entries()];
+    }
+    function visiblePhotos() {
+      return (data.photos || []).filter((p) => {
+        if (filterPlace && (p.placeName || "未分類") !== filterPlace) return false;
+        if (filterUploader && p.uploaderId !== filterUploader) return false;
+        if (filterMode === "mine" && !p.mine) return false;
+        if (filterMode === "mentioned" && !(data.me && p.tags.some((t) => t.userId === data.me.userId))) return false;
+        return true;
+      });
+    }
+
+    function render() {
+      const photos = visiblePhotos();
+      const setupNote = (!data.tableReady || !data.r2Bound)
+        ? `<div class="ph-note">📷 照片功能尚未啟用：${!data.tableReady ? "資料表未建立（請管理者執行 import-photos SQL）" : ""}${!data.tableReady && !data.r2Bound ? "；" : ""}${!data.r2Bound ? "R2 儲存未綁定（請管理者在 Cloudflare 後台啟用 R2 並綁定 PHOTOS）" : ""}。</div>` : "";
+      el().innerHTML = `
+        <div class="ph-nav">
+          <button class="btn btn-ghost" id="phBack">‹ 回活動詳情</button>
+          ${data.canUpload && data.r2Bound && data.tableReady ? '<button class="btn btn-teal" id="phUploadBtn">＋ 上傳照片</button>' : ""}
+        </div>
+        <h2 style="margin:4px 0;">活動照片（${(data.photos || []).length}）</h2>
+        <p style="color:#666;margin:0 0 6px;">${escHtml(activity ? activity.title : "")}</p>
+        ${setupNote}
+        ${data.isManager && data.r2Bound ? '<button class="btn btn-ghost btn-block" id="phCoverUploadBtn">🖼️ 上傳活動封面照片（管理者）</button>' : ""}
+        <div class="ph-chips">
+          <button class="ph-chip ${!filterPlace ? "on" : ""}" data-place="">全部</button>
+          ${places().map(([name, n]) => `<button class="ph-chip ${filterPlace === name ? "on" : ""}" data-place="${escHtml(name)}">${escHtml(name)} ${n}</button>`).join("")}
+        </div>
+        <div class="ph-chips">
+          <button class="ph-chip ${!filterMode ? "on" : ""}" data-mode="">全部照片</button>
+          <button class="ph-chip ${filterMode === "mentioned" ? "on" : ""}" data-mode="mentioned">＠ 提及我的</button>
+          <button class="ph-chip ${filterMode === "mine" ? "on" : ""}" data-mode="mine">我上傳的</button>
+        </div>
+        <label style="font-size:.85rem;font-weight:700;">上傳者
+          <select class="ph-sel" id="phUploaderSel">
+            <option value="">全部上傳者</option>
+            ${data.me ? `<option value="${escHtml(data.me.userId)}" ${filterUploader === data.me.userId ? "selected" : ""}>我上傳的</option>` : ""}
+            ${uploaders().map(([uid, u]) => `<option value="${escHtml(uid)}" ${filterUploader === uid ? "selected" : ""}>${escHtml(u.name)}（${u.n}）</option>`).join("")}
+          </select></label>
+        <div class="ph-grid" style="margin-top:12px;">
+          ${photos.map((p) => `
+            <div class="ph-cell" data-photo="${p.id}">
+              ${p.masked && !revealed.has(p.id)
+                ? `<div class="ph-mask"><span><i></i><i></i><i></i></span>點擊顯示</div>`
+                : `<img loading="lazy" src="${p.thumbUrl}" alt="">`}
+              ${p.isCover ? '<span class="ph-cover-badge">封面</span>' : ""}
+              ${blobCache.has(p.id) ? '<span class="ph-cached" title="大圖已在本機暫存">⬇</span>' : ""}
+              <span class="ph-like">♥ ${p.likeCount}</span>
+            </div>`).join("") || '<p style="grid-column:1/-1;color:#777;">尚無照片，點「＋ 上傳照片」分享第一張。</p>'}
+        </div>
+        <div class="ph-row">
+          <button class="btn btn-ghost" id="phShareWall">分享照片牆</button>
+          <button class="btn btn-ghost" id="phSharePlace">地點集 Flex</button>
+          <button class="btn btn-ghost" id="phShareMine">我的最新照片</button>
+        </div>
+        <div class="ph-row">
+          <button class="btn btn-ghost" id="phDownloadPlace">依地點下載</button>
+          <button class="btn btn-ghost" id="phDownloadAll">下載全部</button>
+        </div>
+        <p style="color:#888;font-size:.82rem;">點縮圖放大・愛心數在左下角・右上角 ⬇ 表示大圖已在本機暫存，下載直接存相簿。</p>`;
+      document.getElementById("phBack").addEventListener("click", () => goPage("detail", { id: activityId }));
+      const up = document.getElementById("phUploadBtn");
+      if (up) up.addEventListener("click", openUpload);
+      const cov = document.getElementById("phCoverUploadBtn");
+      if (cov) cov.addEventListener("click", coverUpload);
+      el().querySelectorAll("[data-place]").forEach((b) => b.addEventListener("click", () => { filterPlace = b.dataset.place; render(); }));
+      el().querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => { filterMode = b.dataset.mode; render(); }));
+      document.getElementById("phUploaderSel").addEventListener("change", (e) => { filterUploader = e.target.value; render(); });
+      el().querySelectorAll("[data-photo]").forEach((c) => c.addEventListener("click", () => {
+        const p = data.photos.find((x) => x.id === c.dataset.photo);
+        if (p) openLightbox(p);
+      }));
+      document.getElementById("phShareWall").addEventListener("click", () => shareGrid(data.photos.filter((p) => p.isPublic && !p.masked).slice(0, 9), "活動照片牆"));
+      document.getElementById("phSharePlace").addEventListener("click", () => {
+        if (!filterPlace) { alert("先點上方地點，再分享地點集 Flex。"); return; }
+        const list = data.photos.filter((p) => p.isPublic && !p.masked && (p.placeName || "未分類") === filterPlace)
+          .sort((a, b) => (b.isCover - a.isCover)).slice(0, 9);
+        shareGrid(list, `${filterPlace}・活動照片`);
+      });
+      document.getElementById("phShareMine").addEventListener("click", () => {
+        const list = data.photos.filter((p) => p.mine && p.isPublic && !p.masked).slice(0, 9);
+        shareGrid(list, "我上傳了新的活動照片");
+      });
+      document.getElementById("phDownloadPlace").addEventListener("click", () => {
+        if (!filterPlace) { alert("先點上方地點，再下載該地點全部照片。"); return; }
+        downloadZip(visiblePhotos(), `${filterPlace}-photos.zip`);
+      });
+      document.getElementById("phDownloadAll").addEventListener("click", () => downloadZip(visiblePhotos(), "activity-photos.zip"));
+    }
+
+    function photosUrl(extra) {
+      return `https://liff.line.me/${RUNTIME.liffId}/index.html?page=photos&id=${encodeURIComponent(activityId)}${extra || ""}`;
+    }
+    async function shareGrid(list, title) {
+      if (!list.length) { alert("沒有可公開的照片可分享（不公開／遮罩照片不進 Flex）。"); return; }
+      const ok = await ensureLiff();
+      if (!ok || !liff.isApiAvailable("shareTargetPicker")) { copyLink(photosUrl()); return; }
+      const rows = [];
+      for (let i = 0; i < list.length; i += 3) {
+        rows.push({ type: "box", layout: "horizontal", spacing: "xs",
+          contents: list.slice(i, i + 3).map((p) => ({ type: "image", url: location.origin + p.thumbUrl,
+            size: "full", aspectMode: "cover", aspectRatio: "1:1", flex: 1 })) });
+      }
+      const bubble = { type: "bubble", size: "mega",
+        body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+          { type: "text", text: flexText(title, "活動照片", 60), weight: "bold", size: "lg", wrap: true },
+          { type: "text", text: flexText(activity ? activity.title : "", "", 80), size: "sm", color: "#888888", wrap: true },
+          ...rows,
+        ] },
+        footer: { type: "box", layout: "vertical", contents: [
+          { type: "button", style: "primary", color: "#2F7A72",
+            action: { type: "uri", label: "查看活動照片", uri: photosUrl() } }] } };
+      try {
+        const res = await liff.shareTargetPicker([{ type: "flex", altText: title, contents: bubble }]);
+        if (!res || res.status !== "success") alert("分享未送出（已取消或 LINE 未接受），請再試一次。");
+      } catch (e) { reportShareError(e); }
+    }
+    async function shareSingle(p) {
+      if (!p.isPublic || p.masked) { alert("只有可公開照片可分享單張 Flex。"); return; }
+      const ok = await ensureLiff();
+      if (!ok || !liff.isApiAvailable("shareTargetPicker")) { copyLink(photosUrl(`&photo=${p.id}`)); return; }
+      const stats = [
+        p.likeCount ? `♥ ${p.likeCount}` : "",
+        p.downloadCount ? `⬇ 下載 ${p.downloadCount}` : "",
+        p.commentCount ? `評論 ${p.commentCount}` : "",
+      ].filter(Boolean).join("・");
+      const bubble = { type: "bubble", size: "mega",
+        hero: { type: "image", url: location.origin + p.largeUrl, size: "full", aspectMode: "cover", aspectRatio: "4:3" },
+        body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+          { type: "text", text: flexText(p.placeName || "活動照片", "活動照片", 60), weight: "bold", size: "lg", wrap: true },
+          { type: "text", text: flexText(activity ? activity.title : "", "", 80), size: "sm", color: "#888888", wrap: true },
+          { type: "text", text: `提供者：${p.uploaderName || "群友"}`, size: "sm", wrap: true },
+          ...(stats ? [{ type: "text", text: stats, size: "sm", color: "#2F7A72", wrap: true }] : []),
+        ] },
+        footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
+          { type: "button", style: "primary", color: "#2F7A72",
+            action: { type: "uri", label: "看這張照片", uri: photosUrl(`&photo=${p.id}`) } },
+          { type: "button", style: "secondary",
+            action: { type: "uri", label: "查看活動照片牆", uri: photosUrl() } }] } };
+      try {
+        const res = await liff.shareTargetPicker([{ type: "flex", altText: "活動照片", contents: bubble }]);
+        if (!res || res.status !== "success") alert("分享未送出（已取消或 LINE 未接受），請再試一次。");
+      } catch (e) { reportShareError(e); }
+    }
+
+    async function fetchLargeBlob(p) {
+      if (blobCache.has(p.id)) return blobCache.get(p.id);
+      const res = await fetch(p.largeUrl);
+      if (!res.ok) throw new Error("大圖下載失敗");
+      const blob = await res.blob();
+      blobCache.set(p.id, blob);
+      return blob;
+    }
+    async function downloadOne(p) {
+      try {
+        const blob = await fetchLargeBlob(p); // 已暫存就不再請求
+        cfApi(`/api/photos/${p.id}/download`, { method: "POST", auth: true, body: {} })
+          .then((r) => { p.downloadCount = r.downloadCount; }).catch(() => {});
+        const file = new File([blob], `photo-${p.id}.jpg`, { type: "image/jpeg" });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file] }); // iOS 分享功能表「儲存影像」存相簿
+        } else {
+          const a = window.document.createElement("a");
+          a.href = URL.createObjectURL(blob); a.download = file.name; a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+        }
+      } catch (e) { if (e.name !== "AbortError") alert(e.message); }
+    }
+    // ZIP：store 模式（不壓縮，JPEG 本來就壓過），用暫存圖優先
+    async function downloadZip(list, filename) {
+      const items = list.filter((p) => !p.masked || revealed.has(p.id)).slice(0, 100);
+      if (!items.length) { alert("沒有可下載的照片。"); return; }
+      if (!confirm(`下載 ${items.length} 張照片打包 ZIP？`)) return;
+      try {
+        const files = [];
+        for (const p of items) files.push({ name: `${p.placeName || "photo"}-${p.id.slice(0, 8)}.jpg`, blob: await fetchLargeBlob(p) });
+        const zip = await makeZip(files);
+        const file = new File([zip], filename, { type: "application/zip" });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) await navigator.share({ files: [file] });
+        else {
+          const a = window.document.createElement("a");
+          a.href = URL.createObjectURL(zip); a.download = filename; a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+        }
+        items.forEach((p) => cfApi(`/api/photos/${p.id}/download`, { method: "POST", auth: true, body: {} }).catch(() => {}));
+      } catch (e) { if (e.name !== "AbortError") alert("打包下載失敗：" + e.message); }
+    }
+    async function makeZip(files) {
+      const enc = new TextEncoder(); const chunks = []; const central = []; let offset = 0;
+      const crcTable = makeZip.crc || (makeZip.crc = Array.from({ length: 256 }, (_, n) => {
+        let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0;
+      }));
+      const crc32 = (buf) => { let c = 0xffffffff; for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+      for (const f of files) {
+        const data = new Uint8Array(await f.blob.arrayBuffer());
+        const name = enc.encode(f.name); const crc = crc32(data);
+        const head = new DataView(new ArrayBuffer(30));
+        head.setUint32(0, 0x04034b50, true); head.setUint16(4, 20, true); head.setUint16(6, 0x800, true);
+        head.setUint32(14, crc, true); head.setUint32(18, data.length, true); head.setUint32(22, data.length, true);
+        head.setUint16(26, name.length, true);
+        chunks.push(new Uint8Array(head.buffer), name, data);
+        const cen = new DataView(new ArrayBuffer(46));
+        cen.setUint32(0, 0x02014b50, true); cen.setUint16(4, 20, true); cen.setUint16(6, 20, true);
+        cen.setUint16(8, 0x800, true); cen.setUint32(16, crc, true);
+        cen.setUint32(20, data.length, true); cen.setUint32(24, data.length, true);
+        cen.setUint16(28, name.length, true); cen.setUint32(42, offset, true);
+        central.push(new Uint8Array(cen.buffer), name);
+        offset += 30 + name.length + data.length;
+      }
+      const cenSize = central.reduce((n, c) => n + c.length, 0);
+      const end = new DataView(new ArrayBuffer(22));
+      end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+      end.setUint32(12, cenSize, true); end.setUint32(16, offset, true);
+      return new Blob([...chunks, ...central, new Uint8Array(end.buffer)], { type: "application/zip" });
+    }
+
+    function openLightbox(p) {
+      if (p.masked && !revealed.has(p.id)) {
+        const first = !localStorage.getItem("ageConfirmed:" + activityId);
+        const msg = first
+          ? "本照片經 AI 審核，可能是情色或裸露照片，未滿 18 歲不可觀看。"
+          : "本照片有遮罩，確定要顯示嗎？";
+        if (!confirm(msg + (first ? "\n按確定表示我已滿 18 歲。" : ""))) return;
+        revealed.add(p.id);
+        if (first) {
+          localStorage.setItem("ageConfirmed:" + activityId, "1");
+          cfApi(`/api/photos/${p.id}/age-confirm`, { method: "POST", auth: true, body: {} }).catch(() => {});
+        }
+      }
+      const lb = window.document.createElement("div");
+      lb.className = "ph-lb";
+      const myComment = data.me ? p.comments.find((c) => c.userId === data.me.userId) : null;
+      lb.innerHTML = `
+        <div class="ph-nav"><button class="btn btn-ghost" id="lbClose">✕ 關閉</button>
+        <span>${escHtml(p.placeName || "")}・${escHtml(p.uploaderName || "群友")} 提供</span></div>
+        <img class="main" src="${p.largeUrl}" alt="">
+        <div class="ph-row">
+          <button class="btn ${p.myLike ? "btn-primary" : "btn-ghost"}" id="lbLike">♥ ${p.likeCount}</button>
+          <button class="btn btn-ghost" id="lbDownload">⬇ 下載</button>
+          <button class="btn btn-ghost" id="lbShare">分享這張</button>
+        </div>
+        <p style="font-size:.88rem;">下載 <button class="ph-chip" id="lbDownloads">${p.downloadCount} 次</button>
+          ・評論 ${p.commentCount} 條${p.isPublic ? "・可公開" : "・不公開（僅本活動）"}${p.isCover ? "・封面" : ""}</p>
+        <div id="lbDownloadList"></div>
+        <p style="font-size:.9rem;">照片中：${p.tags.map((t) => escHtml(t.displayName)).join("、") || "尚未標記"}</p>
+        <div class="ph-row">
+          <select class="ph-sel" id="lbTagSel" style="flex:2;">
+            <option value="">＠ 標記群組成員…</option>
+            ${(data.members || []).map((m) => `<option value="${escHtml(m.userId)}" data-name="${escHtml(m.displayName)}">${escHtml(m.displayName)}</option>`).join("")}
+          </select>
+          <button class="btn btn-ghost" id="lbTagBtn">標記</button>
+        </div>
+        <h3>評論（每人限 1 條）</h3>
+        <div>${p.comments.map((c) => `<div class="ph-comment"><b>${escHtml(c.displayName || "群友")}</b>：${escHtml(c.text)}</div>`).join("") || '<p style="color:#bbb;">尚無評論</p>'}</div>
+        <div class="ph-row">
+          <input class="ph-in" id="lbCommentIn" maxlength="200" placeholder="${myComment ? "修改我的評論…" : "寫評論…"}" value="${myComment ? escHtml(myComment.text) : ""}" style="flex:3;">
+          <button class="btn btn-teal" id="lbCommentBtn">${myComment ? "修改" : "送出"}</button>
+        </div>
+        <div class="ph-row">
+          ${data.isManager ? `<button class="btn btn-ghost" id="lbCover">${p.isCover ? "取消封面" : "設為地點封面"}</button>` : ""}
+          ${p.mine || data.isManager ? `<button class="btn btn-ghost" id="lbPublic">${p.isPublic ? "改不公開" : "改可公開"}</button>
+          <button class="btn btn-ghost" id="lbMask">${p.masked ? "解除遮罩" : "上遮罩"}</button>
+          <button class="btn btn-ghost" id="lbDelete" style="color:#ff9a8a;">刪除照片</button>` : ""}
+          <button class="btn btn-ghost" id="lbReport">檢舉</button>
+        </div>`;
+      root.appendChild(lb);
+      fetchLargeBlob(p).catch(() => {}); // 看大圖就先抓到本機暫存
+      const close = () => { lb.remove(); render(); };
+      lb.querySelector("#lbClose").addEventListener("click", close);
+      lb.querySelector("#lbLike").addEventListener("click", async () => {
+        try {
+          const r = await cfApi(`/api/photos/${p.id}/like`, { method: "POST", auth: true, body: {} });
+          p.myLike = r.liked; p.likeCount = r.likeCount;
+          lb.querySelector("#lbLike").textContent = `♥ ${p.likeCount}`;
+        } catch (e) { alert(e.message); }
+      });
+      lb.querySelector("#lbDownload").addEventListener("click", () => downloadOne(p));
+      lb.querySelector("#lbShare").addEventListener("click", () => shareSingle(p));
+      lb.querySelector("#lbDownloads").addEventListener("click", async () => {
+        try {
+          const r = await cfApi(`/api/photos/${p.id}/downloads`, { auth: true });
+          lb.querySelector("#lbDownloadList").innerHTML = r.downloads.map((d) =>
+            `<div class="ph-comment">${escHtml(d.displayName)}・${d.inGroup == null ? "未知" : d.inGroup ? "群組內" : "群組外"}・${escHtml(d.createdAt)}</div>`).join("") || "尚無下載記錄";
+        } catch (e) { alert(e.message); }
+      });
+      lb.querySelector("#lbTagBtn").addEventListener("click", async () => {
+        const sel = lb.querySelector("#lbTagSel");
+        if (!sel.value) { alert("先選要標記的成員（系統已綁定者）。"); return; }
+        try {
+          await cfApi(`/api/photos/${p.id}/tags`, { method: "POST", auth: true,
+            body: { userId: sel.value, displayName: sel.selectedOptions[0].dataset.name } });
+          alert("已標記。"); close(); load();
+        } catch (e) { alert(e.message); }
+      });
+      lb.querySelector("#lbCommentBtn").addEventListener("click", async () => {
+        const text = lb.querySelector("#lbCommentIn").value.trim();
+        if (!text) return;
+        try {
+          await cfApi(`/api/photos/${p.id}/comment`, { method: "POST", auth: true, body: { text } });
+          close(); load();
+        } catch (e) { alert(e.message); }
+      });
+      const patch = async (body) => {
+        try { await cfApi(`/api/photos/${p.id}`, { method: "PATCH", auth: true, body }); close(); load(); }
+        catch (e) { alert(e.message); }
+      };
+      const coverBtn = lb.querySelector("#lbCover");
+      if (coverBtn) coverBtn.addEventListener("click", () => patch({ isCover: !p.isCover }));
+      const pubBtn = lb.querySelector("#lbPublic");
+      if (pubBtn) pubBtn.addEventListener("click", () => patch({ isPublic: !p.isPublic }));
+      const maskBtn = lb.querySelector("#lbMask");
+      if (maskBtn) maskBtn.addEventListener("click", () => patch({ masked: !p.masked }));
+      const delBtn = lb.querySelector("#lbDelete");
+      if (delBtn) delBtn.addEventListener("click", async () => {
+        if (!confirm("確定刪除這張照片？")) return;
+        try { await cfApi(`/api/photos/${p.id}`, { method: "DELETE", auth: true, body: {} }); close(); load(); }
+        catch (e) { alert(e.message); }
+      });
+      lb.querySelector("#lbReport").addEventListener("click", async () => {
+        if (!confirm("檢舉這張照片給管理者？")) return;
+        try {
+          await cfApi(`/api/photos/${p.id}/report`, { method: "POST", auth: true, body: {} });
+          alert("已檢舉，管理者會處理。");
+        } catch (e) { alert(e.message); }
+      });
+    }
+
+    // ---------- 上傳 ----------
+    function placeOptions() {
+      const opts = [{ day: null, name: "未分類" }];
+      const days = activity && activity.days > 0 ? activity.days : 1;
+      for (let d = 1; d <= days; d++) {
+        dayItems(activity, d).forEach((it) => { if (it.name) opts.push({ day: d, name: it.name }); });
+      }
+      return opts;
+    }
+    async function compress(file, maxSide, quality) {
+      const bmp = await createImageBitmap(file);
+      const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+      const canvas = window.document.createElement("canvas");
+      canvas.width = Math.round(bmp.width * scale); canvas.height = Math.round(bmp.height * scale);
+      canvas.getContext("2d").drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      return new Promise((res) => canvas.toBlob(res, "image/jpeg", quality));
+    }
+    async function sha256(blob) {
+      const buf = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+      return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+    async function authHeaders() {
+      const id = await getIdToken();
+      const h = {};
+      if (id.token) h.Authorization = "Bearer " + id.token;
+      else if (id.devUserId) h["X-Dev-User-Id"] = id.devUserId;
+      return h;
+    }
+    function openUpload() {
+      const input = window.document.createElement("input");
+      input.type = "file"; input.accept = "image/*"; input.multiple = true;
+      input.addEventListener("change", async () => {
+        const files = [...input.files].slice(0, 50);
+        if (!files.length) return;
+        const items = [];
+        for (const f of files) {
+          const thumb = await compress(f, 400, 0.7); // 約30K
+          const hash = await sha256(thumb);
+          const dup = (data.photos || []).some((p) => p.hash === hash);
+          items.push({ file: f, thumb, hash, dup, isPublic: false, url: URL.createObjectURL(thumb) });
+        }
+        renderUploadForm(items);
+      });
+      input.click();
+    }
+    function renderUploadForm(items) {
+      const opts = placeOptions();
+      el().innerHTML = `
+        <div class="ph-nav"><button class="btn btn-ghost" id="upBack">‹ 返回照片牆</button></div>
+        <h2>上傳照片（${items.length} 張）</h2>
+        <label style="font-size:.85rem;font-weight:700;">選地點（一批同地點）
+          <select class="ph-sel" id="upPlace">
+            ${opts.map((o, i) => `<option value="${i}">${o.day ? `第 ${o.day} 天・` : ""}${escHtml(o.name)}</option>`).join("")}
+          </select></label>
+        <p style="font-size:.88rem;color:#555;">逐張選公開權限：可公開可能被做成照片牆活動照片卡片、分享到活動群組以外；不公開僅限本活動使用，外部不開放，做照片牆時也不列出可選擇。</p>
+        <div class="ph-row">
+          <button class="btn btn-ghost" id="upAllPrivate">全部不公開</button>
+          <button class="btn btn-ghost" id="upAllPublic">全部可公開</button>
+        </div>
+        <div id="upList">${items.map((it, i) => `
+          <div class="ph-up-row ${it.dup ? "dup" : ""}">
+            <img src="${it.url}" alt="">
+            <div style="flex:1;">${it.dup ? "已上傳過（重複，不可送出）" : `照片 ${i + 1}`}
+              <div>
+                <label><input type="radio" name="pub${i}" value="0" checked ${it.dup ? "disabled" : ""}> 不公開</label>
+                <label style="margin-left:12px;"><input type="radio" name="pub${i}" value="1" ${it.dup ? "disabled" : ""}> 可公開</label>
+              </div>
+            </div>
+          </div>`).join("")}</div>
+        <button class="btn btn-teal btn-block" id="upSubmit">確認並上傳</button>
+        <p id="upMsg" style="font-size:.9rem;"></p>`;
+      document.getElementById("upBack").addEventListener("click", render);
+      const setAll = (v) => items.forEach((it, i) => {
+        if (!it.dup) el().querySelector(`input[name="pub${i}"][value="${v}"]`).checked = true;
+      });
+      document.getElementById("upAllPrivate").addEventListener("click", () => setAll(0));
+      document.getElementById("upAllPublic").addEventListener("click", () => setAll(1));
+      document.getElementById("upSubmit").addEventListener("click", async () => {
+        const place = opts[Number(document.getElementById("upPlace").value)] || opts[0];
+        items.forEach((it, i) => {
+          const sel = el().querySelector(`input[name="pub${i}"]:checked`);
+          it.isPublic = sel && sel.value === "1";
+        });
+        const agreed = confirm(
+          "照片內容宣告\n\n我宣告上傳照片不含情色、裸露或性暗示內容、不含未成年人的不當影像、不含暴力血腥或其他違法內容、不侵害他人權利且已取得入鏡者同意。違規照片管理者可不經通知刪除，法律責任由上傳者自負。\n\n本系統建置於 LINE 平台上，請大家遵守 LINE 的使用規定。\n\n按確定表示我已閱讀並同意以上宣告。");
+        if (!agreed) return;
+        const msg = document.getElementById("upMsg");
+        msg.textContent = "現在還在上傳，你可以先做照片標記人物（上傳後在單張照片標記），完成上傳後會提示你，也可事後再進行標記作業。請勿關閉頁面。";
+        let ok = 0, flagged = 0; const failed = [];
+        for (const it of items.filter((x) => !x.dup)) {
+          try {
+            const large = await compress(it.file, 1600, 0.8); // 約300K
+            const form = new FormData();
+            form.append("thumb", it.thumb, "thumb.jpg");
+            form.append("large", large, "large.jpg");
+            form.append("hash", it.hash);
+            form.append("placeName", place.name);
+            if (place.day) form.append("dayNumber", String(place.day));
+            form.append("isPublic", it.isPublic ? "1" : "0");
+            form.append("displayName", data.me ? data.me.displayName : "");
+            const res = await fetch(`/api/activities/${encodeURIComponent(activityId)}/photos/upload`,
+              { method: "POST", headers: await authHeaders(), body: form });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(json.error || `上傳失敗（${res.status}）`);
+            ok++; if (json.aiFlagged) flagged++;
+            msg.textContent = `上傳中…已完成 ${ok} 張，請勿關閉頁面。`;
+          } catch (e) { failed.push(e.message); }
+        }
+        alert(`上傳完成 ${ok} 張${flagged ? `，其中 ${flagged} 張被 AI 標記已強制上遮罩，點擊後才可見` : ""}${failed.length ? `\n失敗 ${failed.length} 張：${failed[0]}` : ""}`);
+        load();
+      });
+    }
+    function coverUpload() {
+      const input = window.document.createElement("input");
+      input.type = "file"; input.accept = "image/*";
+      input.addEventListener("change", async () => {
+        const f = input.files[0]; if (!f) return;
+        try {
+          const img = await compress(f, 1600, 0.8);
+          const form = new FormData(); form.append("image", img, "cover.jpg");
+          const res = await fetch(`/api/activities/${encodeURIComponent(activityId)}/cover-upload`,
+            { method: "POST", headers: await authHeaders(), body: form });
+          const json = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(json.error || "封面上傳失敗");
+          alert("活動封面已更新。");
+        } catch (e) { alert(e.message); }
+      });
+      input.click();
+    }
+
+    if (!activityId) { el().innerHTML = "缺少活動編號。"; return; }
+    load();
+  },
+};

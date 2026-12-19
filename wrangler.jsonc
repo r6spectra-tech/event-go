@@ -27,6 +27,9 @@
   // LINE_CHANNEL_ACCESS_TOKEN 等），keep_vars 讓部署不覆蓋後台的值。
   "keep_vars": true,
 
+  // 照片牆 R2：啟用 R2（需付款方式）並建立 bucket 後，取消下面註解再部署。
+  // "r2_buckets": [{ "binding": "PHOTOS", "bucket_name": "event-go-photos" }],
+
   "observability": { "enabled": true }
 
   // Secret（在 Cloudflare 後台 Worker → Settings → Variables and Secrets 設定，

@@ -1450,6 +1450,98 @@ async function gradientPng(index) {
   return png;
 }
 
+// ---------- 活動照片牆（R2 binding PHOTOS，未綁定時友善降級）----------
+function photoTableMissing(e){return /no such table: (activity_photos|photo_|anon_|age_confirmations)/.test(String(e&&e.message||e));}
+async function photoQuery(fn){try{return await fn();}catch(e){if(photoTableMissing(e))throw new ApiError(503,"照片功能尚未啟用（資料表未建立，請先執行 import-photos SQL）");throw e;}}
+function requireR2(env){if(!env.PHOTOS)throw new ApiError(503,"照片儲存尚未啟用：請管理者在 Cloudflare 後台啟用 R2、建立 bucket 並綁定 PHOTOS");}
+// AI 審查架構：env.AI + PHOTO_AI_MODEL 有設才跑，否則 skipped；標記只遮罩不自動刪
+async function aiReviewPhoto(env,bytes){
+  if(!env.AI||!env.PHOTO_AI_MODEL)return {status:"skipped",flagged:false};
+  try{const r=await env.AI.run(env.PHOTO_AI_MODEL,{image:[...new Uint8Array(bytes)]});
+    const labels=JSON.stringify(r).toLowerCase();
+    const flagged=/(nsfw|nude|nudity|explicit|porn)/.test(labels);
+    return {status:flagged?"flagged":"passed",flagged};
+  }catch(e){console.log("photo ai review failed",String(e&&e.message||e));return {status:"error",flagged:false};}
+}
+async function canUploadPhoto(env,activityId,user){
+  if(await isManagerUser(env,user.userId))return true;
+  if(await isRegistered(env,activityId,user.userId))return true;
+  const m=await activityMembership(env,activityId,user.userId).catch(()=>null);
+  return Boolean(m&&m.isMember);
+}
+function photoToObj(r,extra={}){
+  return {id:r.id,activityId:r.activity_id,dayNumber:r.day_number==null?null:Number(r.day_number),
+    placeName:s(r.place_name),uploaderId:r.uploader_id,uploaderName:s(r.uploader_name),
+    thumbUrl:`/api/photos/file/${encodeURIComponent(r.id)}/thumb`,
+    largeUrl:`/api/photos/file/${encodeURIComponent(r.id)}/large`,
+    hash:s(r.hash),isPublic:!!r.is_public,isCover:!!r.is_cover,masked:!!r.masked,
+    aiStatus:s(r.ai_status),downloadCount:Number(r.download_count)||0,
+    likeCount:Number(r.like_count)||0,commentCount:Number(r.comment_count)||0,
+    createdAt:formatTaipei(r.created_at),...extra};
+}
+async function getPhotoRow(env,id){return photoQuery(()=>env.DB.prepare("SELECT * FROM activity_photos WHERE id=?").bind(id).first());}
+async function handlePhotoUpload(request,env,ctx,activityId){
+  const user=await authenticate(request,env);
+  requireR2(env);
+  const act=await getActivityRow(env,activityId); if(!act)throw new ApiError(404,"找不到這個活動");
+  if(!(await canUploadPhoto(env,activityId,user)))throw new ApiError(403,"僅管理者、已報名者或綁定群組成員可上傳照片");
+  const form=await request.formData();
+  const thumb=form.get("thumb"),large=form.get("large");
+  if(!thumb||!large||typeof thumb.arrayBuffer!=="function")throw new ApiError(400,"缺少縮圖或大圖");
+  if(thumb.size>300*1024||large.size>2*1024*1024)throw new ApiError(400,"照片檔案過大，請重新選擇");
+  const hash=s(form.get("hash")).slice(0,128);
+  const counts=await photoQuery(()=>env.DB.prepare(
+    "SELECT COUNT(*) AS total,SUM(CASE WHEN uploader_id=? THEN 1 ELSE 0 END) AS mine FROM activity_photos WHERE activity_id=?")
+    .bind(user.userId,activityId).first());
+  if(Number(counts.total)>=1000)throw new ApiError(409,"本活動照片已達 1000 張上限");
+  if(Number(counts.mine)>=100)throw new ApiError(409,"每人每活動最多上傳 100 張");
+  if(hash){
+    const dup=await photoQuery(()=>env.DB.prepare("SELECT id FROM activity_photos WHERE activity_id=? AND hash=?").bind(activityId,hash).first());
+    if(dup)throw new ApiError(409,"這張照片已上傳過",{duplicate:true,photoId:dup.id});
+    const flagged=await photoQuery(()=>env.DB.prepare("SELECT hash FROM photo_flagged_hashes WHERE hash=?").bind(hash).first()).catch(()=>null);
+    if(flagged&&s(form.get("forceFlagged"))!=="1")throw new ApiError(409,"這張照片曾被 AI 標記可能不符合規定",{flaggedHash:true});
+  }
+  const id=crypto.randomUUID();
+  const thumbKey=`photos/${activityId}/${id}-thumb.jpg`,largeKey=`photos/${activityId}/${id}-large.jpg`;
+  const thumbBytes=await thumb.arrayBuffer(),largeBytes=await large.arrayBuffer();
+  const ai=await aiReviewPhoto(env,thumbBytes);
+  await env.PHOTOS.put(thumbKey,thumbBytes,{httpMetadata:{contentType:"image/jpeg"}});
+  await env.PHOTOS.put(largeKey,largeBytes,{httpMetadata:{contentType:"image/jpeg"}});
+  const masked=ai.flagged?1:0;
+  await photoQuery(()=>env.DB.prepare(
+    `INSERT INTO activity_photos (id,activity_id,day_number,place_name,uploader_id,uploader_name,thumb_key,large_key,hash,is_public,is_cover,masked,ai_status,created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?,?)`).bind(id,activityId,
+      form.get("dayNumber")?Number(form.get("dayNumber")):null,s(form.get("placeName")).slice(0,100),
+      user.userId,user.displayName||s(form.get("displayName")).slice(0,50),thumbKey,largeKey,hash,
+      s(form.get("isPublic"))==="1"&&!masked?1:0,masked,ai.status,nowIso()).run());
+  if(ai.flagged&&hash)await env.DB.prepare("INSERT OR IGNORE INTO photo_flagged_hashes (hash,reason,created_at) VALUES (?,?,?)")
+    .bind(hash,"ai_flagged",nowIso()).run().catch(()=>{});
+  if(ai.flagged)notifyTelegram(ctx,env,`📷 照片 AI 標記：活動 ${s(act.title)}，上傳者 ${user.displayName||user.userId}，已強制遮罩，管理者可至 photos 頁下架或不處理。`);
+  const row=await getPhotoRow(env,id);
+  return json({ok:true,photo:photoToObj(row),aiFlagged:ai.flagged});
+}
+async function handleCoverUpload(request,env,activityId){
+  const user=await authenticate(request,env); await requireManager(env,user); requireR2(env);
+  const act=await getActivityRow(env,activityId); if(!act)throw new ApiError(404,"找不到這個活動");
+  const form=await request.formData(); const img=form.get("image");
+  if(!img||typeof img.arrayBuffer!=="function")throw new ApiError(400,"缺少封面圖片");
+  if(img.size>2*1024*1024)throw new ApiError(400,"封面圖片過大");
+  const key=`covers/${activityId}.jpg`;
+  await env.PHOTOS.put(key,await img.arrayBuffer(),{httpMetadata:{contentType:"image/jpeg"}});
+  const url=`/api/photos/cover/${encodeURIComponent(activityId)}?v=${Date.now()}`;
+  await env.DB.prepare("UPDATE activities SET cover_image=? WHERE id=?").bind(url,activityId).run();
+  await purgeActivityCache(request,activityId).catch(()=>{});
+  return json({ok:true,cover:url});
+}
+async function servePhotoFile(env,id,kind){
+  requireR2(env);
+  const row=await getPhotoRow(env,id); if(!row)throw new ApiError(404,"找不到照片");
+  const key=kind==="thumb"?row.thumb_key:row.large_key;
+  const obj=await env.PHOTOS.get(key); if(!obj)throw new ApiError(404,"照片檔案不存在");
+  return new Response(obj.body,{headers:{"content-type":"image/jpeg",
+    "cache-control":row.is_public?"public, max-age=86400":"private, max-age=3600"}});
+}
+
 // ---------- 路由 ----------
 export default {
   async fetch(request, env, ctx) {
@@ -1481,6 +1573,19 @@ export default {
         return handleTelegramWebhook(request, env);
       }
       if (!env.DB) throw new ApiError(503, "D1 尚未綁定（binding DB）");
+      const photoFileMatch = path.match(/^\/api\/photos\/file\/([^/]+)\/(thumb|large)$/);
+      if (method === "GET" && photoFileMatch) return await servePhotoFile(env, decodeURIComponent(photoFileMatch[1]), photoFileMatch[2]);
+      const coverFileMatch = path.match(/^\/api\/photos\/cover\/([^/]+)$/);
+      if (method === "GET" && coverFileMatch) {
+        requireR2(env);
+        const obj = await env.PHOTOS.get(`covers/${decodeURIComponent(coverFileMatch[1])}.jpg`);
+        if (!obj) throw new ApiError(404, "找不到封面圖片");
+        return new Response(obj.body, { headers: { "content-type": "image/jpeg", "cache-control": "public, max-age=86400" } });
+      }
+      const photoUploadMatch = path.match(/^\/api\/activities\/([^/]+)\/photos\/upload$/);
+      if (method === "POST" && photoUploadMatch) return await handlePhotoUpload(request, env, ctx, decodeURIComponent(photoUploadMatch[1]));
+      const coverUploadMatch = path.match(/^\/api\/activities\/([^/]+)\/cover-upload$/);
+      if (method === "POST" && coverUploadMatch) return await handleCoverUpload(request, env, decodeURIComponent(coverUploadMatch[1]));
       const body = ["POST", "PUT", "PATCH", "DELETE"].includes(method)
         ? await request.json().catch(() => ({})) : {};
       const seg = path.split("/").filter(Boolean); // ["api", ...]
@@ -2490,6 +2595,164 @@ export default {
         ]);
         return json({ ok: true, pollId, title: s(poll.title) });
       }
+
+      // ===== 活動照片牆 =====
+      if (method === "GET" && id && seg[3] === "photos" && seg.length === 4) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const viewer = await tryAuthenticate(request, env);
+        let rows = [], tableReady = true;
+        try {
+          rows = (await env.DB.prepare(
+            `SELECT p.*,(SELECT COUNT(*) FROM photo_likes l WHERE l.photo_id=p.id) AS like_count,
+             (SELECT COUNT(*) FROM photo_comments c WHERE c.photo_id=p.id) AS comment_count
+             FROM activity_photos p WHERE p.activity_id=? ORDER BY p.created_at DESC`).bind(id).all()).results;
+        } catch (e) { if (photoTableMissing(e)) tableReady = false; else throw e; }
+        const viewerIsManager = viewer ? await isManagerUser(env, viewer.userId) : false;
+        const visible = rows.filter((r) => r.is_public || viewerIsManager || (viewer && r.uploader_id === viewer.userId) || viewer);
+        // 登入者可看不公開（僅限本活動）；未登入只看可公開
+        const photos = [];
+        for (const r of visible) {
+          let myLike = false, tags = [], comments = [];
+          if (tableReady) {
+            if (viewer) myLike = Boolean(await env.DB.prepare("SELECT 1 AS x FROM photo_likes WHERE photo_id=? AND user_id=?").bind(r.id, viewer.userId).first());
+            tags = (await env.DB.prepare("SELECT user_id,display_name FROM photo_tags WHERE photo_id=?").bind(r.id).all()).results
+              .map((t) => ({ userId: t.user_id, displayName: s(t.display_name) }));
+            comments = (await env.DB.prepare("SELECT user_id,display_name,text,created_at FROM photo_comments WHERE photo_id=? ORDER BY created_at").bind(r.id).all()).results
+              .map((c) => ({ userId: c.user_id, displayName: s(c.display_name), text: s(c.text), createdAt: formatTaipei(c.created_at) }));
+          }
+          photos.push(photoToObj(r, { myLike, tags, comments, mine: Boolean(viewer && r.uploader_id === viewer.userId) }));
+        }
+        let members = [];
+        if (viewer && tableReady) {
+          const seen = new Map();
+          const add = (uid, name) => { if (uid && !seen.has(uid)) seen.set(uid, s(name) || uid.slice(-6)); };
+          try {
+            for (const m of (await env.DB.prepare("SELECT user_id,display_name FROM activity_members WHERE activity_id=?").bind(id).all()).results) add(m.user_id, m.display_name);
+          } catch {}
+          try {
+            for (const m of (await env.DB.prepare("SELECT user_id,display_name FROM registrations WHERE activity_id=?").bind(id).all()).results) add(m.user_id, m.display_name);
+          } catch {}
+          members = [...seen].map(([userId, displayName]) => ({ userId, displayName }));
+        }
+        const covers = {};
+        for (const p of photos) {
+          const k = p.placeName || "未分類";
+          if (!covers[k]) covers[k] = { placeName: k, dayNumber: p.dayNumber, count: 0, cover: null };
+          covers[k].count++;
+          if (p.isCover && !covers[k].cover) covers[k].cover = p;
+        }
+        for (const c of Object.values(covers)) if (!c.cover) c.cover = photos.find((p) => (p.placeName || "未分類") === c.placeName && p.isPublic && !p.masked) || null;
+        return json({ ok: true, r2Bound: Boolean(env.PHOTOS), tableReady, isManager: viewerIsManager,
+          me: viewer ? { userId: viewer.userId, displayName: viewer.displayName } : null,
+          canUpload: viewer ? await canUploadPhoto(env, id, viewer).catch(() => false) : false,
+          photos, covers: Object.values(covers), members });
+      }
+      if (seg[1] === "photos" && seg[2] && seg[2] !== "file" && seg[2] !== "cover") {
+        const photoId = decodeURIComponent(seg[2]);
+        const row = await getPhotoRow(env, photoId);
+        if (!row) throw new ApiError(404, "找不到照片");
+        if (method === "GET" && seg[3] === "downloads") {
+          const user = await authenticate(request, env);
+          if (row.uploader_id !== user.userId && !(await isManagerUser(env, user.userId)))
+            throw new ApiError(403, "僅提供者或管理者可看下載名單");
+          const list = (await photoQuery(() => env.DB.prepare(
+            "SELECT display_name,in_group,created_at FROM photo_downloads WHERE photo_id=? ORDER BY created_at DESC LIMIT 200").bind(photoId).all())).results;
+          return json({ ok: true, downloads: list.map((d) => ({ displayName: s(d.display_name) || "訪客",
+            inGroup: d.in_group == null ? null : Boolean(d.in_group), createdAt: formatTaipei(d.created_at) })) });
+        }
+        if (method === "POST" && seg[3] === "download") {
+          const viewer = await tryAuthenticate(request, env);
+          let inGroup = null;
+          if (viewer) {
+            const m = await activityMembership(env, row.activity_id, viewer.userId).catch(() => null);
+            inGroup = m ? Boolean(m.isMember) : null;
+          }
+          await photoQuery(() => env.DB.prepare(
+            "INSERT INTO photo_downloads (photo_id,user_id,display_name,in_group,created_at) VALUES (?,?,?,?,?)")
+            .bind(photoId, viewer ? viewer.userId : "", viewer ? viewer.displayName : "", inGroup == null ? null : (inGroup ? 1 : 0), nowIso()).run());
+          await env.DB.prepare("UPDATE activity_photos SET download_count=download_count+1 WHERE id=?").bind(photoId).run();
+          const fresh = await getPhotoRow(env, photoId);
+          return json({ ok: true, downloadCount: Number(fresh.download_count) || 0 });
+        }
+        const user = await authenticate(request, env);
+        const isOwner = row.uploader_id === user.userId;
+        const mgr = await isManagerUser(env, user.userId);
+        if (method === "PATCH" && seg.length === 3) {
+          if (!isOwner && !mgr) throw new ApiError(403, "僅提供者或管理者可修改");
+          if (body.isCover !== undefined && !mgr) throw new ApiError(403, "封面照片由管理者指定");
+          const sets = [], binds = [];
+          if (body.isPublic !== undefined) { sets.push("is_public=?"); binds.push(body.isPublic && !row.masked ? 1 : 0); }
+          if (body.isCover !== undefined) { sets.push("is_cover=?"); binds.push(body.isCover ? 1 : 0); }
+          if (body.masked !== undefined) { sets.push("masked=?"); binds.push(body.masked ? 1 : 0); if (body.masked) { sets.push("is_public=0"); } }
+          if (body.placeName !== undefined) { sets.push("place_name=?"); binds.push(s(body.placeName).slice(0, 100)); }
+          if (body.dayNumber !== undefined) { sets.push("day_number=?"); binds.push(body.dayNumber ? Number(body.dayNumber) : null); }
+          if (!sets.length) throw new ApiError(400, "沒有要修改的欄位");
+          await photoQuery(() => env.DB.prepare(`UPDATE activity_photos SET ${sets.join(",")} WHERE id=?`).bind(...binds, photoId).run());
+          return json({ ok: true, photo: photoToObj(await getPhotoRow(env, photoId)) });
+        }
+        if (method === "DELETE" && seg.length === 3) {
+          if (!isOwner && !mgr) throw new ApiError(403, "僅提供者或管理者可刪除");
+          if (env.PHOTOS) { await env.PHOTOS.delete(row.thumb_key).catch(() => {}); await env.PHOTOS.delete(row.large_key).catch(() => {}); }
+          await env.DB.batch([
+            env.DB.prepare("DELETE FROM photo_likes WHERE photo_id=?").bind(photoId),
+            env.DB.prepare("DELETE FROM photo_comments WHERE photo_id=?").bind(photoId),
+            env.DB.prepare("DELETE FROM photo_tags WHERE photo_id=?").bind(photoId),
+            env.DB.prepare("DELETE FROM photo_downloads WHERE photo_id=?").bind(photoId),
+            env.DB.prepare("DELETE FROM activity_photos WHERE id=?").bind(photoId),
+          ]);
+          return json({ ok: true });
+        }
+        if (method === "POST" && seg[3] === "like") {
+          const mine = await photoQuery(() => env.DB.prepare("SELECT 1 AS x FROM photo_likes WHERE photo_id=? AND user_id=?").bind(photoId, user.userId).first());
+          if (mine) await env.DB.prepare("DELETE FROM photo_likes WHERE photo_id=? AND user_id=?").bind(photoId, user.userId).run();
+          else await env.DB.prepare("INSERT INTO photo_likes (photo_id,user_id,display_name,created_at) VALUES (?,?,?,?)")
+            .bind(photoId, user.userId, user.displayName || "", nowIso()).run();
+          const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM photo_likes WHERE photo_id=?").bind(photoId).first();
+          return json({ ok: true, liked: !mine, likeCount: Number(c.n) || 0 });
+        }
+        if (method === "POST" && seg[3] === "comment") {
+          const text = s(body.text).trim().slice(0, 200);
+          if (!text) throw new ApiError(400, "請輸入評論");
+          await photoQuery(() => env.DB.prepare(
+            `INSERT INTO photo_comments (photo_id,user_id,display_name,text,created_at) VALUES (?,?,?,?,?)
+             ON CONFLICT(photo_id,user_id) DO UPDATE SET text=excluded.text,display_name=excluded.display_name`)
+            .bind(photoId, user.userId, user.displayName || "", text, nowIso()).run());
+          return json({ ok: true });
+        }
+        if (method === "DELETE" && seg[3] === "comment") {
+          await photoQuery(() => env.DB.prepare("DELETE FROM photo_comments WHERE photo_id=? AND user_id=?").bind(photoId, user.userId).run());
+          return json({ ok: true });
+        }
+        if (method === "POST" && seg[3] === "tags") {
+          const targetId = s(body.userId), targetName = s(body.displayName).slice(0, 50);
+          if (!targetId) throw new ApiError(400, "缺少標記對象");
+          await photoQuery(() => env.DB.prepare(
+            "INSERT OR IGNORE INTO photo_tags (photo_id,user_id,display_name,tagged_by,created_at) VALUES (?,?,?,?,?)")
+            .bind(photoId, targetId, targetName, user.userId, nowIso()).run());
+          return json({ ok: true });
+        }
+        if (method === "DELETE" && seg[3] === "tags") {
+          const targetId = s(body.userId || url.searchParams.get("userId"));
+          if (targetId !== user.userId && !isOwner && !mgr) throw new ApiError(403, "僅被標記者、提供者或管理者可移除標記");
+          await photoQuery(() => env.DB.prepare("DELETE FROM photo_tags WHERE photo_id=? AND user_id=?").bind(photoId, targetId).run());
+          return json({ ok: true });
+        }
+        if (method === "POST" && seg[3] === "report") {
+          await photoQuery(() => env.DB.prepare(
+            "INSERT INTO photo_reports (photo_id,user_id,display_name,reason,created_at) VALUES (?,?,?,?,?)")
+            .bind(photoId, user.userId, user.displayName || "", s(body.reason).slice(0, 200), nowIso()).run());
+          notifyTelegram(ctx, env, `🚩 照片檢舉：活動 ${row.activity_id}，檢舉人 ${user.displayName || user.userId}，請至 photos 頁處理（遮罩或刪除）。`);
+          return json({ ok: true });
+        }
+        if (method === "POST" && seg[3] === "age-confirm") {
+          await photoQuery(() => env.DB.prepare(
+            "INSERT OR IGNORE INTO age_confirmations (user_id,activity_id,confirmed_at) VALUES (?,?,?)")
+            .bind(user.userId, row.activity_id, nowIso()).run());
+          return json({ ok: true });
+        }
+      }
+
 
       // ===== 管理者 =====
       await requireManager(env, user);

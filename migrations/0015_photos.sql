@@ -1,0 +1,15 @@
+CREATE TABLE IF NOT EXISTS activity_photos (id TEXT PRIMARY KEY, activity_id TEXT NOT NULL, day_number INTEGER, place_name TEXT DEFAULT '', uploader_id TEXT NOT NULL, uploader_name TEXT DEFAULT '', thumb_key TEXT NOT NULL, large_key TEXT NOT NULL, hash TEXT DEFAULT '', is_public INTEGER DEFAULT 0, is_cover INTEGER DEFAULT 0, masked INTEGER DEFAULT 0, ai_status TEXT DEFAULT 'skipped', download_count INTEGER DEFAULT 0, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_photos_activity ON activity_photos(activity_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_photos_hash ON activity_photos(activity_id, hash) WHERE hash<>'';
+CREATE TABLE IF NOT EXISTS photo_likes (photo_id TEXT NOT NULL, user_id TEXT NOT NULL, display_name TEXT DEFAULT '', created_at TEXT NOT NULL, PRIMARY KEY(photo_id,user_id));
+CREATE TABLE IF NOT EXISTS photo_comments (photo_id TEXT NOT NULL, user_id TEXT NOT NULL, display_name TEXT DEFAULT '', text TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(photo_id,user_id));
+CREATE TABLE IF NOT EXISTS photo_tags (photo_id TEXT NOT NULL, user_id TEXT NOT NULL, display_name TEXT DEFAULT '', tagged_by TEXT DEFAULT '', created_at TEXT NOT NULL, PRIMARY KEY(photo_id,user_id));
+CREATE TABLE IF NOT EXISTS photo_downloads (id INTEGER PRIMARY KEY AUTOINCREMENT, photo_id TEXT NOT NULL, user_id TEXT DEFAULT '', display_name TEXT DEFAULT '', in_group INTEGER, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS photo_flagged_hashes (hash TEXT PRIMARY KEY, reason TEXT DEFAULT '', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS photo_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, photo_id TEXT NOT NULL, user_id TEXT DEFAULT '', display_name TEXT DEFAULT '', reason TEXT DEFAULT '', status TEXT DEFAULT 'open', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS anon_wall_settings (activity_id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 0, theme TEXT DEFAULT 'animal', updated_at TEXT);
+CREATE TABLE IF NOT EXISTS anon_posts (id TEXT PRIMARY KEY, activity_id TEXT NOT NULL, user_id TEXT NOT NULL, anon_name TEXT DEFAULT '', caption TEXT DEFAULT '', thumb_key TEXT DEFAULT '', large_key TEXT DEFAULT '', ai_status TEXT DEFAULT 'skipped', expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS anon_likes (post_id TEXT NOT NULL, user_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(post_id,user_id));
+CREATE TABLE IF NOT EXISTS anon_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, post_id TEXT NOT NULL, user_id TEXT NOT NULL, anon_name TEXT DEFAULT '', text TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS anon_names (activity_id TEXT NOT NULL, user_id TEXT NOT NULL, day_key TEXT NOT NULL, anon_name TEXT NOT NULL, PRIMARY KEY(activity_id,user_id,day_key));
+CREATE TABLE IF NOT EXISTS age_confirmations (user_id TEXT NOT NULL, activity_id TEXT NOT NULL, confirmed_at TEXT NOT NULL, PRIMARY KEY(user_id,activity_id));

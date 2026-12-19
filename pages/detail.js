@@ -150,6 +150,8 @@ window.PAGES["detail"] = {
 
         <div id="pollSection"></div>
 
+        <div id="photoSection"></div>
+
         <div class="footer-card">
           <div class="organizer-row">
             <div class="organizer-avatar"></div>
@@ -176,8 +178,38 @@ window.PAGES["detail"] = {
         btn.addEventListener("click", ()=> goPage("day", { id: a.id, day: btn.dataset.openDay })));
       document.getElementById("openRsvpBtn").addEventListener("click", ()=> openRsvpModal(a));
       loadPolls(a);
+      loadPhotos(a);
     }
 
+
+
+    // 活動照片：detail 只放管理者勾選的各地點封面，完整牆在 ?page=photos
+    async function loadPhotos(a){
+      const section = document.getElementById("photoSection");
+      if(!section) return;
+      let data;
+      try{ data = await cfApi(`/api/activities/${encodeURIComponent(a.id)}/photos`, { auth: true }); }
+      catch(e){ section.innerHTML = ""; return; }
+      const covers = (data.covers || []).filter(c => c.cover);
+      section.innerHTML = `<span class="section-label">活動照片（${(data.photos||[]).length}）</span>`
+        + (!data.tableReady || !data.r2Bound
+            ? `<p class="join-note">照片功能尚未啟用${!data.r2Bound ? "（R2 未綁定）" : ""}。</p>` : "")
+        + (covers.length ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">`
+            + covers.map(c => `<div data-photo-place="${escHtml(c.placeName)}" style="cursor:pointer;">
+                <img src="${c.cover.thumbUrl}" alt="" style="width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:12px;display:block;">
+                <div style="font-size:.88rem;margin-top:4px;"><b>${escHtml(c.placeName)}</b>・${c.count} 張</div></div>`).join("")
+            + `</div>` : "")
+        + `<div style="display:flex;gap:10px;margin-top:10px;">
+             <button type="button" class="btn btn-teal" id="photoWallBtn" style="flex:1;">查看全部照片 ›</button>
+             ${data.canUpload && data.r2Bound && data.tableReady ? '<button type="button" class="btn btn-ghost" id="photoUploadBtn" style="flex:1;">＋ 上傳照片</button>' : ""}
+           </div>`;
+      section.querySelectorAll("[data-photo-place]").forEach(elm =>
+        elm.addEventListener("click", () => goPage("photos", { id: a.id, place: elm.dataset.photoPlace })));
+      const wallBtn = document.getElementById("photoWallBtn");
+      if(wallBtn) wallBtn.addEventListener("click", () => goPage("photos", { id: a.id }));
+      const upBtn = document.getElementById("photoUploadBtn");
+      if(upBtn) upBtn.addEventListener("click", () => goPage("photos", { id: a.id }));
+    }
 
     // 調查摘要卡：首屏後非同步載入，不擋 detail 內容；沒有調查或功能未啟用（503）就不顯示區塊
     async function loadPolls(a){
