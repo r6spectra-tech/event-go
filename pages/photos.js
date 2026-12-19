@@ -1,5 +1,5 @@
 /* 頁面：photos（活動照片牆）?page=photos&id=<activityId>[&place=][&uploader=][&photo=]
-   上傳：挑照片→選地點→逐張公開/不公開→宣告→背景壓縮上傳（30K縮圖+300K大圖，canvas手機端）。
+   上傳：挑照片→選地點→逐張公開/不公開→一頁式宣告→上傳中標記人物（30K縮圖+300K大圖，canvas手機端）。
    R2 未綁定 / SQL 未跑時顯示友善提示，不擋其他功能。 */
 window.PAGES = window.PAGES || {};
 window.PAGES["photos"] = {
@@ -39,6 +39,16 @@ window.PAGES["photos"] = {
     ".ph-up-row img{width:56px;height:56px;object-fit:cover;border-radius:8px}",
     ".ph-up-row.dup{opacity:.45}",
     "select.ph-sel,input.ph-in{padding:9px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff;color:#17233D;color-scheme:light;width:100%;box-sizing:border-box}",
+    ".ph-step{font-size:.82rem;color:#2F7A72;font-weight:700;letter-spacing:.04em;margin:2px 0 8px}",
+    ".ph-decl{background:#fff;color:#17233D;border:1.5px solid #17233D;border-radius:16px;padding:18px;margin:12px 0;line-height:1.75}",
+    ".ph-decl h3{margin:0 0 10px;font-size:1.15rem}",
+    ".ph-decl ul{margin:8px 0;padding-left:22px}",
+    ".ph-decl .line-rule{background:#e7f3f1;border-radius:10px;padding:10px 12px;font-weight:700}",
+    ".ph-agree{display:flex;gap:10px;align-items:flex-start;background:#fff;border:1.5px solid #ccc;border-radius:12px;padding:14px;margin:12px 0;font-weight:700;cursor:pointer}",
+    ".ph-agree input{width:22px;height:22px;flex:none;margin-top:1px}",
+    ".ph-tag-chip{display:inline-block;background:#e7f3f1;color:#17233D;border-radius:999px;padding:2px 10px;margin:2px 4px 2px 0;font-size:.82rem}",
+    ".ph-tag-chip.pending{background:#fff7e0}",
+    ".ph-up-status{font-size:.82rem;color:#2F7A72;font-weight:700}",
   ].join(""),
   html: '<div class="ph-wrap" id="phRoot">載入活動照片中…</div>',
   mount: function (root, document) {
@@ -536,14 +546,16 @@ window.PAGES["photos"] = {
       });
       input.click();
     }
-    function renderUploadForm(items) {
+    function renderUploadForm(items, placeIdx) {
       const opts = placeOptions();
+      const selIdx = Math.min(Math.max(placeIdx || 0, 0), opts.length - 1);
       el().innerHTML = `
         <div class="ph-nav"><button class="btn btn-ghost" id="upBack">‹ 返回照片牆</button></div>
+        <p class="ph-step">上傳步驟 1 / 3・選地點與公開權限</p>
         <h2>上傳照片（${items.length} 張）</h2>
         <label style="font-size:.85rem;font-weight:700;">選地點（一批同地點）
           <select class="ph-sel" id="upPlace">
-            ${opts.map((o, i) => `<option value="${i}">${o.day ? `第 ${o.day} 天・` : ""}${escHtml(o.name)}</option>`).join("")}
+            ${opts.map((o, i) => `<option value="${i}" ${i === selIdx ? "selected" : ""}>${o.day ? `第 ${o.day} 天・` : ""}${escHtml(o.name)}</option>`).join("")}
           </select></label>
         <p style="font-size:.88rem;color:#555;">逐張選公開權限：可公開可能被做成照片牆活動照片卡片、分享到活動群組以外；不公開僅限本活動使用，外部不開放，做照片牆時也不列出可選擇。</p>
         <div class="ph-row">
@@ -555,33 +567,143 @@ window.PAGES["photos"] = {
             <img src="${it.url}" alt="">
             <div style="flex:1;">${it.dup ? "已上傳過（重複，不可送出）" : `照片 ${i + 1}`}
               <div>
-                <label><input type="radio" name="pub${i}" value="0" checked ${it.dup ? "disabled" : ""}> 不公開</label>
-                <label style="margin-left:12px;"><input type="radio" name="pub${i}" value="1" ${it.dup ? "disabled" : ""}> 可公開</label>
+                <label><input type="radio" name="pub${i}" value="0" ${it.isPublic ? "" : "checked"} ${it.dup ? "disabled" : ""}> 不公開</label>
+                <label style="margin-left:12px;"><input type="radio" name="pub${i}" value="1" ${it.isPublic ? "checked" : ""} ${it.dup ? "disabled" : ""}> 可公開</label>
               </div>
             </div>
           </div>`).join("")}</div>
-        <button class="btn btn-teal btn-block" id="upSubmit">確認並上傳</button>
+        <button class="btn btn-teal btn-block" id="upNext">下一步：照片內容宣告</button>
         <p id="upMsg" style="font-size:.9rem;"></p>`;
+      window.scrollTo(0, 0);
       document.getElementById("upBack").addEventListener("click", render);
       const setAll = (v) => items.forEach((it, i) => {
         if (!it.dup) el().querySelector(`input[name="pub${i}"][value="${v}"]`).checked = true;
       });
       document.getElementById("upAllPrivate").addEventListener("click", () => setAll(0));
       document.getElementById("upAllPublic").addEventListener("click", () => setAll(1));
-      document.getElementById("upSubmit").addEventListener("click", async () => {
-        const place = opts[Number(document.getElementById("upPlace").value)] || opts[0];
+      document.getElementById("upNext").addEventListener("click", () => {
+        const idx = Number(document.getElementById("upPlace").value) || 0;
         items.forEach((it, i) => {
           const sel = el().querySelector(`input[name="pub${i}"]:checked`);
-          it.isPublic = sel && sel.value === "1";
+          it.isPublic = !!(sel && sel.value === "1");
         });
-        const agreed = confirm(
-          "照片內容宣告\n\n我宣告上傳照片不含情色、裸露或性暗示內容、不含未成年人的不當影像、不含暴力血腥或其他違法內容、不侵害他人權利且已取得入鏡者同意。違規照片管理者可不經通知刪除，法律責任由上傳者自負。\n\n本系統建置於 LINE 平台上，請大家遵守 LINE 的使用規定。\n\n按確定表示我已閱讀並同意以上宣告。");
-        if (!agreed) return;
+        if (!items.some((it) => !it.dup)) {
+          document.getElementById("upMsg").textContent = "這批照片都已上傳過，沒有可上傳的照片。";
+          return;
+        }
+        renderDeclaration(items, opts[idx] || opts[0], idx);
+      });
+    }
+    /* 一頁式免責聲明：整頁呈現（非彈窗），勾選同意後才開始上傳。 */
+    function renderDeclaration(items, place, placeIdx) {
+      const sendable = items.filter((it) => !it.dup);
+      const pubN = sendable.filter((it) => it.isPublic).length;
+      el().innerHTML = `
+        <div class="ph-nav"><button class="btn btn-ghost" id="declBack">‹ 回上一步</button></div>
+        <p class="ph-step">上傳步驟 2 / 3・照片內容宣告</p>
+        <h2>照片內容宣告</h2>
+        <p style="color:#555;">地點：${place.day ? `第 ${place.day} 天・` : ""}${escHtml(place.name)}・共 ${sendable.length} 張（可公開 ${pubN} 張／不公開 ${sendable.length - pubN} 張）${items.length > sendable.length ? `・重複略過 ${items.length - sendable.length} 張` : ""}</p>
+        <div class="ph-decl">
+          <h3>我宣告本次上傳的照片：</h3>
+          <ul>
+            <li>不含情色、裸露或性暗示內容；</li>
+            <li>不含未成年人的不當影像；</li>
+            <li>不含暴力血腥或其他違法內容；</li>
+            <li>不侵害他人權利，且已取得入鏡者同意。</li>
+          </ul>
+          <p>違規照片管理者可不經通知刪除，法律責任由上傳者自負。</p>
+          <p class="line-rule">本系統建置於 LINE 平台上，請大家遵守 LINE 的使用規定。</p>
+          <p style="margin-bottom:0;">同意後開始上傳；上傳進行中可先標記照片中的人物，也可事後再進行標記作業。</p>
+        </div>
+        <label class="ph-agree"><input type="checkbox" id="declAgree">
+          <span>我已閱讀並同意以上宣告</span></label>
+        <button class="btn btn-teal btn-block" id="declSubmit" disabled style="opacity:.45;">同意並開始上傳</button>`;
+      window.scrollTo(0, 0);
+      document.getElementById("declBack").addEventListener("click", () => renderUploadForm(items, placeIdx));
+      const agree = document.getElementById("declAgree");
+      const submit = document.getElementById("declSubmit");
+      agree.addEventListener("change", () => {
+        submit.disabled = !agree.checked;
+        submit.style.opacity = agree.checked ? "1" : ".45";
+      });
+      submit.addEventListener("click", () => {
+        if (!agree.checked) return;
+        startUploadWithTagging(items, place);
+      });
+    }
+    /* 上傳中標記人物：每張照片有標記欄位；照片還沒上傳完先排隊，
+       拿到 photoId 後自動套用；已上傳完成則立即標記。 */
+    function startUploadWithTagging(items, place) {
+      const members = data.members || [];
+      items.forEach((it) => {
+        it.photoId = null; it.pendingTags = it.pendingTags || []; it.appliedTags = it.appliedTags || [];
+      });
+      el().innerHTML = `
+        <p class="ph-step">上傳步驟 3 / 3・上傳中標記人物</p>
+        <h2 id="upTitle">上傳中…</h2>
+        <p id="upMsg" style="font-size:.92rem;">現在還在上傳，你可以先做照片標記人物，完成上傳後會提示你，也可事後再進行標記作業。請勿關閉頁面。</p>
+        <div id="upTagList">${items.map((it, i) => `
+          <div class="ph-up-row ${it.dup ? "dup" : ""}" style="align-items:flex-start;">
+            <img src="${it.url}" alt="">
+            <div style="flex:1;min-width:0;">
+              <div>照片 ${i + 1}・${it.isPublic ? "可公開" : "不公開"}
+                <span class="ph-up-status" id="upStatus${i}">${it.dup ? "已上傳過，略過" : "等待上傳"}</span></div>
+              ${it.dup ? "" : `
+              <div class="ph-row" style="margin:6px 0;">
+                <select class="ph-sel" id="upTagSel${i}" style="flex:2;" ${members.length ? "" : "disabled"}>
+                  <option value="">＠ 標記照片中的人物…</option>
+                  ${members.map((m) => `<option value="${escHtml(m.userId)}" data-name="${escHtml(m.displayName)}">${escHtml(m.displayName)}</option>`).join("")}
+                </select>
+                <button class="btn btn-ghost" id="upTagBtn${i}" ${members.length ? "" : "disabled"}>標記</button>
+              </div>
+              ${members.length ? "" : '<p style="font-size:.82rem;color:#888;margin:4px 0;">尚無已綁定成員可標記，可事後再標記。</p>'}
+              <div id="upTags${i}"></div>
+              <p id="upTagMsg${i}" style="font-size:.82rem;color:#b33;margin:2px 0;"></p>`}
+            </div>
+          </div>`).join("")}</div>
+        <button class="btn btn-teal btn-block" id="upDone" disabled style="opacity:.45;">上傳中，請稍候…</button>`;
+      window.scrollTo(0, 0);
+      const renderTags = (it, i) => {
+        const box = document.getElementById("upTags" + i);
+        if (!box) return;
+        box.innerHTML =
+          it.appliedTags.map((t) => `<span class="ph-tag-chip">＠${escHtml(t.displayName)}</span>`).join("") +
+          it.pendingTags.map((t) => `<span class="ph-tag-chip pending">＠${escHtml(t.displayName)}（待套用）</span>`).join("");
+      };
+      const applyTag = async (it, i, tag) => {
+        await cfApi(`/api/photos/${it.photoId}/tags`, { method: "POST", auth: true,
+          body: { userId: tag.userId, displayName: tag.displayName } });
+        it.appliedTags.push(tag);
+      };
+      items.forEach((it, i) => {
+        if (it.dup) return;
+        renderTags(it, i);
+        document.getElementById("upTagBtn" + i).addEventListener("click", async () => {
+          const sel = document.getElementById("upTagSel" + i);
+          const msgEl = document.getElementById("upTagMsg" + i);
+          if (!sel.value) { msgEl.textContent = "先選要標記的成員（系統已綁定者）。"; return; }
+          const tag = { userId: sel.value, displayName: sel.selectedOptions[0].dataset.name };
+          if (it.appliedTags.some((t) => t.userId === tag.userId) ||
+              it.pendingTags.some((t) => t.userId === tag.userId)) {
+            msgEl.textContent = "這位成員已標記在這張照片。"; return;
+          }
+          msgEl.textContent = "";
+          sel.value = "";
+          if (!it.photoId) { // 還在上傳：先排隊，完成後自動套用
+            it.pendingTags.push(tag); renderTags(it, i); return;
+          }
+          try { await applyTag(it, i, tag); renderTags(it, i); }
+          catch (e) { msgEl.textContent = "標記失敗：" + e.message; }
+        });
+      });
+      (async () => {
         const msg = document.getElementById("upMsg");
-        msg.textContent = "現在還在上傳，你可以先做照片標記人物（上傳後在單張照片標記），完成上傳後會提示你，也可事後再進行標記作業。請勿關閉頁面。";
         let ok = 0, flagged = 0; const failed = [];
-        for (const it of items.filter((x) => !x.dup)) {
+        const queue = items.map((it, i) => ({ it, i })).filter((x) => !x.it.dup);
+        for (const { it, i } of queue) {
+          const status = document.getElementById("upStatus" + i);
           try {
+            status.textContent = "壓縮上傳中…";
             const large = await compress(it.file, 1600, 0.8); // 約300K
             const form = new FormData();
             form.append("thumb", it.thumb, "thumb.jpg");
@@ -596,12 +718,34 @@ window.PAGES["photos"] = {
             const json = await res.json().catch(() => ({}));
             if (!res.ok) throw new Error(json.error || `上傳失敗（${res.status}）`);
             ok++; if (json.aiFlagged) flagged++;
-            msg.textContent = `上傳中…已完成 ${ok} 張，請勿關閉頁面。`;
-          } catch (e) { failed.push(e.message); }
+            it.photoId = json.photo && json.photo.id;
+            status.textContent = json.aiFlagged ? "已上傳（AI 標記，強制遮罩）" : "已上傳 ✓";
+            // 套用上傳中先選好的標記
+            if (it.photoId && it.pendingTags.length) {
+              const pending = it.pendingTags.splice(0);
+              for (const tag of pending) {
+                try { await applyTag(it, i, tag); }
+                catch (e) {
+                  document.getElementById("upTagMsg" + i).textContent = "標記套用失敗，可事後在單張照片再標記：" + e.message;
+                }
+              }
+              renderTags(it, i);
+            }
+            msg.textContent = `上傳中…已完成 ${ok} / ${queue.length} 張，你可以繼續標記人物，請勿關閉頁面。`;
+          } catch (e) {
+            failed.push(e.message);
+            status.textContent = "上傳失敗";
+            if (it.pendingTags.length) {
+              document.getElementById("upTagMsg" + i).textContent = "照片上傳失敗，標記未套用；可事後重新上傳再標記。";
+            }
+          }
         }
-        alert(`上傳完成 ${ok} 張${flagged ? `，其中 ${flagged} 張被 AI 標記已強制上遮罩，點擊後才可見` : ""}${failed.length ? `\n失敗 ${failed.length} 張：${failed[0]}` : ""}`);
-        load();
-      });
+        document.getElementById("upTitle").textContent = "上傳完成";
+        msg.textContent = `上傳完成 ${ok} 張${flagged ? `，其中 ${flagged} 張被 AI 標記已強制上遮罩，點擊後才可見` : ""}${failed.length ? `；失敗 ${failed.length} 張：${failed[0]}` : ""}。還可以繼續在上方標記人物，標記完再回照片牆。`;
+        const done = document.getElementById("upDone");
+        done.disabled = false; done.style.opacity = "1"; done.textContent = "完成，回照片牆";
+        done.addEventListener("click", load);
+      })();
     }
     function coverUpload() {
       const input = window.document.createElement("input");
