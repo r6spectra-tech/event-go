@@ -31,7 +31,10 @@
   // 否則 wrangler deploy 會把後台手動綁的 PHOTOS 覆蓋掉（v89 誤報根因）。
   "r2_buckets": [{ "binding": "PHOTOS", "bucket_name": "event-go-photos" }],
 
-  "observability": { "enabled": true }
+  "observability": { "enabled": true },
+
+  // TG 相簿佇列：每分鐘檢查，滿 10 張或最舊等滿 2 分鐘送出
+  "triggers": { "crons": ["* * * * *"] }
 
   // Secret（在 Cloudflare 後台 Worker → Settings → Variables and Secrets 設定，
   // runtime 變數、不是 build 變數，不要寫進 repo）：

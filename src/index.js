@@ -320,6 +320,33 @@ async function handleTelegramWebhook(request, env) {
   const update = await request.json().catch(() => ({}));
   const msg = update.message || {};
   const chat = msg.chat || {};
+  const topicCmd = s(msg.text).trim().match(/^\/(?:綁定主題|bindtopic)(?:@\w+)?$/);
+  const unbindCmd = s(msg.text).trim().match(/^\/(?:解除綁定主題|unbindtopic)(?:@\w+)?$/);
+  if ((topicCmd || unbindCmd) && chat.id !== undefined && env.DB) {
+    const reply = async (text) => fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chat.id, message_thread_id: msg.message_thread_id || undefined, text }),
+      signal: AbortSignal.timeout(5000) }).catch(() => {});
+    try {
+      if (unbindCmd) {
+        await env.DB.prepare("DELETE FROM tg_topic_binding WHERE id=1").run();
+        await reply("已解除主題綁定，LINE 群組照片改回逐張傳給管理者。");
+      } else if (!["group","supergroup"].includes(s(chat.type))) {
+        await reply("請在 Telegram 群組的目標主題裡傳 /綁定主題。");
+      } else {
+        await env.DB.prepare(`INSERT INTO tg_topic_binding (id,chat_id,thread_id,chat_title,bound_at)
+          VALUES (1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET chat_id=excluded.chat_id,
+          thread_id=excluded.thread_id,chat_title=excluded.chat_title,bound_at=excluded.bound_at`)
+          .bind(String(chat.id), msg.message_thread_id ? Number(msg.message_thread_id) : null,
+            s(chat.title), nowIso()).run();
+        await reply("🌈 主題綁定成功，LINE 綁定群組的照片會累積成相簿傳到這裡（滿 10 張或等 2 分鐘）。");
+      }
+    } catch (e) {
+      console.log("telegram topic bind failed", String(e && e.message || e));
+      await reply("綁定失敗：請先在 D1 執行 import-tg-album-v1.md 建表，再傳一次 /綁定主題。");
+    }
+    return json({ ok: true });
+  }
   const m = s(msg.text).trim().match(/^\/start(?:@\w+)?\s+(\S+)$/);
   if (m && chat.id !== undefined && env.DB) {
     try {
@@ -460,6 +487,94 @@ async function replyLine(env, replyToken, messages) {
   return { ok: resp.ok, status: resp.status, detail };
 }
 
+
+// ---------- LINE 群組原圖 → TG 主題相簿（滿 10 張或等 2 分鐘）----------
+// 綁定：在目標主題傳 /綁定主題。未綁定/表未建/R2 未綁時降級 v94 逐張傳管理者。
+async function tgTopicBinding(env) {
+  try { return await env.DB.prepare("SELECT * FROM tg_topic_binding WHERE id=1").first(); }
+  catch { return null; }
+}
+async function flushTgAlbum(env, forceAll) {
+  const bind = await tgTopicBinding(env);
+  if (!bind || !env.TELEGRAM_BOT_TOKEN || !env.PHOTOS) return { ok:false, skipped:true };
+  let rows = [];
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT * FROM tg_album_queue WHERE status='pending' ORDER BY id LIMIT 10").all();
+    rows = results || [];
+  } catch { return { ok:false, skipped:true }; }
+  if (!rows.length) return { ok:true, sent:0 };
+  if (!forceAll && rows.length < 10 &&
+      Date.now() - new Date(rows[0].created_at).getTime() < 120000) return { ok:true, sent:0, waiting:rows.length };
+  const caption = ["📷 群組照片相簿",
+    rows[0].activity_titles ? `活動：${tgEsc(rows[0].activity_titles)}` : "",
+    rows[0].group_name ? `群組：${tgEsc(rows[0].group_name)}` : "",
+    `傳圖者：${tgEsc([...new Set(rows.map(r=>r.sender_name).filter(Boolean))].join("、"))}`,
+  ].filter(Boolean).join("\n").slice(0,1024);
+  const form = new FormData();
+  form.append("chat_id", String(bind.chat_id));
+  if (bind.thread_id) form.append("message_thread_id", String(bind.thread_id));
+  let method;
+  if (rows.length === 1) {
+    method = "sendPhoto";
+    const obj = await env.PHOTOS.get(rows[0].r2_key);
+    if (!obj) { await env.DB.prepare("DELETE FROM tg_album_queue WHERE id=?").bind(rows[0].id).run(); return { ok:false, error:"r2 missing" }; }
+    form.append("photo", await obj.blob(), rows[0].filename || "photo.jpg");
+    form.append("caption", caption); form.append("parse_mode","HTML");
+  } else {
+    method = "sendMediaGroup";
+    const media = [];
+    for (let i=0;i<rows.length;i++) {
+      const obj = await env.PHOTOS.get(rows[i].r2_key);
+      if (!obj) continue;
+      form.append("file"+i, await obj.blob(), rows[i].filename || ("photo"+i+".jpg"));
+      media.push({ type:"photo", media:"attach://file"+i,
+        ...(media.length===0 ? { caption, parse_mode:"HTML" } : {}) });
+    }
+    if (!media.length) return { ok:false, error:"r2 missing all" };
+    form.append("media", JSON.stringify(media));
+  }
+  const resp = await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`,
+    { method:"POST", body:form, signal:AbortSignal.timeout(60000) });
+  const data = await resp.json().catch(()=>({}));
+  if (!resp.ok || data.ok === false) {
+    console.log("tg album flush failed", resp.status, s(data.description));
+    await env.DB.prepare(`UPDATE tg_album_queue SET attempts=attempts+1 WHERE id IN (${rows.map(()=>"?" ).join(",")})`)
+      .bind(...rows.map(r=>r.id)).run().catch(()=>{});
+    return { ok:false, error:s(data.description || resp.status) };
+  }
+  for (const r of rows) {
+    await env.PHOTOS.delete(r.r2_key).catch(()=>{});
+    await env.DB.prepare("DELETE FROM tg_album_queue WHERE id=?").bind(r.id).run().catch(()=>{});
+  }
+  console.log("tg album sent", rows.length, method);
+  // 還有滿批的繼續送
+  const left = await env.DB.prepare("SELECT COUNT(*) c FROM tg_album_queue WHERE status='pending'").first().catch(()=>null);
+  if (left && Number(left.c) >= 10) return flushTgAlbum(env, true);
+  return { ok:true, sent:rows.length, method };
+}
+async function queueGroupImageToAlbum(env, blob, meta) {
+  const bind = await tgTopicBinding(env);
+  if (!bind || !env.PHOTOS) return false;
+  const key = `tg-album/${Date.now()}-${meta.messageId}.${meta.ext}`;
+  try {
+    await env.PHOTOS.put(key, blob);
+    await env.DB.prepare(`INSERT INTO tg_album_queue
+      (r2_key,filename,activity_titles,group_name,sender_name,status,attempts,created_at)
+      VALUES (?,?,?,?,?,'pending',0,?)`)
+      .bind(key, `line-${meta.messageId}.${meta.ext}`, meta.activityTitles,
+        meta.groupName, meta.senderName, nowIso()).run();
+  } catch (e) {
+    console.log("tg album queue failed", String(e && e.message || e));
+    await env.PHOTOS.delete(key).catch(()=>{});
+    return false;
+  }
+  const c = await env.DB.prepare("SELECT COUNT(*) c FROM tg_album_queue WHERE status='pending'")
+    .first().catch(()=>null);
+  if (c && Number(c.c) >= 10) await flushTgAlbum(env, true);
+  return true;
+}
+
 // 綁定群組的圖片訊息：Get content 下載後轉傳 Telegram 給已綁定管理者。
 // 只處理已綁活動的群組（未綁群組的圖不抓）；contentProvider=external 官方不給下載，略過。
 // 失敗只 log，不影響 webhook 200。LINE 內容過期會刪，要即時抓。
@@ -531,6 +646,12 @@ async function forwardGroupImageToTelegram(env, ev) {
     groupName ? `群組：${tgEsc(groupName)}` : "",
     `傳圖者：${tgEsc(senderName)}`,
   ].filter(Boolean).join("\n");
+  if (await queueGroupImageToAlbum(env, blob, { messageId, ext,
+      activityTitles: acts.map((a) => s(a.title) || a.id).join("、"),
+      groupName, senderName })) {
+    console.log("group image queued to tg album", messageId);
+    return;
+  }
   const r = await sendTelegramPhoto(env, blob, caption, `line-${messageId}.${ext}`);
   console.log("group image forwarded", r.ok ? `sent ${r.sent}/${r.total} via ${r.method}` : `failed: ${r.error || ""}`);
 }
@@ -1765,6 +1886,11 @@ async function servePhotoFile(request,env,ctx,id,kind){
 
 // ---------- 路由 ----------
 export default {
+  async scheduled(event, env, ctx) {
+    // 每分鐘檢查相簿佇列：最舊滿 2 分鐘或滿 10 張就送
+    ctx.waitUntil(flushTgAlbum(env, false).catch((e) =>
+      console.error("tg album cron failed", String(e && e.message || e))));
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
