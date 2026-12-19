@@ -61,11 +61,11 @@ window.PAGES["backup"] = {
               : '<button class="btn btn-teal" id="bkOptIn">同意備份到小飛機</button>'}
           </div>
         </div>
-        ${!state.consent ? `<div class="bk-card">
+        <div class="bk-card">
           <h3>也可以自己傳照片</h3>
           <p>你也可以自己傳送你覺得可以的照片到小飛機，自己挑、自己傳。</p>
           <p>自己傳的畫質會更好；機器人自動備份的照片會經過壓縮，畫質不如自己傳的原圖。</p>
-        </div>` : ""}
+        </div>
         <div class="bk-card">
           <h3>查看小飛機</h3>
           ${state.isGroupMember
@@ -97,22 +97,41 @@ window.PAGES["backup"] = {
       const ok = await ensureLiff();
       const base = `https://liff.line.me/${RUNTIME.liffId}/index.html?page=backup&id=${encodeURIComponent(activityId)}`;
       if (!ok || !liff.isApiAvailable("shareTargetPicker")) { copyLink(base); return; }
-      const bubble = { type: "bubble", body: { type: "box", layout: "vertical", spacing: "sm", contents: [
-        { type: "text", text: "✈️ 照片自動備份到小飛機", weight: "bold", size: "lg", wrap: true },
-        { type: "text", text: state.activityTitle || "活動照片", size: "sm", color: "#888888", wrap: true },
-        { type: "text", wrap: true, size: "md",
-          text: "我將請機器人將活動群組內的照片壓縮約 300KB，自動備份到小飛機（Telegram）上。如果你不同意你貼的照片被自動備份，請點下面的「不同意」按鈕。" },
-        { type: "text", wrap: true, size: "sm", color: "#888888",
-          text: "註：未表態視為同意，可隨時變更。" },
-      ] }, footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
-        { type: "button", style: "primary", color: "#D8572A", height: "sm",
-          action: { type: "uri", label: "不同意", uri: base + "&action=optout" } },
-        { type: "button", style: "primary", color: "#2F7A72", height: "sm",
-          action: { type: "uri", label: "查看小飛機", uri: base + "&action=view" } },
-      ] } };
+      const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
+      const viewBtn = { type: "button", style: "primary", color: "#2F7A72", height: "sm",
+        action: { type: "uri", label: "查看小飛機", uri: base + "&action=view" } };
+      const page = (title, lines, footerBtns) => ({ type: "bubble",
+        body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+          txt(title, { weight: "bold", size: "lg" }),
+          txt(state.activityTitle || "活動照片", { size: "sm", color: "#888888" }),
+          ...lines,
+        ] },
+        footer: { type: "box", layout: "vertical", spacing: "sm", contents: footerBtns } });
+      const carousel = { type: "carousel", contents: [
+        page("✈️ 照片自動備份到小飛機", [
+          txt("我將請機器人將活動群組內的照片壓縮約 300KB，自動備份到小飛機（Telegram）上。如果你不同意你貼的照片被自動備份，請點下面的「不同意」按鈕。", { size: "md" }),
+          txt("註：未表態視為同意，可隨時變更。", { size: "sm", color: "#888888" }),
+          txt("往右滑看更多 →", { size: "sm", color: "#2F7A72" }),
+        ], [
+          { type: "button", style: "primary", color: "#D8572A", height: "sm",
+            action: { type: "uri", label: "不同意", uri: base + "&action=optout" } },
+          viewBtn,
+        ]),
+        page("📷 也可以自己傳照片", [
+          txt("你也可以自己傳送你覺得可以的照片到小飛機，自己挑、自己傳。", { size: "md" }),
+          txt("自己傳的畫質會更好；機器人自動備份的照片會經過壓縮，畫質不如自己傳的原圖。", { size: "md" }),
+          txt("同意自動備份的人也一樣：重要的照片，歡迎自己再傳一次原圖。", { size: "sm", color: "#888888" }),
+        ], [viewBtn]),
+        page("✈️ 為什麼選擇小飛機？", [
+          txt("・照片不會過期：LINE 群組照片放久了就打不開，小飛機相簿一直都在。", { size: "md" }),
+          txt("・依活動分話題：每個活動一個話題，相簿滿 10 張自動成冊，好翻好找。", { size: "md" }),
+          txt("・下載不壓畫質：自己傳的原圖，存回手機還是原圖。", { size: "md" }),
+          txt("・免費又不限量：不用擔心雲端空間不夠，整團照片都放得下。", { size: "md" }),
+        ], [viewBtn]),
+      ] };
       try {
         const res = await liff.shareTargetPicker([{ type: "flex",
-          altText: "照片自動備份到小飛機（Telegram），不同意請點按鈕", contents: bubble }]);
+          altText: "照片自動備份到小飛機（Telegram），不同意請點按鈕", contents: carousel }]);
         if (!res || res.status !== "success") alert("分享未送出（已取消或 LINE 未接受），請再試一次。");
       } catch (e) { reportShareError(e); }
     }
