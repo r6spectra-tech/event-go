@@ -5,7 +5,11 @@ window.PAGES = window.PAGES || {};
 window.PAGES["photos"] = {
   title: "活動照片",
   style: [
-    ".ph-wrap{max-width:640px;margin:0 auto;padding:16px}",
+    /* 強制淺色：LINE 深色模式下避免 WebView 自動反黑（黑底+深色字看不清） */
+    ":root{color-scheme:light only}",
+    ".ph-wrap{max-width:640px;margin:0 auto;padding:16px;color:#17233D;color-scheme:light}",
+    ".ph-wrap h2,.ph-wrap h3{color:#17233D}",
+    ".ph-wrap .btn-ghost{background:#fff;color:#17233D;border-color:#17233D}",
     ".ph-nav{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}",
     ".ph-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}",
     ".ph-cell{position:relative;aspect-ratio:1;border-radius:10px;overflow:hidden;background:#ddd;cursor:pointer}",
@@ -17,17 +21,21 @@ window.PAGES["photos"] = {
     ".ph-mask i{width:6px;height:6px;border-radius:50%;background:#fff;display:inline-block;margin:2px;animation:phblink 1s infinite alternate}",
     "@keyframes phblink{from{opacity:.2}to{opacity:1}}",
     ".ph-chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}",
-    ".ph-chip{border:1.5px solid #17233D;border-radius:999px;padding:4px 12px;background:#fff;cursor:pointer;font-size:.85rem}",
+    ".ph-chip{border:1.5px solid #17233D;border-radius:999px;padding:4px 12px;background:#fff;color:#17233D;cursor:pointer;font-size:.85rem}",
     ".ph-chip.on{background:#17233D;color:#fff}",
-    ".ph-note{background:#fff7e0;border:1px solid #E7C77A;border-radius:12px;padding:12px;margin:10px 0;font-size:.9rem}",
-    ".ph-lb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:50;overflow:auto;color:#fff;padding:14px}",
+    ".ph-note{background:#fff7e0;color:#17233D;border:1px solid #E7C77A;border-radius:12px;padding:12px;margin:10px 0;font-size:.9rem}",
+    /* lightbox 全屏不透明黑底，背景頁完全不透出；內部按鈕改白底深字確保對比 */
+    ".ph-lb{position:fixed;inset:0;width:100%;height:100dvh;background:#111;z-index:999;overflow:auto;color:#fff;padding:14px;box-sizing:border-box;color-scheme:light}",
+    ".ph-lb h3{color:#fff}",
+    ".ph-lb .btn-ghost{background:#fff;color:#17233D;border-color:#fff}",
+    ".ph-lb .ph-chip{background:#fff;color:#17233D;border-color:#fff}",
     ".ph-lb img.main{width:100%;border-radius:12px}",
     ".ph-row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.ph-row .btn{flex:1}",
-    ".ph-comment{background:rgba(255,255,255,.12);border-radius:10px;padding:8px 10px;margin:6px 0;font-size:.9rem}",
-    ".ph-up-row{display:flex;gap:10px;align-items:center;background:#fff;border-radius:12px;padding:8px;margin:8px 0}",
+    ".ph-comment{background:rgba(255,255,255,.16);color:#fff;border-radius:10px;padding:8px 10px;margin:6px 0;font-size:.9rem}",
+    ".ph-up-row{display:flex;gap:10px;align-items:center;background:#fff;color:#17233D;border-radius:12px;padding:8px;margin:8px 0}",
     ".ph-up-row img{width:56px;height:56px;object-fit:cover;border-radius:8px}",
     ".ph-up-row.dup{opacity:.45}",
-    "select.ph-sel,input.ph-in{padding:9px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff;width:100%;box-sizing:border-box}",
+    "select.ph-sel,input.ph-in{padding:9px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff;color:#17233D;color-scheme:light;width:100%;box-sizing:border-box}",
   ].join(""),
   html: '<div class="ph-wrap" id="phRoot">載入活動照片中…</div>',
   mount: function (root, document) {
@@ -333,8 +341,9 @@ window.PAGES["photos"] = {
           <button class="btn btn-ghost" id="lbReport">檢舉</button>
         </div>`;
       root.appendChild(lb);
+      window.document.body.style.overflow = "hidden"; // lightbox 開啟時鎖住背景捲動，避免背景頁跟著滑
       fetchLargeBlob(p).catch(() => {}); // 看大圖就先抓到本機暫存
-      const close = () => { lb.remove(); render(); };
+      const close = () => { lb.remove(); window.document.body.style.overflow = ""; render(); };
       lb.querySelector("#lbClose").addEventListener("click", close);
       lb.querySelector("#lbLike").addEventListener("click", async () => {
         try {
