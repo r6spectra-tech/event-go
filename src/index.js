@@ -528,16 +528,68 @@ async function tgTopicBinding(env) {
   try { return await env.DB.prepare("SELECT * FROM tg_topic_binding WHERE id=1").first(); }
   catch { return null; }
 }
+// 每活動一個 TG 話題：LINE 群組綁定活動時自動建（年份+標題），相簿依活動分流。
+// 需先在 TG 群組傳 /綁定主題 讓系統知道群組 chat_id；bot 需管理話題權限。
+// 表未建（import-tg-activity-topic-v1 SQL 未跑）靜默略過，相簿照舊進預設話題。
+async function activityTgTopic(env, activityId) {
+  if (!activityId) return null;
+  try {
+    return await env.DB.prepare(
+      "SELECT * FROM tg_activity_topics WHERE activity_id=?").bind(activityId).first();
+  } catch { return null; }
+}
+async function ensureActivityTgTopic(env, act) {
+  if (!env.TELEGRAM_BOT_TOKEN || !act || !act.id) return null;
+  const existing = await activityTgTopic(env, act.id);
+  if (existing) return existing;
+  const bind = await tgTopicBinding(env);
+  if (!bind || !bind.chat_id) return null; // TG 群組尚未綁定，之後綁定/傳圖時再建
+  const year = s(act.event_date).slice(0, 4) || String(new Date().getFullYear());
+  const topicName = `${year} ${s(act.title) || act.id}`.slice(0, 128);
+  try {
+    // 既有手動綁定話題（如第一個活動）直接認領，不重複建同名話題
+    const any = await env.DB.prepare(
+      "SELECT COUNT(*) c FROM tg_activity_topics").first();
+    let threadId = null;
+    if (bind.thread_id && !(Number(any && any.c) > 0)) {
+      threadId = Number(bind.thread_id);
+    } else {
+      const resp = await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/createForumTopic`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: bind.chat_id, name: topicName }),
+        signal: AbortSignal.timeout(10000) });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.result?.message_thread_id) {
+        console.log("tg createForumTopic failed", resp.status, s(data.description));
+        return null;
+      }
+      threadId = Number(data.result.message_thread_id);
+    }
+    await env.DB.prepare(`INSERT INTO tg_activity_topics
+      (activity_id,chat_id,thread_id,topic_name,created_at) VALUES (?,?,?,?,?)
+      ON CONFLICT(activity_id) DO NOTHING`)
+      .bind(act.id, String(bind.chat_id), threadId, topicName, nowIso()).run();
+    console.log("tg activity topic ready", act.id, topicName, threadId);
+    return await activityTgTopic(env, act.id);
+  } catch (e) {
+    console.log("tg activity topic failed", String(e && e.message || e));
+    return null;
+  }
+}
 async function flushTgAlbum(env, forceAll) {
   const bind = await tgTopicBinding(env);
   if (!bind || !env.TELEGRAM_BOT_TOKEN || !env.PHOTOS) return { ok:false, skipped:true };
   let rows = [];
   try {
     const { results } = await env.DB.prepare(
-      "SELECT * FROM tg_album_queue WHERE status='pending' ORDER BY id LIMIT 10").all();
+      "SELECT * FROM tg_album_queue WHERE status='pending' ORDER BY id LIMIT 50").all();
     rows = results || [];
   } catch { return { ok:false, skipped:true }; }
   if (!rows.length) return { ok:true, sent:0 };
+  // 依活動分批：只送最舊那批活動的照片到該活動話題（無活動/無話題進預設綁定話題）
+  const batchActivityId = s(rows[0].activity_id) || null;
+  rows = rows.filter((r) => (s(r.activity_id) || null) === batchActivityId).slice(0, 10);
+  const dest = (batchActivityId && await activityTgTopic(env, batchActivityId)) || bind;
   if (!forceAll && rows.length < 10 &&
       Date.now() - new Date(rows[0].created_at).getTime() < 120000) return { ok:true, sent:0, waiting:rows.length };
   const caption = ["📷 群組照片相簿",
@@ -546,8 +598,8 @@ async function flushTgAlbum(env, forceAll) {
     `傳圖者：${tgEsc([...new Set(rows.map(r=>r.sender_name).filter(Boolean))].join("、"))}`,
   ].filter(Boolean).join("\n").slice(0,1024);
   const form = new FormData();
-  form.append("chat_id", String(bind.chat_id));
-  if (bind.thread_id) form.append("message_thread_id", String(bind.thread_id));
+  form.append("chat_id", String(dest.chat_id));
+  if (dest.thread_id) form.append("message_thread_id", String(dest.thread_id));
   let method;
   if (rows.length === 1) {
     method = "sendPhoto";
@@ -585,7 +637,7 @@ async function flushTgAlbum(env, forceAll) {
   console.log("tg album sent", rows.length, method);
   // 還有滿批的繼續送
   const left = await env.DB.prepare("SELECT COUNT(*) c FROM tg_album_queue WHERE status='pending'").first().catch(()=>null);
-  if (left && Number(left.c) >= 10) return flushTgAlbum(env, true);
+  if (left && Number(left.c) > 0 && (forceAll || Number(left.c) >= 10)) return flushTgAlbum(env, forceAll);
   return { ok:true, sent:rows.length, method };
 }
 async function queueGroupImageToAlbum(env, blob, meta) {
@@ -594,18 +646,34 @@ async function queueGroupImageToAlbum(env, blob, meta) {
   const key = `tg-album/${Date.now()}-${meta.messageId}.${meta.ext}`;
   try {
     await env.PHOTOS.put(key, blob);
-    await env.DB.prepare(`INSERT INTO tg_album_queue
-      (r2_key,filename,activity_titles,group_name,sender_name,status,attempts,created_at)
-      VALUES (?,?,?,?,?,'pending',0,?)`)
-      .bind(key, `line-${meta.messageId}.${meta.ext}`, meta.activityTitles,
-        meta.groupName, meta.senderName, nowIso()).run();
+    try {
+      await env.DB.prepare(`INSERT INTO tg_album_queue
+        (r2_key,filename,activity_id,activity_titles,group_name,sender_name,status,attempts,created_at)
+        VALUES (?,?,?,?,?,?,'pending',0,?)`)
+        .bind(key, `line-${meta.messageId}.${meta.ext}`, meta.activityId || null,
+          meta.activityTitles, meta.groupName, meta.senderName, nowIso()).run();
+    } catch (e) {
+      if (!/activity_id/.test(String(e && e.message || e))) throw e;
+      await env.DB.prepare(`INSERT INTO tg_album_queue
+        (r2_key,filename,activity_titles,group_name,sender_name,status,attempts,created_at)
+        VALUES (?,?,?,?,?,'pending',0,?)`)
+        .bind(key, `line-${meta.messageId}.${meta.ext}`, meta.activityTitles,
+          meta.groupName, meta.senderName, nowIso()).run();
+    }
   } catch (e) {
     console.log("tg album queue failed", String(e && e.message || e));
     await env.PHOTOS.delete(key).catch(()=>{});
     return false;
   }
-  const c = await env.DB.prepare("SELECT COUNT(*) c FROM tg_album_queue WHERE status='pending'")
-    .first().catch(()=>null);
+  let c = null;
+  try {
+    c = await env.DB.prepare(
+      "SELECT COUNT(*) c FROM tg_album_queue WHERE status='pending' AND COALESCE(activity_id,'')=COALESCE(?,'')")
+      .bind(meta.activityId || null).first();
+  } catch {
+    c = await env.DB.prepare("SELECT COUNT(*) c FROM tg_album_queue WHERE status='pending'")
+      .first().catch(()=>null);
+  }
   if (c && Number(c.c) >= 10) await flushTgAlbum(env, true);
   return true;
 }
@@ -692,7 +760,7 @@ async function forwardGroupImageToTelegram(env, ev) {
   let acts = [];
   try {
     const { results } = await env.DB.prepare(
-      `SELECT a.id,a.title FROM activity_group_bindings b
+      `SELECT a.id,a.title,a.event_date FROM activity_group_bindings b
        JOIN activities a ON a.id=b.activity_id WHERE b.group_id=? ORDER BY a.event_date, a.id`
     ).bind(groupId).all();
     acts = results || [];
@@ -761,8 +829,10 @@ async function forwardGroupImageToTelegram(env, ev) {
     activityTitles: acts.map((a) => s(a.title) || a.id).join("、") };
   // 先記 queued 再入佇列：滿 10 張會在入佇列當下就 flush 送出，紀錄要先存在才標得到 sent
   await logPhotoBackup(env, backupMeta, "queued");
+  // 綁定在功能上線前/話題被刪：傳圖時補建該活動話題（已建直接回傳）
+  await ensureActivityTgTopic(env, acts[0]).catch(() => null);
   if (await queueGroupImageToAlbum(env, blob, { messageId, ext,
-      activityTitles: backupMeta.activityTitles,
+      activityId: acts[0].id, activityTitles: backupMeta.activityTitles,
       groupName, senderName })) {
     console.log("group image queued to tg album", messageId);
     return;
@@ -2651,7 +2721,10 @@ export default {
           .bind(groupId).first();
         if (!known) throw new ApiError(400, "這個群組還沒有記錄，請先把官方帳號拉進群組並在群組發一則訊息");
         if (bound && bound.group_id === groupId) {
-          return json({ ok: true, ...boundInfo, already: true, ...roles, myApplicationStatus });
+          const tgTopic = await ensureActivityTgTopic(env, act).catch(() => null);
+          return json({ ok: true, ...boundInfo, already: true,
+            tgTopic: tgTopic ? { name: tgTopic.topic_name, threadId: tgTopic.thread_id } : null,
+            ...roles, myApplicationStatus });
         }
         if (bound && body.confirmReplace !== true) {
           throw new ApiError(409, "這個活動已綁定另一個群組，確定要改綁嗎？",
@@ -2663,8 +2736,11 @@ export default {
              bound_by=excluded.bound_by,bound_at=excluded.bound_at`
         ).bind(id, groupId, user.userId, nowIso()).run();
         await clearActivityMemberChecks(env, id);
+        // 綁定新活動群組 → TG 自動建該活動話題（年份+標題），相簿分流到該話題
+        const tgTopic = await ensureActivityTgTopic(env, act).catch(() => null);
         return json({ ok: true, bound: true, state: "bound",
           boundGroupMasked: maskTailId(groupId), replaced: Boolean(bound),
+          tgTopic: tgTopic ? { name: tgTopic.topic_name, threadId: tgTopic.thread_id } : null,
           ...roles, myApplicationStatus });
       }
       // ===== 分享 token：發行（分享前）／點擊記錄（點開時）／撤銷 =====
