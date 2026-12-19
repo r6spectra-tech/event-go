@@ -1,0 +1,26 @@
+<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>分享存相簿測試</title>
+<style>body{font-family:-apple-system,sans-serif;margin:0;padding:20px;background:#f6f3ec;color:#17233d}img{width:100%;border-radius:14px}button{width:100%;padding:16px;font-size:18px;border:0;border-radius:12px;background:#2f7a72;color:#fff;margin:14px 0}.box{background:#fff;border-radius:12px;padding:14px;line-height:1.7;white-space:pre-wrap;word-break:break-all}</style></head>
+<body><h2>LIFF 分享存相簿測試</h2>
+<img id="pic" alt="測試圖">
+<button id="btn">下載（分享功能表存相簿）</button>
+<div class="box" id="log">偵測中…</div>
+<p>備案：長按上面圖片，看有沒有「儲存影像」。</p>
+<script>
+const c=document.createElement('canvas');c.width=1200;c.height=800;const x=c.getContext('2d');
+const g=x.createLinearGradient(0,0,1200,800);g.addColorStop(0,'#2f7a72');g.addColorStop(1,'#e7c77a');x.fillStyle=g;x.fillRect(0,0,1200,800);
+x.fillStyle='#fff';x.font='bold 90px sans-serif';x.textAlign='center';x.fillText('存相簿測試圖',600,380);
+x.font='44px sans-serif';x.fillText(new Date().toLocaleString('zh-TW'),600,470);
+let blob=null,file=null;const log=document.getElementById('log');
+c.toBlob(b=>{blob=b;file=new File([b],'share-test.jpg',{type:'image/jpeg'});
+document.getElementById('pic').src=URL.createObjectURL(b);
+log.textContent='navigator.share：'+(!!navigator.share)+'\nnavigator.canShare：'+(!!navigator.canShare)+'\ncanShare 圖片檔：'+(!!(navigator.canShare&&navigator.canShare({files:[file]})))+'\nUA：'+navigator.userAgent;
+},'image/jpeg',0.9);
+document.getElementById('btn').onclick=async()=>{
+ if(!file)return;
+ try{
+  if(navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({files:[file],title:'存相簿測試'});log.textContent+='\n結果：分享功能表已開啟（請看有沒有「儲存影像」）';}
+  else if(navigator.share){await navigator.share({title:'存相簿測試',url:location.href});log.textContent+='\n結果：只能分享連結，不能分享圖片檔';}
+  else log.textContent+='\n結果：不支援 navigator.share，請用長按儲存';
+ }catch(e){log.textContent+='\n結果：'+e.name+' '+e.message;}
+};
+</script></body></html>
