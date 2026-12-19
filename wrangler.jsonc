@@ -27,8 +27,9 @@
   // LINE_CHANNEL_ACCESS_TOKEN 等），keep_vars 讓部署不覆蓋後台的值。
   "keep_vars": true,
 
-  // 照片牆 R2：啟用 R2（需付款方式）並建立 bucket 後，取消下面註解再部署。
-  // "r2_buckets": [{ "binding": "PHOTOS", "bucket_name": "event-go-photos" }],
+  // 照片牆 R2：bucket event-go-photos 已建立。綁定必須寫在這裡，
+  // 否則 wrangler deploy 會把後台手動綁的 PHOTOS 覆蓋掉（v89 誤報根因）。
+  "r2_buckets": [{ "binding": "PHOTOS", "bucket_name": "event-go-photos" }],
 
   "observability": { "enabled": true }
 
