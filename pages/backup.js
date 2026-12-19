@@ -61,6 +61,11 @@ window.PAGES["backup"] = {
               : '<button class="btn btn-teal" id="bkOptIn">同意備份到小飛機</button>'}
           </div>
         </div>
+        ${!state.consent ? `<div class="bk-card">
+          <h3>也可以自己傳照片</h3>
+          <p>你也可以自己傳送你覺得可以的照片到小飛機，自己挑、自己傳。</p>
+          <p>自己傳的畫質會更好；機器人自動備份的照片會經過壓縮，畫質不如自己傳的原圖。</p>
+        </div>` : ""}
         <div class="bk-card">
           <h3>查看小飛機</h3>
           ${state.isGroupMember
