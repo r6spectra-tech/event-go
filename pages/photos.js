@@ -29,7 +29,10 @@ window.PAGES["photos"] = {
     ".ph-lb h3{color:#fff}",
     ".ph-lb .btn-ghost{background:#fff;color:#17233D;border-color:#fff}",
     ".ph-lb .ph-chip{background:#fff;color:#17233D;border-color:#fff}",
-    ".ph-lb img.main{width:100%;border-radius:12px}",
+    /* 圖片獨立縮放：容器鎖 touch-action，雙指/雙擊/拖曳只動圖片，頁面不跟著放大 */
+    ".ph-zoom{overflow:hidden;border-radius:12px;touch-action:none;background:#000}",
+    ".ph-lb img.main{display:block;width:100%;transform-origin:0 0;will-change:transform;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}",
+    ".ph-zoom-hint{font-size:.78rem;color:#bbb;text-align:center;margin:6px 0 0}",
     ".ph-row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.ph-row .btn{flex:1}",
     ".ph-comment{background:rgba(255,255,255,.16);color:#fff;border-radius:10px;padding:8px 10px;margin:6px 0;font-size:.9rem}",
     ".ph-up-row{display:flex;gap:10px;align-items:center;background:#fff;color:#17233D;border-radius:12px;padding:8px;margin:8px 0}",
@@ -291,6 +294,89 @@ window.PAGES["photos"] = {
       return new Blob([...chunks, ...central, new Uint8Array(end.buffer)], { type: "application/zip" });
     }
 
+    /* 圖片獨立 pinch zoom / 雙擊放大 / 拖曳平移：transform 只套在 img 上，
+       容器 touch-action:none 讓手勢不落到頁面捲動/整頁縮放。 */
+    function setupZoom(box, img) {
+      let scale = 1, tx = 0, ty = 0;
+      const pointers = new Map();
+      let pinchDist = 0, pinchScale = 1, panX = 0, panY = 0, moved = false;
+      let lastTap = 0, lastTapX = 0, lastTapY = 0;
+      function clamp() {
+        scale = Math.min(5, Math.max(1, scale));
+        if (scale <= 1) { scale = 1; tx = 0; ty = 0; return; }
+        const w = img.clientWidth, h = img.clientHeight;
+        tx = Math.min(0, Math.max(w - w * scale, tx));
+        ty = Math.min(0, Math.max(h - h * scale, ty));
+      }
+      function apply() {
+        clamp();
+        img.style.transform = `translate(${tx}px,${ty}px) scale(${scale})`;
+      }
+      function zoomAt(cx, cy, next) {
+        next = Math.min(5, Math.max(1, next));
+        const r = box.getBoundingClientRect();
+        const px = cx - r.left, py = cy - r.top;
+        tx = px - (px - tx) * (next / scale);
+        ty = py - (py - ty) * (next / scale);
+        scale = next;
+        apply();
+      }
+      box.addEventListener("pointerdown", (e) => {
+        try { box.setPointerCapture(e.pointerId); } catch (_) {}
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        moved = false;
+        if (pointers.size === 2) {
+          const [a, b] = [...pointers.values()];
+          pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+          pinchScale = scale;
+        } else if (pointers.size === 1) {
+          panX = e.clientX - tx; panY = e.clientY - ty;
+        }
+      });
+      box.addEventListener("pointermove", (e) => {
+        if (!pointers.has(e.pointerId)) return;
+        const prev = pointers.get(e.pointerId);
+        if (Math.abs(e.clientX - prev.x) + Math.abs(e.clientY - prev.y) > 2) moved = true;
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pointers.size === 2) {
+          const [a, b] = [...pointers.values()];
+          const d = Math.hypot(a.x - b.x, a.y - b.y);
+          if (pinchDist > 0) zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, pinchScale * d / pinchDist);
+        } else if (pointers.size === 1 && scale > 1) {
+          tx = e.clientX - panX; ty = e.clientY - panY;
+          apply();
+        }
+      });
+      const endPointer = (e) => {
+        const wasSingle = pointers.size === 1;
+        pointers.delete(e.pointerId);
+        if (pointers.size === 1) {
+          const [a] = [...pointers.values()];
+          panX = a.x - tx; panY = a.y - ty;
+        }
+        if (wasSingle && !moved && e.type === "pointerup") {
+          const now = Date.now();
+          if (now - lastTap < 320 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 40) {
+            zoomAt(e.clientX, e.clientY, scale > 1 ? 1 : 2.5);
+            lastTap = 0;
+          } else {
+            lastTap = now; lastTapX = e.clientX; lastTapY = e.clientY;
+          }
+        }
+      };
+      box.addEventListener("pointerup", endPointer);
+      box.addEventListener("pointercancel", endPointer);
+      box.addEventListener("dblclick", (e) => { e.preventDefault(); zoomAt(e.clientX, e.clientY, scale > 1 ? 1 : 2.5); });
+      box.addEventListener("wheel", (e) => {
+        if (!e.ctrlKey) return;
+        e.preventDefault();
+        zoomAt(e.clientX, e.clientY, scale * (e.deltaY < 0 ? 1.15 : 0.87));
+      }, { passive: false });
+      // iOS Safari 的 gesturestart 會觸發整頁縮放，擋下只留圖片縮放
+      box.addEventListener("gesturestart", (e) => e.preventDefault());
+      box.addEventListener("touchmove", (e) => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
+    }
+
     function openLightbox(p) {
       if (p.masked && !revealed.has(p.id)) {
         const first = !localStorage.getItem("ageConfirmed:" + activityId);
@@ -310,7 +396,8 @@ window.PAGES["photos"] = {
       lb.innerHTML = `
         <div class="ph-nav"><button class="btn btn-ghost" id="lbClose">✕ 關閉</button>
         <span>${escHtml(p.placeName || "")}・${escHtml(p.uploaderName || "群友")} 提供</span></div>
-        <img class="main" src="${p.largeUrl}" alt="">
+        <div class="ph-zoom" id="lbZoom"><img class="main" id="lbImg" src="${p.largeUrl}" alt="" draggable="false"></div>
+        <p class="ph-zoom-hint">雙指縮放・雙擊放大／還原・放大後拖曳移動（只放大圖片，頁面不放大）</p>
         <div class="ph-row">
           <button class="btn ${p.myLike ? "btn-primary" : "btn-ghost"}" id="lbLike">♥ ${p.likeCount}</button>
           <button class="btn btn-ghost" id="lbDownload">⬇ 下載</button>
@@ -341,6 +428,7 @@ window.PAGES["photos"] = {
           <button class="btn btn-ghost" id="lbReport">檢舉</button>
         </div>`;
       root.appendChild(lb);
+      setupZoom(lb.querySelector("#lbZoom"), lb.querySelector("#lbImg"));
       window.document.body.style.overflow = "hidden"; // lightbox 開啟時鎖住背景捲動，避免背景頁跟著滑
       fetchLargeBlob(p).catch(() => {}); // 看大圖就先抓到本機暫存
       const close = () => { lb.remove(); window.document.body.style.overflow = ""; render(); };
