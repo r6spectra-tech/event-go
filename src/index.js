@@ -577,6 +577,7 @@ async function flushTgAlbum(env, forceAll) {
       .bind(...rows.map(r=>r.id)).run().catch(()=>{});
     return { ok:false, error:s(data.description || resp.status) };
   }
+  await markPhotoBackupSent(env, rows);
   for (const r of rows) {
     await env.PHOTOS.delete(r.r2_key).catch(()=>{});
     await env.DB.prepare("DELETE FROM tg_album_queue WHERE id=?").bind(r.id).run().catch(()=>{});
@@ -607,6 +608,74 @@ async function queueGroupImageToAlbum(env, blob, meta) {
     .first().catch(()=>null);
   if (c && Number(c.c) >= 10) await flushTgAlbum(env, true);
   return true;
+}
+
+// 照片備份紀錄：佇列/已送 TG 的照片記傳圖者，供日後點「不同意」時通知管理者手動刪除。
+// 表未建（import-optout-notify SQL 未跑）就靜默略過，不擋轉傳。
+async function logPhotoBackup(env, meta, status) {
+  try {
+    await env.DB.prepare(`INSERT INTO tg_photo_backup_log
+      (message_id,user_id,sender_name,activity_titles,group_name,status,created_at,sent_at)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET
+      status=excluded.status,sent_at=excluded.sent_at`)
+      .bind(meta.messageId, meta.userId || "", meta.senderName || "",
+        meta.activityTitles || "", meta.groupName || "", status, nowIso(),
+        status === "sent" ? nowIso() : null).run();
+  } catch { /* 表未建略過 */ }
+}
+async function markPhotoBackupSent(env, rows) {
+  for (const r of rows) {
+    const m = s(r.filename).match(/^line-(.+)\.[^.]+$/);
+    if (!m) continue;
+    try {
+      await env.DB.prepare(
+        "UPDATE tg_photo_backup_log SET status='sent',sent_at=? WHERE message_id=?")
+        .bind(nowIso(), m[1]).run();
+    } catch { /* 表未建略過 */ }
+  }
+}
+// 有人點不同意且已有照片在佇列/已送 TG：通知管理者手動刪除（附姓名、時間、張數）。
+async function notifyOptOutWithPhotos(env, user, activityTitle) {
+  const name = user.displayName || "";
+  let queued = 0, sent = 0; const titles = new Set(); let earliest = "";
+  try {
+    const q = await env.DB.prepare(
+      `SELECT COUNT(*) c, MIN(created_at) first_at FROM tg_album_queue
+       WHERE status='pending' AND sender_name=?`).bind(name).first();
+    queued = Number(q && q.c) || 0;
+    if (q && q.first_at) earliest = q.first_at;
+    const qt = await env.DB.prepare(
+      `SELECT DISTINCT activity_titles FROM tg_album_queue
+       WHERE status='pending' AND sender_name=?`).bind(name).all();
+    for (const r of qt.results || []) if (r.activity_titles) titles.add(r.activity_titles);
+  } catch { /* 佇列表未建略過 */ }
+  try {
+    const rows = (await env.DB.prepare(
+      `SELECT status,activity_titles,created_at,sent_at FROM tg_photo_backup_log
+       WHERE user_id=?`).bind(user.userId).all()).results || [];
+    const logQueued = rows.filter((r) => r.status === "queued").length;
+    sent = rows.filter((r) => r.status === "sent").length;
+    queued = Math.max(queued, logQueued);
+    for (const r of rows) {
+      if (r.activity_titles) titles.add(r.activity_titles);
+      const at = r.sent_at || r.created_at;
+      if (at && (!earliest || at < earliest)) earliest = at;
+    }
+  } catch { /* 紀錄表未建：只靠佇列姓名比對 */ }
+  if (!queued && !sent) return { queued, sent, notified: false };
+  const lines = [
+    "⚠️ 有人點了「不同意」自動備份照片，但已有照片進佇列／已送小飛機，請手動刪除",
+    `姓名：${tgEsc(name || "（未知）")}`,
+    `點不同意時間：${tgEsc(formatTaipei(nowIso()))}`,
+    activityTitle ? `活動：${tgEsc(activityTitle)}` : "",
+    titles.size ? `照片所屬活動：${tgEsc([...titles].join("、"))}` : "",
+    queued ? `佇列中：${queued} 張（約 2 分鐘內會送出，送出後請至小飛機話題刪除）` : "",
+    sent ? `已送小飛機：${sent} 張（請至小飛機話題手動刪除）` : "",
+    earliest ? `最早一張時間：${tgEsc(formatTaipei(earliest))}` : "",
+  ].filter(Boolean).join("\n");
+  const r = await sendTelegram(env, lines);
+  console.log("opt-out notify", name, "queued", queued, "sent", sent, r.ok ? "sent" : (r.error || "skipped"));
+  return { queued, sent, notified: Boolean(r.ok) };
 }
 
 // 綁定群組的圖片訊息：Get content 下載後轉傳 Telegram 給已綁定管理者。
@@ -688,13 +757,20 @@ async function forwardGroupImageToTelegram(env, ev) {
     groupName ? `群組：${tgEsc(groupName)}` : "",
     `傳圖者：${tgEsc(senderName)}`,
   ].filter(Boolean).join("\n");
+  const backupMeta = { messageId, userId, senderName, groupName,
+    activityTitles: acts.map((a) => s(a.title) || a.id).join("、") };
+  // 先記 queued 再入佇列：滿 10 張會在入佇列當下就 flush 送出，紀錄要先存在才標得到 sent
+  await logPhotoBackup(env, backupMeta, "queued");
   if (await queueGroupImageToAlbum(env, blob, { messageId, ext,
-      activityTitles: acts.map((a) => s(a.title) || a.id).join("、"),
+      activityTitles: backupMeta.activityTitles,
       groupName, senderName })) {
     console.log("group image queued to tg album", messageId);
     return;
   }
   const r = await sendTelegramPhoto(env, blob, caption, `line-${messageId}.${ext}`);
+  if (r.ok) await logPhotoBackup(env, backupMeta, "sent");
+  else await env.DB.prepare("DELETE FROM tg_photo_backup_log WHERE message_id=?")
+    .bind(messageId).run().catch(() => {});
   console.log("group image forwarded", r.ok ? `sent ${r.sent}/${r.total} via ${r.method}` : `failed: ${r.error || ""}`);
 }
 
@@ -2997,6 +3073,12 @@ export default {
         const user = await authenticate(request, env);
         if (method === "POST") {
           const consent = body.consent ? 1 : 0;
+          let prevConsent = null;
+          try {
+            const prev = await env.DB.prepare(
+              "SELECT consent FROM photo_backup_consent WHERE user_id=?").bind(user.userId).first();
+            prevConsent = prev ? Number(prev.consent) : null;
+          } catch { /* 表未建，下面會回 503 */ }
           try {
             await env.DB.prepare(`INSERT INTO photo_backup_consent (user_id,display_name,consent,updated_at)
               VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name,
@@ -3006,6 +3088,12 @@ export default {
             if (/no such table/.test(String(e && e.message || e)))
               throw new ApiError(503, "備份同意功能尚未啟用（請管理者執行 import-backup-consent SQL）");
             throw e;
+          }
+          // 剛改為不同意（原本同意/未表態）且已有照片進佇列/已送 TG：通知管理者手動刪除
+          if (consent === 0 && prevConsent !== 0) {
+            const p = notifyOptOutWithPhotos(env, user, s(act.title))
+              .catch((e) => console.log("opt-out notify failed", String(e && e.message || e)));
+            if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
           }
         }
         let row = null, tableReady = true;
