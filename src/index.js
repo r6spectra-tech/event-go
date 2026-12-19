@@ -320,8 +320,8 @@ async function handleTelegramWebhook(request, env) {
   const update = await request.json().catch(() => ({}));
   const msg = update.message || {};
   const chat = msg.chat || {};
-  const topicCmd = s(msg.text).trim().match(/^\/(?:綁定主題|bindtopic)(?:@\w+)?$/);
-  const unbindCmd = s(msg.text).trim().match(/^\/(?:解除綁定主題|unbindtopic)(?:@\w+)?$/);
+  const topicCmd = s(msg.text).trim().match(/^\/(?:綁定主題|綁定話題|bindtopic)(?:@[A-Za-z0-9_]+)?$/);
+  const unbindCmd = s(msg.text).trim().match(/^\/(?:解除綁定主題|解除綁定話題|unbindtopic)(?:@[A-Za-z0-9_]+)?$/);
   if ((topicCmd || unbindCmd) && chat.id !== undefined && env.DB) {
     const reply = async (text) => fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
       method: "POST", headers: { "content-type": "application/json" },
@@ -1890,6 +1890,10 @@ export default {
     // 每分鐘檢查相簿佇列：最舊滿 2 分鐘或滿 10 張就送
     ctx.waitUntil(flushTgAlbum(env, false).catch((e) =>
       console.error("tg album cron failed", String(e && e.message || e))));
+    // 自癒 webhook：先前只在產生綁定碼時 setWebhook，webhook 未設/secret 過期時
+    // 群組指令完全沒回覆且無錯誤。每分鐘重設一次確保指向本站。
+    ctx.waitUntil(ensureTelegramWebhook(env,
+      env.TELEGRAM_WEBHOOK_ORIGIN || "https://event-go.r6spectra.workers.dev"));
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -1903,6 +1907,7 @@ export default {
       if (path === "/api/health" && method === "GET") {
         let db = false;
         if (env.DB) { try { await env.DB.prepare("SELECT 1").first(); db = true; } catch { db = false; } }
+        if (ctx && ctx.waitUntil) ctx.waitUntil(ensureTelegramWebhook(env, url.origin));
         return json({ ok: true, phase: 2, ts: nowIso(), db });
       }
       const gradMatch = path.match(/^\/api\/gradient\/(\d+)\.png$/);
