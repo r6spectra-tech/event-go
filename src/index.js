@@ -346,6 +346,32 @@ async function handleTelegramWebhook(request, env) {
   }
   return json({ ok: true });
 }
+// 傳照片/檔案給所有已綁定管理者（sendPhoto 上限 10MB，超過改 sendDocument 上限 50MB）
+async function sendTelegramPhoto(env, blob, caption, filename = "photo.jpg") {
+  if (!env.TELEGRAM_BOT_TOKEN) return { ok: false, skipped: true, error: "尚未設定 TELEGRAM_BOT_TOKEN" };
+  const recipients = await tgRecipients(env);
+  if (!recipients.length) return { ok: false, skipped: true, error: "尚無已綁定管理者（也未設定 TELEGRAM_CHAT_ID）" };
+  const method = blob.size > 10 * 1024 * 1024 ? "sendDocument" : "sendPhoto";
+  const field = method === "sendPhoto" ? "photo" : "document";
+  let sent = 0, lastError = "";
+  for (const chatId of recipients) {
+    try {
+      const form = new FormData();
+      form.append("chat_id", chatId);
+      form.append(field, blob, filename);
+      form.append("caption", s(caption).slice(0, 1024));
+      form.append("parse_mode", "HTML");
+      const resp = await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+        method: "POST", body: form, signal: AbortSignal.timeout(30000),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.ok !== false) sent++;
+      else lastError = s(data.description || resp.status);
+    } catch (e) { lastError = String(e && e.message || e); }
+  }
+  return sent ? { ok: true, sent, total: recipients.length, method }
+    : { ok: false, error: lastError || "送出失敗", sent: 0, total: recipients.length, method };
+}
 // 背景送通知：waitUntil 不拖慢回應，失敗只 log
 function notifyTelegram(ctx, env, text, buttonText, buttonUrl) {
   const p = sendTelegram(env, text, buttonText, buttonUrl)
@@ -434,7 +460,82 @@ async function replyLine(env, replyToken, messages) {
   return { ok: resp.ok, status: resp.status, detail };
 }
 
-async function handleLineWebhook(request, env) {
+// 綁定群組的圖片訊息：Get content 下載後轉傳 Telegram 給已綁定管理者。
+// 只處理已綁活動的群組（未綁群組的圖不抓）；contentProvider=external 官方不給下載，略過。
+// 失敗只 log，不影響 webhook 200。LINE 內容過期會刪，要即時抓。
+async function forwardGroupImageToTelegram(env, ev) {
+  const srcObj = ev.source || {};
+  if (!["group", "room"].includes(srcObj.type)) return;
+  const groupId = cleanGroupId(srcObj.groupId || srcObj.roomId);
+  const messageId = s(ev.message && ev.message.id).trim();
+  if (!groupId || !messageId || !env.DB) return;
+  if (s(ev.message.contentProvider && ev.message.contentProvider.type) === "external") return;
+  // 查綁定活動（同群組可能綁多個活動，標題全列）
+  let acts = [];
+  try {
+    const { results } = await env.DB.prepare(
+      `SELECT a.id,a.title FROM activity_group_bindings b
+       JOIN activities a ON a.id=b.activity_id WHERE b.group_id=? ORDER BY a.event_date, a.id`
+    ).bind(groupId).all();
+    acts = results || [];
+  } catch (e) { console.log("group image binding lookup failed", String(e && e.message || e)); return; }
+  if (!acts.length) return; // 未綁定群組不抓圖
+  const userId = s(srcObj.userId).trim();
+  // 傳圖者名稱：已見成員 → 本地已知 → LINE 成員資料 → userId 尾碼
+  let senderName = "";
+  if (userId) {
+    try {
+      const row = await env.DB.prepare(
+        "SELECT display_name FROM group_members_seen WHERE group_id=? AND user_id=?"
+      ).bind(groupId, userId).first();
+      senderName = s(row && row.display_name);
+    } catch { /* 表未建略過 */ }
+    if (!senderName) senderName = s((await knownDisplayNames(env, [userId]).catch(() => ({})))[userId]);
+    if (!senderName) {
+      const prof = await fetchGroupMemberProfile(env, groupId, userId).catch(() => null);
+      senderName = s(prof && prof.displayName);
+    }
+  }
+  if (!senderName) senderName = userId ? "群友（…" + userId.slice(-6) + "）" : "群友";
+  let groupName = "";
+  try {
+    const g = await env.DB.prepare("SELECT group_name FROM group_chats WHERE group_id=?")
+      .bind(groupId).first();
+    groupName = s(g && g.group_name);
+  } catch { /* 略過 */ }
+  // Get content 下載原圖
+  const token = lineAccessToken(env);
+  if (!token) { console.log("group image forward skipped: no LINE token"); return; }
+  const dataBase = env.LINE_DATA_API_BASE_URL || "https://api-data.line.me"; // 本地測試 mock 用
+  const resp = await fetch(`${dataBase}/v2/bot/message/${encodeURIComponent(messageId)}/content`, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!resp.ok) {
+    console.log("group image get content failed", resp.status,
+      (await resp.text().catch(() => "")).slice(0, 200));
+    return;
+  }
+  const blob = await resp.blob();
+  if (!blob.size) { console.log("group image empty content", messageId); return; }
+  if (blob.size > 50 * 1024 * 1024) {
+    console.log("group image too large for telegram", blob.size);
+    await sendTelegram(env,
+      `📷 群組照片（檔案 ${(blob.size / 1024 / 1024).toFixed(1)}MB 過大無法轉傳）\n活動：${tgEsc(acts.map((a) => s(a.title) || a.id).join("、"))}\n傳圖者：${tgEsc(senderName)}`);
+    return;
+  }
+  const ext = /png/i.test(blob.type) ? "png" : /gif/i.test(blob.type) ? "gif" : "jpg";
+  const caption = [
+    "📷 群組照片",
+    `活動：${tgEsc(acts.map((a) => s(a.title) || a.id).join("、"))}`,
+    groupName ? `群組：${tgEsc(groupName)}` : "",
+    `傳圖者：${tgEsc(senderName)}`,
+  ].filter(Boolean).join("\n");
+  const r = await sendTelegramPhoto(env, blob, caption, `line-${messageId}.${ext}`);
+  console.log("group image forwarded", r.ok ? `sent ${r.sent}/${r.total} via ${r.method}` : `failed: ${r.error || ""}`);
+}
+
+async function handleLineWebhook(request, env, ctx) {
   const rawBody = await request.text();
   const signature = request.headers.get("x-line-signature") || "";
   if (!(await verifyLineSignature(env, rawBody, signature))) {
@@ -449,6 +550,13 @@ async function handleLineWebhook(request, env) {
       // bot 進群/發言者/成員進出記錄（不記訊息內容）；表未建或失敗不影響指令與 200
       await logGroupWebhookEvent(env, ev).catch((e) =>
         console.error("group log failed", String(e && e.message || e)));
+      // 綁定群組圖片 → 背景抓圖轉 Telegram，不拖慢 webhook 回應
+      if (ev.type === "message" && ev.message?.type === "image") {
+        const p = forwardGroupImageToTelegram(env, ev)
+          .catch((e) => console.error("group image forward failed", String(e && e.message || e)));
+        if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
+        continue;
+      }
       if (ev.type !== "message" || ev.message?.type !== "text") continue;
       if (s(ev.message.text).trim() !== "阿清旅遊") continue;
       // 進行中定義同前端 list.js：event_date 今天以前才算過期，沒填日期不算過期；日期近到遠、沒日期排最後。
@@ -1680,7 +1788,7 @@ export default {
         } });
       }
       if (path === "/api/line/webhook" && method === "POST") {
-        return handleLineWebhook(request, env);
+        return handleLineWebhook(request, env, ctx);
       }
       if (path === "/api/telegram/webhook" && method === "POST") {
         return handleTelegramWebhook(request, env);
