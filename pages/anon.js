@@ -40,7 +40,7 @@ window.PAGES["anon"] = {
     let data = null;
     const revealed = new Set();
     let countdownTimer = null;
-    let expiryReloaded = false;
+    const expiryReloadedIds = new Set();
 
     // 後端 expiresAt 是台北時間字串（YYYY/MM/DD HH:mm:ss）；也相容 ISO 字串。
     function parseExpiresAt(value) {
@@ -62,16 +62,17 @@ window.PAGES["anon"] = {
     }
 
     function updateCountdowns() {
-      let hasExpired = false;
+      let hasNewExpired = false;
       el().querySelectorAll("[data-anon-expires]").forEach((node) => {
         const expiresAt = node.getAttribute("data-anon-expires");
+        const postId = node.getAttribute("data-anon-post-id");
         node.textContent = `到期清除：${formatCountdown(expiresAt)}`;
-        if (parseExpiresAt(expiresAt) <= Date.now()) hasExpired = true;
+        if (parseExpiresAt(expiresAt) <= Date.now() && !expiryReloadedIds.has(postId)) {
+          expiryReloadedIds.add(postId);
+          hasNewExpired = true;
+        }
       });
-      if (hasExpired && !expiryReloaded) {
-        expiryReloaded = true;
-        setTimeout(load, 1000);
-      }
+      if (hasNewExpired) setTimeout(load, 1000);
     }
 
     function startCountdowns() {
@@ -161,7 +162,7 @@ window.PAGES["anon"] = {
             `<div class="an-comment"><b>${escHtml(c.anonName)}</b>：${escHtml(c.text)}</div>`).join("")}</div>
           <div class="an-row"><input class="an-in" id="anComment-${p.id}" placeholder="匿名留言…" maxlength="200" style="flex:3;">
             <button class="btn btn-teal" data-comment="${p.id}">送出</button></div>
-          <p style="color:#aaa;font-size:.78rem;margin:0;" data-anon-expires="${escHtml(p.expiresAt)}">到期清除：${escHtml(formatCountdown(p.expiresAt))}</p>
+          <p style="color:#aaa;font-size:.78rem;margin:0;" data-anon-expires="${escHtml(p.expiresAt)}" data-anon-post-id="${escHtml(p.id)}">到期清除：${escHtml(formatCountdown(p.expiresAt))}</p>
         </div>`).join("");
       el().innerHTML = head + `
         <p>你的匿名名：<b>${escHtml(data.myName || "")}</b>（每天 00:00 換名，舊貼文不變）</p>
