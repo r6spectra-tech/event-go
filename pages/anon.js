@@ -28,8 +28,11 @@ window.PAGES["anon"] = {
     ".an-lb img.main{position:absolute;left:50%;top:50%;display:block;width:auto;height:auto;max-width:100%;max-height:100%;transform:translate(-50%,-50%);transform-origin:0 0;will-change:transform;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}",
     ".an-zoom-hint{font-size:.78rem;color:#bbb;text-align:center;margin:6px 0 0}",
     ".an-lb .btn-ghost{background:#fff;color:#17233D;border-color:#fff}",
-    ".an-modal{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:18px}",
-    ".an-modal-box{background:#fff;color:#17233D;border-radius:16px;padding:18px;max-width:420px;width:100%;line-height:1.7}",
+    ".an-modal{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:12px;box-sizing:border-box}",
+    ".an-modal-box{background:#fff;color:#17233D;border-radius:16px;padding:14px 16px;max-width:420px;width:100%;line-height:1.6;box-sizing:border-box;max-height:calc(100dvh - 24px);overflow-y:auto}",
+    /* 上傳預覽限高：直式圖 width:100% 會撐滿整個畫面，把說明欄與上傳鈕推到看不見、
+       沒辦法完成上傳；限高 32dvh + contain 讓預覽、文字、宣告、按鈕一頁看完。 */
+    ".an-up-preview{display:block;width:auto;max-width:100%;height:auto;max-height:32dvh;object-fit:contain;margin:0 auto;border-radius:12px;background:#f4f1e8}",
     ".an-flag{background:#ffe3e3;border-radius:8px;padding:6px 10px;font-size:.85rem;margin:6px 0}",
   ].join(""),
   html: '<div class="an-wrap" id="anRoot">載入匿名照片牆中…</div>',
@@ -412,6 +415,24 @@ window.PAGES["anon"] = {
       });
     }
 
+    /* 沒輸入文字時，依本活動匿名名主題隨機產生一段當標題（說明文字與浮水印共用同一句）。 */
+    const ANON_RANDOM_CAPTIONS = {
+      animal: ["今天的我像隻好奇的小動物", "悄悄探頭，看看大家在做什麼", "尾巴搖一搖，心情就好了", "躲在角落觀察中", "毛茸茸的快樂來了"],
+      fruit: ["甜甜的一天，來顆水果吧", "酸酸甜甜就是今天", "清爽一下，心情大好", "多汁的回憶，慢慢品嚐", "今天也要像水果一樣新鮮"],
+      weather: ["今天的天空有點故事", "微風吹過，留下這一刻", "抬頭看看，雲在散步", "陽光正好，心情正好", "晚霞把今天染成溫柔的顏色"],
+      plant: ["慢慢長大，也是一種浪漫", "今天也要向著陽光", "葉子輕輕搖，心也靜下來", "花開的時候，記得微笑", "綠意盎然的一天"],
+      food: ["看到好吃的就忍不住分享", "今天的快樂是吃出來的", "香氣四溢，幸福滿滿", "這一口，值得被記住", "肚子餓的時候什麼都好吃"],
+      space: ["星星不說話，但我有話想說", "今晚的月亮特別圓", "把心事寄給銀河", "我們都是宇宙裡的小星球", "流星劃過，許個願吧"],
+      japan: ["櫻花落下的速度，剛剛好", "來杯抹茶，慢慢過今天", "溫泉的熱氣，療癒人心", "花火綻放的那一瞬間", "招財貓說今天會有好運"],
+      america: ["公路旅行，心在路上", "自由的風，吹向遠方", "今天也要勇敢出發", "大峽谷的風景，一生難忘", "陽光、海灘、好心情"],
+      cultivation: ["道友請留步，此地靈氣充沛", "今日修煉，略有小成", "劍光一閃，心境清明", "閉關多日，今日出關", "天道酬勤，慢慢來"],
+      anime: ["今天也要守護大家的笑容", "冒險即將開始，準備好了嗎", "魔法少女的日常碎片", "夥伴們，出發吧", "這一幕，像動畫一樣美好"],
+    };
+    function randomCaption() {
+      const list = ANON_RANDOM_CAPTIONS[(data && data.theme) || "animal"] || ANON_RANDOM_CAPTIONS.animal;
+      return list[Math.floor(Math.random() * list.length)];
+    }
+
     /* 浮水印：隨機四個角之一，文字「標題 by 匿名者 YYYY/MM/DD」，不印活動名
        （怕爭議照片扯到活動）。縮圖與大圖用同一個角，壓縮時直接印進 canvas，
        截圖外流也帶著匿名名。 */
@@ -475,10 +496,10 @@ window.PAGES["anon"] = {
         modal.className = "an-modal";
         modal.innerHTML = `<div class="an-modal-box">
           <h3 style="margin:0 0 8px;">上傳匿名照片</h3>
-          <img src="${previewUrl}" style="width:100%;border-radius:12px;">
-          <p style="margin:10px 0 4px;">說明文字（不遮罩，會送 AI 審核，最多 100 字）</p>
-          <textarea class="an-in" id="anCaption" maxlength="100" rows="2" placeholder="想說什麼…"></textarea>
-          <p style="font-size:.88rem;">照片全遮罩、24 小時後自動清除，並會印上「標題 by 你的匿名名 日期」浮水印。請勿散布色情、暴力、政治、詐騙等不當內容，照片與文字都會送 AI 審核。</p>
+          <img class="an-up-preview" src="${previewUrl}" alt="">
+          <p style="margin:8px 0 4px;">說明文字（不遮罩，會送 AI 審核，最多 100 字）</p>
+          <textarea class="an-in" id="anCaption" maxlength="100" rows="2" placeholder="想說什麼…（留空會依主題隨機產生一段）"></textarea>
+          <p style="font-size:.85rem;margin:6px 0;">照片全遮罩、24 小時後自動清除，並會印上「標題 by 你的匿名名 日期」浮水印；沒輸入文字會依主題隨機產生標題。請勿散布色情、暴力、政治、詐騙等不當內容，照片與文字都會送 AI 審核。</p>
           <label style="display:flex;gap:8px;align-items:flex-start;">
             <input type="checkbox" id="anDecl" style="width:20px;height:20px;">
             <span>我已閱讀並同意以上宣告</span></label>
@@ -493,7 +514,13 @@ window.PAGES["anon"] = {
           okBtn.disabled = true;
           modal.querySelector("#anUpMsg").textContent = "壓縮上傳中，請勿關閉頁面…";
           try {
-            const caption = modal.querySelector("#anCaption").value.trim();
+            // 沒輸入文字：依主題隨機產生一段，填回欄位讓使用者看得到，
+            // 說明文字與浮水印標題用同一句。
+            let caption = modal.querySelector("#anCaption").value.trim();
+            if (!caption) {
+              caption = randomCaption();
+              modal.querySelector("#anCaption").value = caption;
+            }
             // 浮水印含標題，標題確定後才壓：縮圖不用預覽那張，重新壓並印字；
             // 角落每張上傳隨機抽一次，縮圖與大圖同角。
             const watermark = { text: watermarkText(caption), corner: Math.floor(Math.random() * 4) };
