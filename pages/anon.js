@@ -428,9 +428,28 @@ window.PAGES["anon"] = {
       cultivation: ["道友請留步，此地靈氣充沛", "今日修煉，略有小成", "劍光一閃，心境清明", "閉關多日，今日出關", "天道酬勤，慢慢來"],
       anime: ["今天也要守護大家的笑容", "冒險即將開始，準備好了嗎", "魔法少女的日常碎片", "夥伴們，出發吧", "這一幕，像動畫一樣美好"],
     };
+    // 亂數用 crypto（LIFF webview 的 Math.random 曾連續抽到同一角），
+    // 並避開上一次的結果，保證每次上傳角落與隨機句都換新。
+    function randInt(n) {
+      if (window.crypto && crypto.getRandomValues) {
+        const a = new Uint32Array(1); crypto.getRandomValues(a); return a[0] % n;
+      }
+      return Math.floor(Math.random() * n);
+    }
     function randomCaption() {
       const list = ANON_RANDOM_CAPTIONS[(data && data.theme) || "animal"] || ANON_RANDOM_CAPTIONS.animal;
-      return list[Math.floor(Math.random() * list.length)];
+      let last = ""; try { last = localStorage.getItem("anonLastCaption") || ""; } catch (e) {}
+      const pool = list.length > 1 ? list.filter((s) => s !== last) : list;
+      const picked = pool[randInt(pool.length)];
+      try { localStorage.setItem("anonLastCaption", picked); } catch (e) {}
+      return picked;
+    }
+    function nextWatermarkCorner() {
+      let last = -1; try { const v = localStorage.getItem("anonLastCorner"); if (v !== null) last = Number(v); } catch (e) {}
+      const pool = [0, 1, 2, 3].filter((c) => c !== last);
+      const corner = pool[randInt(pool.length)];
+      try { localStorage.setItem("anonLastCorner", String(corner)); } catch (e) {}
+      return corner;
     }
 
     /* 浮水印：隨機四個角之一，文字「#編號 標題 by 匿名者 YYYY/MM/DD HH:MM」，不印活動名
@@ -548,7 +567,7 @@ window.PAGES["anon"] = {
             // 角落每張上傳隨機抽一次，縮圖與大圖同角。
             const postId = newPostId();
             const code = anonPostCode(postId);
-            const watermark = { text: watermarkText(caption, code), corner: Math.floor(Math.random() * 4) };
+            const watermark = { text: watermarkText(caption, code), corner: nextWatermarkCorner() };
             thumb = await compress(file, 400, 0.7, watermark);
             const large = await compress(file, 1600, 0.8, watermark);
             const form = new FormData();
