@@ -39,6 +39,46 @@ window.PAGES["anon"] = {
     const el = () => document.getElementById("anRoot");
     let data = null;
     const revealed = new Set();
+    let countdownTimer = null;
+    let expiryReloaded = false;
+
+    // 後端 expiresAt 是台北時間字串（YYYY/MM/DD HH:mm:ss）；也相容 ISO 字串。
+    function parseExpiresAt(value) {
+      const text = String(value || "").trim();
+      const taipei = text.match(/^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2})$/);
+      if (taipei) {
+        return Date.parse(`${taipei[1]}-${taipei[2]}-${taipei[3]}T${taipei[4]}:${taipei[5]}:${taipei[6]}+08:00`);
+      }
+      return Date.parse(text);
+    }
+
+    function formatCountdown(expiresAt) {
+      const expiresMs = parseExpiresAt(expiresAt);
+      if (!Number.isFinite(expiresMs)) return String(expiresAt || "");
+      const remainSeconds = Math.max(0, Math.ceil((expiresMs - Date.now()) / 1000));
+      if (remainSeconds > 3600) return `${Math.floor(remainSeconds / 3600)}小時`;
+      if (remainSeconds >= 60) return `${Math.floor(remainSeconds / 60)}分鐘`;
+      return `00:${String(remainSeconds).padStart(2, "0")}`;
+    }
+
+    function updateCountdowns() {
+      let hasExpired = false;
+      el().querySelectorAll("[data-anon-expires]").forEach((node) => {
+        const expiresAt = node.getAttribute("data-anon-expires");
+        node.textContent = `到期清除：${formatCountdown(expiresAt)}`;
+        if (parseExpiresAt(expiresAt) <= Date.now()) hasExpired = true;
+      });
+      if (hasExpired && !expiryReloaded) {
+        expiryReloaded = true;
+        setTimeout(load, 1000);
+      }
+    }
+
+    function startCountdowns() {
+      if (countdownTimer) clearInterval(countdownTimer);
+      updateCountdowns();
+      countdownTimer = setInterval(updateCountdowns, 1000);
+    }
 
     async function load() {
       try {
@@ -121,13 +161,13 @@ window.PAGES["anon"] = {
             `<div class="an-comment"><b>${escHtml(c.anonName)}</b>：${escHtml(c.text)}</div>`).join("")}</div>
           <div class="an-row"><input class="an-in" id="anComment-${p.id}" placeholder="匿名留言…" maxlength="200" style="flex:3;">
             <button class="btn btn-teal" data-comment="${p.id}">送出</button></div>
-          <p style="color:#aaa;font-size:.78rem;margin:0;">到期清除：${escHtml(p.expiresAt)}</p>
+          <p style="color:#aaa;font-size:.78rem;margin:0;" data-anon-expires="${escHtml(p.expiresAt)}">到期清除：${escHtml(formatCountdown(p.expiresAt))}</p>
         </div>`).join("");
       el().innerHTML = head + `
         <p>你的匿名名：<b>${escHtml(data.myName || "")}</b>（每天 00:00 換名，舊貼文不變）</p>
         <div class="an-note">照片全遮罩，24 小時後自動清除。文字不遮罩，照片與文字都會送 AI 審核。</div>
         ${posts || '<p style="color:#888;">目前還沒有貼文，來發第一張吧。</p>'}`;
-      bindHead(); bindPosts();
+      bindHead(); bindPosts(); startCountdowns();
     }
 
     function bindHead() {
