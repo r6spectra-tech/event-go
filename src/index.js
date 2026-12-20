@@ -696,7 +696,7 @@ function pollEntryBubble(env, poll, actTitle) {
 }
 function checkinEntryBubble(env, act, round) {
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
-  return entryFlexBubble(env, { title: `🚌 上車報到（第 ${round} 次）`, act,
+  return entryFlexBubble(env, { title: "🚌 上車報到", act,
     desc: "本按鈕僅限管理者跟車長點擊；一般乘客請用車長分享的報到卡報到。",
     buttons: [{ label: "立即報到", uri: `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=checkin&round=${round}&gate=leader` }] });
 }
@@ -1194,12 +1194,12 @@ async function handleLineWebhook(request, env, ctx) {
       // 一對一/未綁群組回進行中活動輪播（匿名只列已開啟的），點卡進對應頁。
       const cmd = s(ev.message.text).trim();
 
-      // 新指令：/指令 /行程 /調查 /點歌 /我的活動 /小飛機 /報到（可不加斜線）
+      // 新指令：/指令 /行程 /調查 /點歌 /我的活動 /小飛機 /報到（必須加斜線；阿清旅遊除外）
       // /行程 /調查 /點歌限定綁定活動，未綁定回未綁定 Flex；
       // 其餘一對一/未綁群組回進行中活動輪播/入口卡。
       const cmdName = cmd.replace(/^\//, "");
       // /行程（併入原 /當日行程）：預設今天；/行程2、/行程 2 看第 N 天多頁 Flex。
-      const dayCmd = cmd.match(/^\/?(?:行程|當日行程)(?:\s*第?\s*(\d{1,2})\s*天?)?$/);
+      const dayCmd = cmd.match(/^\/(?:行程|當日行程)(?:\s*第?\s*(\d{1,2})\s*天?)?$/);
       if (dayCmd) {
         const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
         if (!boundAct) {
@@ -1217,7 +1217,7 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      if (["指令","說明","調查","點歌","我的活動","小飛機","報到"].includes(cmdName)) {
+      if (cmd.startsWith("/") && ["指令","說明","調查","點歌","我的活動","小飛機","報到"].includes(cmdName)) {
         const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
         if (cmdName === "指令" || cmdName === "說明") {
           await replyFlexOrText(env, ev.replyToken, "可用指令", commandListBubble(env),
@@ -1287,8 +1287,8 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      const isPhotosCmd = ["/活動相簿","活動相簿"].includes(cmd);
-      const isAnonCmd = ["/匿名照片","匿名照片","/匿名板","匿名板"].includes(cmd);
+      const isPhotosCmd = cmd === "/活動相簿";
+      const isAnonCmd = ["/匿名照片","/匿名板"].includes(cmd);
       if (isPhotosCmd || isAnonCmd) {
         const label = isPhotosCmd ? "活動相簿" : "匿名照片牆";
         const page = isPhotosCmd ? "photos" : "anon";
