@@ -15,3 +15,4 @@ group-log-page.js
 pages/day.js
 pages/photos.js
 pages/backup.js
+pages/anon.js

@@ -867,6 +867,30 @@ async function handleLineWebhook(request, env, ctx) {
         continue;
       }
       if (ev.type !== "message" || ev.message?.type !== "text") continue;
+      if (["/匿名板","匿名板"].includes(s(ev.message.text).trim())) {
+        const gid = ev.source && ev.source.groupId;
+        let boundAct = null;
+        if (gid) {
+          try { boundAct = await env.DB.prepare(
+            `SELECT a.* FROM activity_group_bindings b JOIN activities a ON a.id=b.activity_id
+             WHERE b.group_id=? ORDER BY b.bound_at DESC LIMIT 1`).bind(gid).first(); } catch {}
+        }
+        if (!boundAct) {
+          await replyLine(env, ev.replyToken, [{type:"text",
+            text:"請在已綁定活動的群組輸入 /匿名板，或從活動頁進入匿名照片牆。"}]);
+        } else {
+          const st = await anonSettings(env, boundAct.id).catch(()=>({enabled:false}));
+          if (!st.enabled) {
+            await replyLine(env, ev.replyToken, [{type:"text",text:"本活動匿名照片牆尚未開啟。"}]);
+          } else {
+            const sent = await replyLine(env, ev.replyToken, [
+              {type:"flex",altText:"匿名照片牆",contents:anonFlexBubble(env,boundAct)}]);
+            if (!sent.ok && !sent.skipped) await replyLine(env, ev.replyToken,
+              [{type:"text",text:"匿名照片牆\n"+liffUrl(env,`page=anon&id=${encodeURIComponent(boundAct.id)}`)}]);
+          }
+        }
+        continue;
+      }
       if (s(ev.message.text).trim() !== "阿清旅遊") continue;
       // 進行中定義同前端 list.js：event_date 今天以前才算過期，沒填日期不算過期；日期近到遠、沒日期排最後。
       const { results } = await env.DB.prepare(
@@ -2085,6 +2109,159 @@ async function servePhotoFile(request,env,ctx,id,kind){
     "cache-control":isPublic?"public, max-age=31536000, immutable":"private, max-age=600"}});
 }
 
+
+// ---------- 匿名照片牆（?page=anon）：24 小時、全遮罩、活動隔離 ----------
+// 前台匿名（主題隨機名），後台保留 user_id 供管理者查核；UI 文案不提管理者可查。
+// 遮罩由後端強制：未通過出生年月日成年驗證前，列表不回任何真圖 URL，
+// 簽名連結只在驗證後發放（10 分鐘效期）。AI 標記（照片或文字）先不上牆，
+// TG 通知管理者下架/放行。到期由 cron 與列表讀取時清理 D1 + R2。
+const ANON_THEMES = {
+  animal: ["快樂","勇敢","溫柔","機靈","悠閒","熱情","沉穩","活潑","好奇","可靠","閃亮","自在","狐狸","貓頭鷹","海豚","企鵝","熊貓","兔子","麋鹿","海獺","柴犬","貓咪","鯨魚","松鼠","刺蝟","無尾熊","長頸鹿","河馬","章魚","海龜","鸚鵡"],
+  fruit: ["甜甜","酸酸","清爽","多汁","香香","脆脆","軟軟","冰涼","西瓜","芒果","鳳梨","葡萄","草莓","檸檬","水蜜桃","哈密瓜","奇異果","藍莓","櫻桃","蘋果","香蕉","橘子","荔枝","龍眼","柿子"],
+  weather: ["晴空","微風","細雨","暖陽","星空","彩虹","晨霧","晚霞","雪花","海風","雲朵","月光","雷陣雨","涼風","朝陽","銀河","流星","極光","薄霧","清風"],
+  plant: ["櫻花","楓葉","松樹","竹子","向日葵","薰衣草","茉莉","桂花","梅花","蘭花","荷花","銀杏","杜鵑","山茶","雛菊","薄荷","迷迭香","尤加利"],
+  food: ["珍珠奶茶","鹹酥雞","滷肉飯","小籠包","牛肉麵","蚵仔煎","豆花","雞排","蔥油餅","刈包","肉圓","碗粿","米糕","燒餅","油條","蛋餅","飯糰","地瓜球"],
+  space: ["水星","金星","火星","木星","土星","天王星","海王星","獵戶座","天琴座","天鵝座","仙女座","英仙座","雙子座","巨蟹座","獅子座","天秤座","射手座","摩羯座","水瓶座","雙魚座"],
+  japan: ["櫻花","抹茶","溫泉","忍者","武士","巫女","富士山","京都","奈良鹿","招財貓","鯛魚燒","糰子","浴衣","花火","鳥居","壽司","拉麵","章魚燒"],
+  america: ["牛仔","公路","漢堡","自由女神","好萊塢","大峽谷","黃石","拉斯維加斯","紐約客","加州陽光","德州牛仔","阿拉斯加","夏威夷","邁阿密","芝加哥","波士頓"],
+  cultivation: ["煉氣","築基","結丹","元嬰","化神","渡劫","飛升","劍修","丹修","陣法師","符師","散修","宗主","長老","真人","道友","靈獸","法寶"],
+  anime: ["魔法少女","機甲駕駛","忍者學徒","劍士","弓箭手","治癒師","鍊金術士","召喚師","吟遊詩人","盜賊","騎士","賢者","精靈","矮人","獸人","龍騎士"],
+};
+const ANON_THEME_LABELS = {animal:"動物",fruit:"水果",weather:"天氣",plant:"植物",food:"食物",space:"星球星座",japan:"日式",america:"美式",cultivation:"修真",anime:"動漫職業"};
+async function anonSettings(env, activityId){
+  try{
+    const r=await env.DB.prepare("SELECT * FROM anon_wall_settings WHERE activity_id=?").bind(activityId).first();
+    return {enabled:Boolean(r&&Number(r.enabled)),theme:(r&&ANON_THEMES[r.theme])?r.theme:"animal",tableReady:true};
+  }catch(e){ if(photoTableMissing(e)) return {enabled:false,theme:"animal",tableReady:false}; throw e; }
+}
+async function anonHashNum(str){
+  const d=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(str));
+  const b=new Uint8Array(d); return (b[0]*16777216+b[1]*65536+b[2]*256+b[3])>>>0;
+}
+// 每天 00:00（台北）換名：day_key 用台北日期；舊貼文存的是發文當下名字，不受影響
+async function ensureAnonName(env, activityId, userId, theme){
+  const dayKey=todayTaipei();
+  const exist=await photoQuery(()=>env.DB.prepare(
+    "SELECT anon_name FROM anon_names WHERE activity_id=? AND user_id=? AND day_key=?")
+    .bind(activityId,userId,dayKey).first());
+  if(exist) return exist.anon_name;
+  const words=ANON_THEMES[theme]||ANON_THEMES.animal;
+  const n=await anonHashNum(`${activityId}|${userId}|${dayKey}|${theme}`);
+  let name=words[n%words.length]+words[Math.floor(n/words.length)%words.length];
+  if(name.length<3) name=words[n%words.length]+"夥伴";
+  // 同日同活動撞名加尾號
+  const taken=(await env.DB.prepare(
+    "SELECT anon_name FROM anon_names WHERE activity_id=? AND day_key=?").bind(activityId,dayKey).all()).results
+    .map(r=>r.anon_name);
+  if(taken.includes(name)){ let i=2; while(taken.includes(name+i)) i++; name=name+i; }
+  await env.DB.prepare("INSERT OR IGNORE INTO anon_names (activity_id,user_id,day_key,anon_name) VALUES (?,?,?,?)")
+    .bind(activityId,userId,dayKey,name).run();
+  const row=await env.DB.prepare("SELECT anon_name FROM anon_names WHERE activity_id=? AND user_id=? AND day_key=?")
+    .bind(activityId,userId,dayKey).first();
+  return row?row.anon_name:name;
+}
+async function anonAgeVerified(env, activityId, userId){
+  try{ return Boolean(await env.DB.prepare(
+    "SELECT 1 AS x FROM age_confirmations WHERE user_id=? AND activity_id=?").bind(userId,activityId).first()); }
+  catch{ return false; }
+}
+async function canAccessAnon(env, activityId, user){
+  if(await isManagerUser(env,user.userId).catch(()=>false)) return true;
+  if(await isRegistered(env,activityId,user.userId).catch(()=>false)) return true;
+  const m=await activityMembership(env,activityId,user.userId).catch(()=>null);
+  return Boolean(m&&m.isMember);
+}
+async function cleanupExpiredAnon(env){
+  let rows=[];
+  try{ rows=(await env.DB.prepare("SELECT id,thumb_key,large_key FROM anon_posts WHERE expires_at<? LIMIT 200")
+    .bind(nowIso()).all()).results; }catch{ return 0; }
+  for(const r of rows){
+    if(env.PHOTOS){ await env.PHOTOS.delete(r.thumb_key).catch(()=>{}); await env.PHOTOS.delete(r.large_key).catch(()=>{}); }
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM anon_likes WHERE post_id=?").bind(r.id),
+      env.DB.prepare("DELETE FROM anon_comments WHERE post_id=?").bind(r.id),
+      env.DB.prepare("DELETE FROM anon_posts WHERE id=?").bind(r.id),
+    ]).catch(()=>{});
+  }
+  return rows.length;
+}
+// 文字 AI 審查：設 ANON_TEXT_AI_MODEL 才跑；未設 skipped（不假裝有審）
+async function aiReviewText(env,text){
+  if(!text||!env.AI||!env.ANON_TEXT_AI_MODEL) return {status:"skipped",flagged:false};
+  try{
+    const r=await env.AI.run(env.ANON_TEXT_AI_MODEL,{messages:[
+      {role:"system",content:"判斷這段中文是否含色情、暴力、政治煽動或詐騙內容，只回 JSON {\"flagged\":true/false}"},
+      {role:"user",content:text}]});
+    const flagged=/\"flagged\"\s*:\s*true/.test(JSON.stringify(r));
+    return {status:flagged?"flagged":"passed",flagged};
+  }catch(e){ console.log("anon text ai failed",String(e&&e.message||e)); return {status:"error",flagged:false}; }
+}
+async function signedAnonUrl(env,postId,kind){
+  const exp=Math.floor(Date.now()/1000)+PHOTO_URL_TTL;
+  const sig=await hmacHex(photoSigningSecret(env),`anon/${postId}/${kind}/${exp}`);
+  return `/api/anon/file/${encodeURIComponent(postId)}/${kind}?exp=${exp}&sig=${sig.slice(0,32)}`;
+}
+async function serveAnonFile(request,env,id,kind){
+  requireR2(env);
+  const url=new URL(request.url);
+  const exp=Number(url.searchParams.get("exp"))||0, sig=url.searchParams.get("sig")||"";
+  const expect=(await hmacHex(photoSigningSecret(env),`anon/${id}/${kind}/${exp}`)).slice(0,32);
+  if(!exp||exp<Math.floor(Date.now()/1000)||sig!==expect)
+    throw new ApiError(403,"照片連結已過期，請回匿名照片牆重新開啟");
+  const row=await photoQuery(()=>env.DB.prepare("SELECT * FROM anon_posts WHERE id=?").bind(id).first());
+  if(!row||row.expires_at<nowIso()||row.ai_status==="removed") throw new ApiError(404,"照片不存在或已過期");
+  const obj=await env.PHOTOS.get(kind==="thumb"?row.thumb_key:row.large_key);
+  if(!obj) throw new ApiError(404,"照片檔案不存在");
+  return new Response(obj.body,{headers:{"content-type":"image/jpeg","cache-control":"private, max-age=600"}});
+}
+async function handleAnonUpload(request,env,ctx,activityId){
+  const user=await authenticate(request,env); requireR2(env);
+  await assertPhotoUploadAllowed(env);
+  const act=await getActivityRow(env,activityId); if(!act) throw new ApiError(404,"找不到這個活動");
+  const settings=await anonSettings(env,activityId);
+  if(!settings.tableReady) throw new ApiError(503,"匿名照片牆尚未啟用（請管理者執行 import-anon SQL）");
+  if(!settings.enabled) throw new ApiError(403,"本活動匿名照片牆尚未開啟");
+  if(!(await canAccessAnon(env,activityId,user))) throw new ApiError(403,"僅本活動成員可使用匿名照片牆");
+  const form=await request.formData();
+  const thumb=form.get("thumb"), large=form.get("large");
+  if(!thumb||!large||typeof thumb.arrayBuffer!=="function") throw new ApiError(400,"缺少縮圖或大圖");
+  if(thumb.size>300*1024||large.size>2*1024*1024) throw new ApiError(400,"照片檔案過大，請重新選擇");
+  const caption=s(form.get("caption")).trim().slice(0,100);
+  const mine=await photoQuery(()=>env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM anon_posts WHERE activity_id=? AND user_id=? AND expires_at>=?")
+    .bind(activityId,user.userId,nowIso()).first());
+  if(Number(mine.n)>=30) throw new ApiError(409,"匿名牆每人同時最多 30 張（24 小時後自動清除）");
+  const id=crypto.randomUUID();
+  const thumbKey=`anon/${activityId}/${id}-thumb.jpg`, largeKey=`anon/${activityId}/${id}-large.jpg`;
+  const thumbBytes=await thumb.arrayBuffer(), largeBytes=await large.arrayBuffer();
+  const [aiPhoto,aiText]=await Promise.all([aiReviewPhoto(env,thumbBytes),aiReviewText(env,caption)]);
+  const flagged=aiPhoto.flagged||aiText.flagged;
+  await env.PHOTOS.put(thumbKey,thumbBytes,{httpMetadata:{contentType:"image/jpeg"}});
+  await env.PHOTOS.put(largeKey,largeBytes,{httpMetadata:{contentType:"image/jpeg"}});
+  const anonName=await ensureAnonName(env,activityId,user.userId,settings.theme);
+  const now=Date.now();
+  await photoQuery(()=>env.DB.prepare(
+    `INSERT INTO anon_posts (id,activity_id,user_id,anon_name,caption,thumb_key,large_key,ai_status,expires_at,created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?)`).bind(id,activityId,user.userId,anonName,caption,thumbKey,largeKey,
+      flagged?"flagged":(aiPhoto.status==="passed"||aiText.status==="passed"?"passed":"skipped"),
+      new Date(now+86400000).toISOString(),new Date(now).toISOString()).run());
+  await recordPhotoUsage(ctx,env,thumbBytes.byteLength+largeBytes.byteLength);
+  if(flagged) notifyTelegram(ctx,env,
+    `🕶️ 匿名牆 AI 標記：活動「${s(act.title)}」，匿名名 ${anonName}，貼文已先不上牆。請至匿名照片牆管理區下架或放行。`);
+  return json({ok:true,id,anonName,flagged,
+    message:flagged?"內容經 AI 標記，暫不上牆，管理者確認後才會顯示":"已上傳，24 小時後自動清除"});
+}
+function anonFlexBubble(env,act){
+  return {type:"bubble",body:{type:"box",layout:"vertical",spacing:"sm",contents:[
+    {type:"text",text:"🕶️ 匿名照片牆",weight:"bold",size:"lg",wrap:true},
+    {type:"text",text:s(act.title)||"活動",size:"sm",color:"#888888",wrap:true},
+    {type:"text",text:"照片全遮罩、24 小時後自動清除。前台匿名顯示，點開需輸入出生年月日確認成年。",size:"md",wrap:true},
+  ]},footer:{type:"box",layout:"vertical",contents:[
+    {type:"button",style:"primary",color:"#17233D",height:"sm",
+     action:{type:"uri",label:"進入匿名照片牆",uri:liffUrl(env,`page=anon&id=${encodeURIComponent(act.id)}`)}},
+  ]}};
+}
+
 // ---------- 路由 ----------
 export default {
   async scheduled(event, env, ctx) {
@@ -2095,6 +2272,7 @@ export default {
     // 群組指令完全沒回覆且無錯誤。每分鐘重設一次確保指向本站。
     ctx.waitUntil(ensureTelegramWebhook(env,
       env.TELEGRAM_WEBHOOK_ORIGIN || "https://event-go.r6spectra.workers.dev"));
+    ctx.waitUntil(cleanupExpiredAnon(env).catch(()=>{}));
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -2137,6 +2315,10 @@ export default {
       }
       const photoUploadMatch = path.match(/^\/api\/activities\/([^/]+)\/photos\/upload$/);
       if (method === "POST" && photoUploadMatch) return await handlePhotoUpload(request, env, ctx, decodeURIComponent(photoUploadMatch[1]));
+      const anonFileMatch = path.match(/^\/api\/anon\/file\/([^/]+)\/(thumb|large)$/);
+      if (method === "GET" && anonFileMatch) return await serveAnonFile(request, env, decodeURIComponent(anonFileMatch[1]), anonFileMatch[2]);
+      const anonUploadMatch = path.match(/^\/api\/activities\/([^/]+)\/anon\/upload$/);
+      if (method === "POST" && anonUploadMatch) return await handleAnonUpload(request, env, ctx, decodeURIComponent(anonUploadMatch[1]));
       const coverUploadMatch = path.match(/^\/api\/activities\/([^/]+)\/cover-upload$/);
       if (method === "POST" && coverUploadMatch) return await handleCoverUpload(request, env, decodeURIComponent(coverUploadMatch[1]));
       const body = ["POST", "PUT", "PATCH", "DELETE"].includes(method)
@@ -3239,6 +3421,159 @@ export default {
         }
         await recordBackupCardMember(env, id, user.userId, user.displayName);
         return json({ ok: true, botUrl: `https://t.me/rainbow_mission_bot?start=inv_${code}` });
+      }
+
+
+      // ===== 匿名照片牆 =====
+      if (id && seg[3] === "anon" && seg.length >= 4) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const user = await authenticate(request, env);
+        const isMgr = await isManagerUser(env, user.userId).catch(() => false);
+        const settings = await anonSettings(env, id);
+        if (method === "POST" && seg[4] === "settings") {
+          if (!isMgr) throw new ApiError(403, "只有管理者可以開關匿名照片牆");
+          const theme = ANON_THEMES[s(body.theme)] ? s(body.theme) : settings.theme;
+          await photoQuery(() => env.DB.prepare(
+            `INSERT INTO anon_wall_settings (activity_id,enabled,theme,updated_at) VALUES (?,?,?,?)
+             ON CONFLICT(activity_id) DO UPDATE SET enabled=excluded.enabled,theme=excluded.theme,updated_at=excluded.updated_at`)
+            .bind(id, body.enabled ? 1 : 0, theme, nowIso()).run());
+          return json({ ok: true, enabled: Boolean(body.enabled), theme });
+        }
+        if (!settings.tableReady)
+          return json({ ok: true, tableReady: false, enabled: false, isManager: isMgr,
+            activityTitle: s(act.title), themes: ANON_THEME_LABELS, posts: [] });
+        if (method === "GET" && seg.length === 4) {
+          if (settings.enabled || isMgr) {
+            if (!(await canAccessAnon(env, id, user)))
+              throw new ApiError(403, "僅本活動成員可進入匿名照片牆");
+          }
+          await cleanupExpiredAnon(env).catch(() => {});
+          const ageVerified = await anonAgeVerified(env, id, user.userId);
+          let posts = [];
+          if (settings.enabled || isMgr) {
+            const rows = (await photoQuery(() => env.DB.prepare(
+              `SELECT p.*,(SELECT COUNT(*) FROM anon_likes l WHERE l.post_id=p.id) AS like_count
+               FROM anon_posts p WHERE p.activity_id=? AND p.expires_at>=? AND p.ai_status<>'removed'
+               ORDER BY p.created_at DESC LIMIT 200`).bind(id, nowIso()).all())).results;
+            for (const r of rows) {
+              const flagged = r.ai_status === "flagged";
+              if (flagged && !isMgr && r.user_id !== user.userId) continue; // AI 標記先不上牆
+              const comments = (await env.DB.prepare(
+                "SELECT user_id,anon_name,text,created_at FROM anon_comments WHERE post_id=? ORDER BY created_at")
+                .bind(r.id).all()).results.map((c) => ({
+                  anonName: s(c.anon_name), text: s(c.text),
+                  createdAt: formatTaipei(c.created_at), mine: c.user_id === user.userId }));
+              const myLike = Boolean(await env.DB.prepare(
+                "SELECT 1 AS x FROM anon_likes WHERE post_id=? AND user_id=?").bind(r.id, user.userId).first());
+              posts.push({ id: r.id, anonName: s(r.anon_name), caption: s(r.caption),
+                likeCount: Number(r.like_count) || 0, myLike, comments,
+                mine: r.user_id === user.userId, flagged,
+                createdAt: formatTaipei(r.created_at), expiresAt: formatTaipei(r.expires_at),
+                // 後端遮罩：未成年驗證前不給真圖 URL
+                thumbUrl: ageVerified ? await signedAnonUrl(env, r.id, "thumb") : null,
+                largeUrl: ageVerified ? await signedAnonUrl(env, r.id, "large") : null });
+            }
+          }
+          return json({ ok: true, tableReady: true, r2Bound: Boolean(env.PHOTOS),
+            enabled: settings.enabled, theme: settings.theme, themes: ANON_THEME_LABELS,
+            isManager: isMgr, ageVerified, activityTitle: s(act.title),
+            myName: settings.enabled ? await ensureAnonName(env, id, user.userId, settings.theme) : null,
+            posts });
+        }
+        if (method === "POST" && seg[4] === "age-verify") {
+          if (!settings.enabled && !isMgr) throw new ApiError(403, "本活動匿名照片牆尚未開啟");
+          const bd = s(body.birthDate).trim();
+          const m = bd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+          if (!m) throw new ApiError(400, "請輸入出生年月日");
+          const birth = new Date(`${bd}T00:00:00+08:00`);
+          if (isNaN(birth) || birth.getTime() > Date.now()) throw new ApiError(400, "出生年月日不正確");
+          const ageMs = Date.now() - birth.getTime();
+          if (ageMs < 18 * 365.2425 * 86400000) throw new ApiError(403, "未滿 18 歲不可觀看");
+          // 只記成年確認，不存出生日期本身
+          await photoQuery(() => env.DB.prepare(
+            "INSERT OR IGNORE INTO age_confirmations (user_id,activity_id,confirmed_at) VALUES (?,?,?)")
+            .bind(user.userId, id, nowIso()).run());
+          return json({ ok: true, ageVerified: true });
+        }
+        if (method === "POST" && seg[4] === "share") {
+          if (!isMgr) throw new ApiError(403, "只有管理者可以分享匿名照片牆");
+          if (!settings.enabled) throw new ApiError(409, "匿名照片牆尚未開啟");
+          return json({ ok: true, flex: anonFlexBubble(env, act), altText: "匿名照片牆" });
+        }
+        if (method === "POST" && seg[4] === "push") {
+          if (!isMgr) throw new ApiError(403, "只有管理者可以推播匿名照片牆");
+          if (!settings.enabled) throw new ApiError(409, "匿名照片牆尚未開啟");
+          const bound = await boundGroupRow(env, id).catch(() => null);
+          if (!bound) throw new ApiError(409, "本活動尚未綁定 LINE 群組");
+          const r = await pushFlex(env, bound.group_id, anonFlexBubble(env, act), "匿名照片牆");
+          if (!r.ok) throw new ApiError(502, "推播失敗" + (r.error ? "：" + r.error : ""));
+          return json({ ok: true, pushed: true });
+        }
+      }
+      if (seg[1] === "anon" && seg[2] && seg[2] !== "file") {
+        const postId = decodeURIComponent(seg[2]);
+        const user = await authenticate(request, env);
+        const row = await photoQuery(() => env.DB.prepare("SELECT * FROM anon_posts WHERE id=?").bind(postId).first());
+        if (!row || row.expires_at < nowIso()) throw new ApiError(404, "貼文不存在或已過期");
+        const isMgr = await isManagerUser(env, user.userId).catch(() => false);
+        if (!(await canAccessAnon(env, row.activity_id, user))) throw new ApiError(403, "僅本活動成員可操作");
+        if (method === "POST" && seg[3] === "like") {
+          const mine = await env.DB.prepare("SELECT 1 AS x FROM anon_likes WHERE post_id=? AND user_id=?")
+            .bind(postId, user.userId).first();
+          if (mine) await env.DB.prepare("DELETE FROM anon_likes WHERE post_id=? AND user_id=?").bind(postId, user.userId).run();
+          else await env.DB.prepare("INSERT INTO anon_likes (post_id,user_id,created_at) VALUES (?,?,?)")
+            .bind(postId, user.userId, nowIso()).run();
+          const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM anon_likes WHERE post_id=?").bind(postId).first();
+          return json({ ok: true, likeCount: Number(c.n) || 0, myLike: !mine });
+        }
+        if (method === "POST" && seg[3] === "comment") {
+          const text = s(body.text).trim().slice(0, 200);
+          if (!text) throw new ApiError(400, "請輸入留言");
+          const settings = await anonSettings(env, row.activity_id);
+          const anonName = await ensureAnonName(env, row.activity_id, user.userId, settings.theme);
+          const ai = await aiReviewText(env, text);
+          if (ai.flagged) {
+            notifyTelegram(ctx, env, `🕶️ 匿名牆留言 AI 標記：匿名名 ${anonName}，留言未顯示，請管理者留意。`);
+            throw new ApiError(409, "留言經 AI 標記可能不符合規定，未送出");
+          }
+          await photoQuery(() => env.DB.prepare(
+            "INSERT INTO anon_comments (post_id,user_id,anon_name,text,created_at) VALUES (?,?,?,?,?)")
+            .bind(postId, user.userId, anonName, text, nowIso()).run());
+          return json({ ok: true, anonName });
+        }
+        if (method === "POST" && seg[3] === "report") {
+          try {
+            await env.DB.prepare("INSERT INTO anon_reports (post_id,user_id,reason,created_at) VALUES (?,?,?,?)")
+              .bind(postId, user.userId, s(body.reason).slice(0, 200), nowIso()).run();
+          } catch (e) { if (!photoTableMissing(e)) throw e; }
+          notifyTelegram(ctx, env,
+            `🚩 匿名牆檢舉：活動 ${row.activity_id}，貼文匿名名 ${s(row.anon_name)}，請至匿名照片牆管理區處理（下架或不處理）。`);
+          return json({ ok: true });
+        }
+        if (method === "POST" && seg[3] === "moderate") {
+          if (!isMgr) throw new ApiError(403, "只有管理者可以處理貼文");
+          const action = s(body.action);
+          if (action === "remove") {
+            await env.DB.prepare("UPDATE anon_posts SET ai_status='removed' WHERE id=?").bind(postId).run();
+            if (env.PHOTOS) { await env.PHOTOS.delete(row.thumb_key).catch(() => {});
+              await env.PHOTOS.delete(row.large_key).catch(() => {}); }
+          } else if (action === "approve") {
+            await env.DB.prepare("UPDATE anon_posts SET ai_status='passed' WHERE id=?").bind(postId).run();
+          } else throw new ApiError(400, "action 不正確");
+          return json({ ok: true, action });
+        }
+        if (method === "DELETE" && seg.length === 3) {
+          if (row.user_id !== user.userId && !isMgr) throw new ApiError(403, "只有發文者或管理者可以刪除");
+          if (env.PHOTOS) { await env.PHOTOS.delete(row.thumb_key).catch(() => {});
+            await env.PHOTOS.delete(row.large_key).catch(() => {}); }
+          await env.DB.batch([
+            env.DB.prepare("DELETE FROM anon_likes WHERE post_id=?").bind(postId),
+            env.DB.prepare("DELETE FROM anon_comments WHERE post_id=?").bind(postId),
+            env.DB.prepare("DELETE FROM anon_posts WHERE id=?").bind(postId),
+          ]);
+          return json({ ok: true });
+        }
       }
 
       // ===== 活動照片牆 =====

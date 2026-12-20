@@ -142,6 +142,8 @@ window.PAGES["photos"] = {
           <button class="btn btn-ghost" id="phShareWall">分享照片牆</button>
           <button class="btn btn-ghost" id="phSharePlace">地點集 Flex</button>
           <button class="btn btn-ghost" id="phShareMine">我的最新照片</button>
+          <button class="btn btn-ghost" id="phBackup">✈️ 備份到小飛機</button>
+          <button class="btn btn-ghost" id="phAnon">🕶️ 匿名照片牆</button>
         </div>
         <div class="ph-row">
           <button class="btn btn-ghost" id="phDownloadPlace">依地點下載</button>
@@ -171,6 +173,8 @@ window.PAGES["photos"] = {
         const list = data.photos.filter((p) => p.mine && p.isPublic && !p.masked).slice(0, 9);
         shareGrid(list, "我上傳了新的活動照片");
       });
+      document.getElementById("phBackup").addEventListener("click", () => goPage("backup", { id: activityId }));
+      document.getElementById("phAnon").addEventListener("click", () => goPage("anon", { id: activityId }));
       document.getElementById("phDownloadPlace").addEventListener("click", () => {
         if (!filterPlace) { alert("先點上方地點，再下載該地點全部照片。"); return; }
         downloadZip(visiblePhotos(), `${filterPlace}-photos.zip`);

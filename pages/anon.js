@@ -1,0 +1,301 @@
+/* 頁面：anon（匿名照片牆）?page=anon&id=<activityId>
+   24 小時、全遮罩、活動隔離；文字不遮；開遮罩需輸入出生年月日確認成年。
+   前台匿名顯示（主題隨機名，每天 00:00 換名，舊貼文不變）。 */
+window.PAGES = window.PAGES || {};
+window.PAGES["anon"] = {
+  title: "匿名照片牆",
+  style: [
+    ":root{color-scheme:light only}",
+    ".an-wrap{max-width:640px;margin:0 auto;padding:16px;color:#17233D;color-scheme:light}",
+    ".an-wrap .btn-ghost{background:#fff;color:#17233D;border-color:#17233D}",
+    ".an-nav{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}",
+    ".an-card{background:#fff;border:1.5px solid #17233D;border-radius:16px;padding:16px;margin:12px 0;line-height:1.7}",
+    ".an-note{background:#fff7e0;color:#17233D;border:1px solid #E7C77A;border-radius:12px;padding:12px;margin:10px 0;font-size:.9rem}",
+    ".an-post{background:#fff;border:1px solid #ddd;border-radius:16px;padding:12px;margin:12px 0}",
+    ".an-mask{position:relative;aspect-ratio:4/3;border-radius:12px;overflow:hidden;background:#8a8a8a;cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#fff}",
+    ".an-mask img{width:100%;height:100%;object-fit:cover;display:block}",
+    ".an-mask i{width:7px;height:7px;border-radius:50%;background:#fff;display:inline-block;margin:3px;animation:anblink 1s infinite alternate}",
+    "@keyframes anblink{from{opacity:.2}to{opacity:1}}",
+    ".an-row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0;align-items:center}.an-row .btn{flex:1}",
+    ".an-comment{background:#f4f1e8;border-radius:10px;padding:8px 10px;margin:6px 0;font-size:.9rem}",
+    "select.an-sel,input.an-in,textarea.an-in{padding:9px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff;color:#17233D;color-scheme:light;width:100%;box-sizing:border-box}",
+    ".an-lb{position:fixed;inset:0;width:100%;height:100dvh;background:#111;z-index:999;overflow:auto;color:#fff;padding:14px;box-sizing:border-box}",
+    ".an-lb img{width:100%;border-radius:12px;display:block}",
+    ".an-lb .btn-ghost{background:#fff;color:#17233D;border-color:#fff}",
+    ".an-modal{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:18px}",
+    ".an-modal-box{background:#fff;color:#17233D;border-radius:16px;padding:18px;max-width:420px;width:100%;line-height:1.7}",
+    ".an-flag{background:#ffe3e3;border-radius:8px;padding:6px 10px;font-size:.85rem;margin:6px 0}",
+  ].join(""),
+  html: '<div class="an-wrap" id="anRoot">載入匿名照片牆中…</div>',
+  mount: function (root, document) {
+    const params = new URLSearchParams(location.search);
+    const activityId = params.get("id") || params.get("activityId") || "";
+    const el = () => document.getElementById("anRoot");
+    let data = null;
+    const revealed = new Set();
+
+    async function load() {
+      try {
+        data = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/anon`, { auth: true });
+      } catch (e) {
+        el().innerHTML = `<p>匿名照片牆載入失敗：${escHtml(e.message)}</p>
+          <button class="btn btn-ghost" onclick="history.back()">‹ 返回</button>`;
+        return;
+      }
+      render();
+    }
+
+    function declarationHtml() {
+      return `<div class="an-card"><h3 style="margin:0 0 8px;">進入匿名照片牆前請先閱讀</h3>
+        <p>這裡的照片全部遮罩、<b>24 小時後自動清除</b>，前台以匿名名稱顯示。</p>
+        <p>請勿散布色情、暴力、政治、詐騙等不當內容；照片與文字都會送 AI 審核，標記者暫不上牆。</p>
+        <p>點開遮罩需輸入出生年月日確認已滿 18 歲，未輸入不可開啟。</p>
+        <div class="an-row"><button class="btn btn-teal" id="anAgree">我了解，進入匿名照片牆</button></div></div>`;
+    }
+
+    function render() {
+      const agreed = sessionStorage.getItem("anonAgreed:" + activityId) === "1";
+      let head = `
+        <div class="an-nav"><button class="btn btn-ghost" id="anBack">‹ 回活動詳情</button>
+        ${data.enabled ? '<button class="btn btn-teal" id="anUploadBtn">＋ 上傳匿名照片</button>' : ""}</div>
+        <h2 style="margin:4px 0;">🕶️ 匿名照片牆</h2>
+        <p style="color:#666;margin:0 0 6px;">${escHtml(data.activityTitle || "")}</p>`;
+      if (!data.tableReady) {
+        el().innerHTML = head + `<div class="an-note">匿名照片牆尚未啟用，請管理者執行 import-anon SQL。</div>`;
+        bindHead(); return;
+      }
+      if (data.isManager) {
+        head += `<div class="an-card"><h3 style="margin:0 0 8px;">管理者設定</h3>
+          <label><input type="checkbox" id="anEnabled" ${data.enabled ? "checked" : ""}> 開啟本活動匿名照片牆</label>
+          <p style="margin:8px 0 4px;">匿名名主題</p>
+          <select class="an-sel" id="anTheme">${Object.entries(data.themes || {}).map(([k, v]) =>
+            `<option value="${k}" ${data.theme === k ? "selected" : ""}>${escHtml(v)}</option>`).join("")}</select>
+          <div class="an-row"><button class="btn btn-teal" id="anSaveSettings">儲存設定</button></div>
+          ${data.enabled ? `<div class="an-row">
+            <button class="btn btn-ghost" id="anShare">分享匿名牆卡片</button>
+            <button class="btn btn-ghost" id="anPush">推播到綁定群組</button></div>
+          <p style="color:#888;font-size:.85rem;margin:0;">推播到群組依群組成員人數計算 LINE 訊息額度。</p>` : ""}
+        </div>`;
+      }
+      if (!data.enabled) {
+        el().innerHTML = head + `<div class="an-note">本活動匿名照片牆尚未開啟。</div>`;
+        bindHead(); return;
+      }
+      if (!agreed) {
+        el().innerHTML = head + declarationHtml();
+        bindHead();
+        document.getElementById("anAgree").addEventListener("click", () => {
+          sessionStorage.setItem("anonAgreed:" + activityId, "1"); render();
+        });
+        return;
+      }
+      const posts = (data.posts || []).map((p) => `
+        <div class="an-post" data-post="${p.id}">
+          <div style="display:flex;justify-content:space-between;gap:8px;">
+            <b>${escHtml(p.anonName)}</b><span style="color:#888;font-size:.82rem;">${escHtml(p.createdAt)}</span></div>
+          ${p.flagged ? '<div class="an-flag">⚠️ AI 標記，暫不上牆（僅你與管理者看得到）</div>' : ""}
+          ${p.caption ? `<p style="margin:8px 0;">${escHtml(p.caption)}</p>` : ""}
+          <div class="an-mask" data-open="${p.id}">
+            ${revealed.has(p.id) && p.thumbUrl
+              ? `<img src="${escHtml(p.thumbUrl)}" alt="">`
+              : `<span><i></i><i></i><i></i></span><span>點擊顯示</span><span style="font-size:.8rem;">需確認已滿 18 歲</span>`}
+          </div>
+          <div class="an-row">
+            <button class="btn btn-ghost" data-like="${p.id}">${p.myLike ? "❤️" : "🤍"} ${p.likeCount}</button>
+            <button class="btn btn-ghost" data-report="${p.id}">檢舉</button>
+            ${p.mine ? `<button class="btn btn-ghost" data-del="${p.id}">刪除我的</button>` : ""}
+            ${data.isManager && p.flagged ? `<button class="btn btn-teal" data-approve="${p.id}">放行</button>
+              <button class="btn" style="background:#D8572A;color:#fff;" data-remove="${p.id}">下架</button>` : ""}
+            ${data.isManager && !p.flagged ? `<button class="btn btn-ghost" data-remove="${p.id}">下架</button>` : ""}
+          </div>
+          <div>${(p.comments || []).map((c) =>
+            `<div class="an-comment"><b>${escHtml(c.anonName)}</b>：${escHtml(c.text)}</div>`).join("")}</div>
+          <div class="an-row"><input class="an-in" id="anComment-${p.id}" placeholder="匿名留言…" maxlength="200" style="flex:3;">
+            <button class="btn btn-teal" data-comment="${p.id}">送出</button></div>
+          <p style="color:#aaa;font-size:.78rem;margin:0;">到期清除：${escHtml(p.expiresAt)}</p>
+        </div>`).join("");
+      el().innerHTML = head + `
+        <p>你的匿名名：<b>${escHtml(data.myName || "")}</b>（每天 00:00 換名，舊貼文不變）</p>
+        <div class="an-note">照片全遮罩，24 小時後自動清除。文字不遮罩，照片與文字都會送 AI 審核。</div>
+        ${posts || '<p style="color:#888;">目前還沒有貼文，來發第一張吧。</p>'}`;
+      bindHead(); bindPosts();
+    }
+
+    function bindHead() {
+      const back = document.getElementById("anBack");
+      if (back) back.addEventListener("click", () => goPage("detail", { id: activityId }));
+      const up = document.getElementById("anUploadBtn");
+      if (up) up.addEventListener("click", uploadFlow);
+      const save = document.getElementById("anSaveSettings");
+      if (save) save.addEventListener("click", async () => {
+        try {
+          await cfApi(`/api/activities/${encodeURIComponent(activityId)}/anon/settings`, {
+            method: "POST", auth: true,
+            body: { enabled: document.getElementById("anEnabled").checked,
+                    theme: document.getElementById("anTheme").value } });
+          alert("設定已儲存"); load();
+        } catch (e) { alert(e.message); }
+      });
+      const share = document.getElementById("anShare");
+      if (share) share.addEventListener("click", async () => {
+        try {
+          const r = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/anon/share`,
+            { method: "POST", auth: true, body: {} });
+          const ok = await ensureLiff();
+          if (!ok || !liff.isApiAvailable("shareTargetPicker")) { copyLink(
+            `https://liff.line.me/${RUNTIME.liffId}/index.html?page=anon&id=${encodeURIComponent(activityId)}`); return; }
+          const res = await liff.shareTargetPicker([{ type: "flex", altText: r.altText, contents: r.flex }]);
+          if (!res || res.status !== "success") alert("分享未送出（已取消或 LINE 未接受）。");
+        } catch (e) { alert(e.message); }
+      });
+      const push = document.getElementById("anPush");
+      if (push) push.addEventListener("click", async () => {
+        if (!confirm("推播到綁定群組會依群組成員人數計算 LINE 訊息額度，確定推播？")) return;
+        try {
+          await cfApi(`/api/activities/${encodeURIComponent(activityId)}/anon/push`,
+            { method: "POST", auth: true, body: {} });
+          alert("已推播到綁定群組");
+        } catch (e) { alert(e.message); }
+      });
+    }
+
+    function bindPosts() {
+      el().querySelectorAll("[data-open]").forEach((m) => m.addEventListener("click", () => {
+        const p = data.posts.find((x) => x.id === m.dataset.open);
+        if (!p) return;
+        if (!data.ageVerified) return ageGate(p);
+        revealed.add(p.id); openLightbox(p);
+      }));
+      el().querySelectorAll("[data-like]").forEach((b) => b.addEventListener("click", async () => {
+        try { await cfApi(`/api/anon/${b.dataset.like}/like`, { method: "POST", auth: true, body: {} }); load(); }
+        catch (e) { alert(e.message); }
+      }));
+      el().querySelectorAll("[data-comment]").forEach((b) => b.addEventListener("click", async () => {
+        const input = document.getElementById("anComment-" + b.dataset.comment);
+        const text = input.value.trim(); if (!text) return;
+        try { await cfApi(`/api/anon/${b.dataset.comment}/comment`,
+          { method: "POST", auth: true, body: { text } }); load(); }
+        catch (e) { alert(e.message); }
+      }));
+      el().querySelectorAll("[data-report]").forEach((b) => b.addEventListener("click", async () => {
+        if (!confirm("檢舉這張照片？")) return;
+        try { await cfApi(`/api/anon/${b.dataset.report}/report`, { method: "POST", auth: true, body: {} });
+          alert("已檢舉，管理者會處理。"); } catch (e) { alert(e.message); }
+      }));
+      el().querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async () => {
+        if (!confirm("刪除這張匿名照片？")) return;
+        try { await cfApi(`/api/anon/${b.dataset.del}`, { method: "DELETE", auth: true }); load(); }
+        catch (e) { alert(e.message); }
+      }));
+      el().querySelectorAll("[data-approve]").forEach((b) => b.addEventListener("click", async () => {
+        try { await cfApi(`/api/anon/${b.dataset.approve}/moderate`,
+          { method: "POST", auth: true, body: { action: "approve" } }); load(); }
+        catch (e) { alert(e.message); }
+      }));
+      el().querySelectorAll("[data-remove]").forEach((b) => b.addEventListener("click", async () => {
+        if (!confirm("下架這張照片？")) return;
+        try { await cfApi(`/api/anon/${b.dataset.remove}/moderate`,
+          { method: "POST", auth: true, body: { action: "remove" } }); load(); }
+        catch (e) { alert(e.message); }
+      }));
+    }
+
+    function ageGate(p) {
+      const modal = window.document.createElement("div");
+      modal.className = "an-modal";
+      modal.innerHTML = `<div class="an-modal-box">
+        <h3 style="margin:0 0 8px;">確認成年</h3>
+        <p>本照片全遮罩，未滿 18 歲不可觀看。請輸入你的出生年月日確認成年（只確認年齡，不儲存出生日期）。</p>
+        <input type="date" class="an-in" id="anBirth">
+        <div class="an-row"><button class="btn btn-ghost" id="anAgeCancel">離開</button>
+        <button class="btn btn-teal" id="anAgeOk">我已滿 18 歲</button></div></div>`;
+      root.appendChild(modal);
+      modal.querySelector("#anAgeCancel").addEventListener("click", () => modal.remove());
+      modal.querySelector("#anAgeOk").addEventListener("click", async () => {
+        const bd = modal.querySelector("#anBirth").value;
+        if (!bd) { alert("請輸入出生年月日"); return; }
+        try {
+          await cfApi(`/api/activities/${encodeURIComponent(activityId)}/anon/age-verify`,
+            { method: "POST", auth: true, body: { birthDate: bd } });
+          modal.remove(); revealed.add(p.id); await load();
+          const fresh = (data.posts || []).find((x) => x.id === p.id);
+          if (fresh) openLightbox(fresh);
+        } catch (e) { alert(e.message); }
+      });
+    }
+
+    function openLightbox(p) {
+      const lb = window.document.createElement("div");
+      lb.className = "an-lb";
+      lb.innerHTML = `<div class="an-row"><button class="btn btn-ghost" id="anLbClose">‹ 關閉</button></div>
+        <h3>${escHtml(p.anonName)}</h3>
+        ${p.caption ? `<p>${escHtml(p.caption)}</p>` : ""}
+        <img src="${escHtml(p.largeUrl || p.thumbUrl || "")}" alt="">
+        <p style="color:#bbb;">❤️ ${p.likeCount}・24 小時後自動清除</p>`;
+      root.appendChild(lb);
+      lb.querySelector("#anLbClose").addEventListener("click", () => { lb.remove(); render(); });
+    }
+
+    async function compress(file, maxSide, quality) {
+      const bmp = await createImageBitmap(file);
+      const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+      const canvas = window.document.createElement("canvas");
+      canvas.width = Math.round(bmp.width * scale); canvas.height = Math.round(bmp.height * scale);
+      canvas.getContext("2d").drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      return new Promise((res) => canvas.toBlob(res, "image/jpeg", quality));
+    }
+
+    function uploadFlow() {
+      const input = window.document.createElement("input");
+      input.type = "file"; input.accept = "image/*";
+      input.addEventListener("change", async () => {
+        const file = input.files && input.files[0]; if (!file) return;
+        const modal = window.document.createElement("div");
+        modal.className = "an-modal";
+        modal.innerHTML = `<div class="an-modal-box">
+          <h3 style="margin:0 0 8px;">上傳匿名照片</h3>
+          <img src="${URL.createObjectURL(file)}" style="width:100%;border-radius:12px;">
+          <p style="margin:10px 0 4px;">說明文字（不遮罩，會送 AI 審核，最多 100 字）</p>
+          <textarea class="an-in" id="anCaption" maxlength="100" rows="2" placeholder="想說什麼…"></textarea>
+          <p style="font-size:.88rem;">照片全遮罩、24 小時後自動清除。請勿散布色情、暴力、政治、詐騙等不當內容，照片與文字都會送 AI 審核。</p>
+          <label style="display:flex;gap:8px;align-items:flex-start;">
+            <input type="checkbox" id="anDecl" style="width:20px;height:20px;">
+            <span>我已閱讀並同意以上宣告</span></label>
+          <div class="an-row"><button class="btn btn-ghost" id="anUpCancel">取消</button>
+          <button class="btn btn-teal" id="anUpOk" disabled>上傳</button></div>
+          <p id="anUpMsg" style="color:#2F7A72;font-weight:700;"></p></div>`;
+        root.appendChild(modal);
+        const decl = modal.querySelector("#anDecl"), okBtn = modal.querySelector("#anUpOk");
+        decl.addEventListener("change", () => { okBtn.disabled = !decl.checked; });
+        modal.querySelector("#anUpCancel").addEventListener("click", () => modal.remove());
+        okBtn.addEventListener("click", async () => {
+          okBtn.disabled = true;
+          modal.querySelector("#anUpMsg").textContent = "壓縮上傳中，請勿關閉頁面…";
+          try {
+            const thumb = await compress(file, 400, 0.7);
+            const large = await compress(file, 1600, 0.8);
+            const form = new FormData();
+            form.append("thumb", thumb, "thumb.jpg");
+            form.append("large", large, "large.jpg");
+            form.append("caption", modal.querySelector("#anCaption").value.trim());
+            const id = await getIdToken();
+            const res = await fetch(`/api/activities/${encodeURIComponent(activityId)}/anon/upload`, {
+              method: "POST",
+              headers: id.token ? { Authorization: "Bearer " + id.token }
+                : (id.devUserId ? { "X-Dev-User-Id": id.devUserId } : {}),
+              body: form });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(json.error || "上傳失敗");
+            modal.remove(); alert(json.message || "已上傳"); load();
+          } catch (e) {
+            modal.querySelector("#anUpMsg").textContent = "上傳失敗：" + e.message;
+            okBtn.disabled = false;
+          }
+        });
+      });
+      input.click();
+    }
+
+    load();
+  },
+};
