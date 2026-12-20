@@ -2128,6 +2128,16 @@ const ANON_THEMES = {
   anime: ["魔法少女","機甲駕駛","忍者學徒","劍士","弓箭手","治癒師","鍊金術士","召喚師","吟遊詩人","盜賊","騎士","賢者","精靈","矮人","獸人","龍騎士"],
 };
 const ANON_THEME_LABELS = {animal:"動物",fruit:"水果",weather:"天氣",plant:"植物",food:"食物",space:"星球星座",japan:"日式",america:"美式",cultivation:"修真",anime:"動漫職業"};
+// 隨機編號：由貼文隨機 UUID 衍生 6 碼（避開 0/O/1/I），前後端同一算法。
+// 上傳前前端先產生 UUID 算出編號印浮水印，後端用同一 UUID 存貼文，
+// 顯示/檢舉/TG 通知的編號因此一致，舊貼文也立刻有編號，不需加欄位。
+function anonPostCode(id){
+  const alphabet="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let h=2166136261>>>0; const str=String(id||"");
+  for(let i=0;i<str.length;i++){ h^=str.charCodeAt(i); h=Math.imul(h,16777619)>>>0; }
+  let code=""; for(let i=0;i<6;i++) code+=alphabet[(h>>>(i*5))&31];
+  return code;
+}
 async function anonSettings(env, activityId){
   try{
     const r=await env.DB.prepare("SELECT * FROM anon_wall_settings WHERE activity_id=?").bind(activityId).first();
@@ -2231,7 +2241,12 @@ async function handleAnonUpload(request,env,ctx,activityId){
     "SELECT COUNT(*) AS n FROM anon_posts WHERE activity_id=? AND user_id=? AND expires_at>=?")
     .bind(activityId,user.userId,nowIso()).first());
   if(Number(mine.n)>=30) throw new ApiError(409,"匿名牆每人同時最多 30 張（24 小時後自動清除）");
-  const id=crypto.randomUUID();
+  const clientId=s(form.get("postId")).trim();
+  const id=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clientId)
+    ? clientId.toLowerCase() : crypto.randomUUID();
+  const code=anonPostCode(id);
+  const dup=await photoQuery(()=>env.DB.prepare("SELECT 1 AS x FROM anon_posts WHERE id=?").bind(id).first());
+  if(dup) throw new ApiError(409,"編號重複，請重新上傳");
   const thumbKey=`anon/${activityId}/${id}-thumb.jpg`, largeKey=`anon/${activityId}/${id}-large.jpg`;
   const thumbBytes=await thumb.arrayBuffer(), largeBytes=await large.arrayBuffer();
   const [aiPhoto,aiText]=await Promise.all([aiReviewPhoto(env,thumbBytes),aiReviewText(env,caption)]);
@@ -2246,9 +2261,10 @@ async function handleAnonUpload(request,env,ctx,activityId){
       flagged?"flagged":(aiPhoto.status==="passed"||aiText.status==="passed"?"passed":"skipped"),
       new Date(now+86400000).toISOString(),new Date(now).toISOString()).run());
   await recordPhotoUsage(ctx,env,thumbBytes.byteLength+largeBytes.byteLength);
-  if(flagged) notifyTelegram(ctx,env,
-    `🕶️ 匿名牆 AI 標記：活動「${s(act.title)}」，匿名名 ${anonName}，貼文已先不上牆。請至匿名照片牆管理區下架或放行。`);
-  return json({ok:true,id,anonName,flagged,
+  notifyTelegram(ctx,env,flagged
+    ? `🕶️ 匿名牆 AI 標記：活動「${s(act.title)}」，編號 #${code}，匿名名 ${anonName}，標題「${caption||"（無標題）"}」，貼文已先不上牆。請至匿名照片牆管理區下架或放行。`
+    : `🕶️ 有人發匿名照片：活動「${s(act.title)}」，編號 #${code}，匿名名 ${anonName}，標題「${caption||"（無標題）"}」。`);
+  return json({ok:true,id,code,anonName,flagged,
     message:flagged?"內容經 AI 標記，暫不上牆，管理者確認後才會顯示":"已上傳，24 小時後自動清除"});
 }
 function anonFlexBubble(env,act){
@@ -3466,7 +3482,7 @@ export default {
                   createdAt: formatTaipei(c.created_at), mine: c.user_id === user.userId }));
               const myLike = Boolean(await env.DB.prepare(
                 "SELECT 1 AS x FROM anon_likes WHERE post_id=? AND user_id=?").bind(r.id, user.userId).first());
-              posts.push({ id: r.id, anonName: s(r.anon_name), caption: s(r.caption),
+              posts.push({ id: r.id, code: anonPostCode(r.id), anonName: s(r.anon_name), caption: s(r.caption),
                 likeCount: Number(r.like_count) || 0, myLike, comments,
                 mine: r.user_id === user.userId, flagged,
                 createdAt: formatTaipei(r.created_at), expiresAt: formatTaipei(r.expires_at),
@@ -3534,7 +3550,7 @@ export default {
           const anonName = await ensureAnonName(env, row.activity_id, user.userId, settings.theme);
           const ai = await aiReviewText(env, text);
           if (ai.flagged) {
-            notifyTelegram(ctx, env, `🕶️ 匿名牆留言 AI 標記：匿名名 ${anonName}，留言未顯示，請管理者留意。`);
+            notifyTelegram(ctx, env, `🕶️ 匿名牆留言 AI 標記：編號 #${anonPostCode(row.id)}，匿名名 ${anonName}，留言未顯示，請管理者留意。`);
             throw new ApiError(409, "留言經 AI 標記可能不符合規定，未送出");
           }
           await photoQuery(() => env.DB.prepare(
@@ -3547,8 +3563,9 @@ export default {
             await env.DB.prepare("INSERT INTO anon_reports (post_id,user_id,reason,created_at) VALUES (?,?,?,?)")
               .bind(postId, user.userId, s(body.reason).slice(0, 200), nowIso()).run();
           } catch (e) { if (!photoTableMissing(e)) throw e; }
+          const actRow = await getActivityRow(env, row.activity_id).catch(() => null);
           notifyTelegram(ctx, env,
-            `🚩 匿名牆檢舉：活動 ${row.activity_id}，貼文匿名名 ${s(row.anon_name)}，請至匿名照片牆管理區處理（下架或不處理）。`);
+            `🚩 匿名牆檢舉：活動「${actRow ? s(actRow.title) : row.activity_id}」，編號 #${anonPostCode(row.id)}，匿名名 ${s(row.anon_name)}，標題「${s(row.caption) || "（無標題）"}」，請至匿名照片牆管理區處理（下架或不處理）。`);
           return json({ ok: true });
         }
         if (method === "POST" && seg[3] === "moderate") {

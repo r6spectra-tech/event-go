@@ -145,7 +145,7 @@ window.PAGES["anon"] = {
       const posts = (data.posts || []).map((p) => `
         <div class="an-post" data-post="${p.id}">
           <div style="display:flex;justify-content:space-between;gap:8px;">
-            <b>${escHtml(p.anonName)}</b><span style="color:#888;font-size:.82rem;">${escHtml(p.createdAt)}</span></div>
+            <b>${escHtml(p.anonName)}</b> <span style="color:#2F7A72;font-size:.82rem;font-weight:700;">#${escHtml(p.code || "")}</span><span style="color:#888;font-size:.82rem;">${escHtml(p.createdAt)}</span></div>
           ${p.flagged ? '<div class="an-flag">⚠️ AI 標記，暫不上牆（僅你與管理者看得到）</div>' : ""}
           ${p.caption ? `<p style="margin:8px 0;">${escHtml(p.caption)}</p>` : ""}
           <div class="an-mask" data-open="${p.id}">
@@ -155,7 +155,7 @@ window.PAGES["anon"] = {
           </div>
           <div class="an-row">
             <button class="btn btn-ghost" data-like="${p.id}">${p.myLike ? "❤️" : "🤍"} ${p.likeCount}</button>
-            <button class="btn btn-ghost" data-report="${p.id}">檢舉</button>
+            <button class="btn btn-ghost" data-report="${p.id}" data-code="${escHtml(p.code || "")}">檢舉</button>
             ${p.mine ? `<button class="btn btn-ghost" data-del="${p.id}">刪除我的</button>` : ""}
             ${data.isManager && p.flagged ? `<button class="btn btn-teal" data-approve="${p.id}">放行</button>
               <button class="btn" style="background:#D8572A;color:#fff;" data-remove="${p.id}">下架</button>` : ""}
@@ -243,7 +243,7 @@ window.PAGES["anon"] = {
         catch (e) { alert(e.message); }
       }));
       el().querySelectorAll("[data-report]").forEach((b) => b.addEventListener("click", async () => {
-        if (!confirm("檢舉這張照片？")) return;
+        if (!confirm(`檢舉這張照片（編號 #${b.dataset.code || ""}）？`)) return;
         try { await cfApi(`/api/anon/${b.dataset.report}/report`, { method: "POST", auth: true, body: {} });
           alert("已檢舉，管理者會處理。"); } catch (e) { alert(e.message); }
       }));
@@ -402,7 +402,7 @@ window.PAGES["anon"] = {
         <div class="an-zoom" id="anLbZoom"><img class="main" id="anLbImg" src="${escHtml(p.largeUrl || p.thumbUrl || "")}" alt="" draggable="false"></div>
         <button class="btn an-lb-close" id="anLbClose">✕ 關閉</button>
         <div class="an-lb-meta">
-          <h3>${escHtml(p.anonName)}</h3>
+          <h3>${escHtml(p.anonName)} <span style="color:#9fd8cf;font-size:.85rem;">#${escHtml(p.code || "")}</span></h3>
           ${p.caption ? `<p>${escHtml(p.caption)}</p>` : ""}
           <p style="color:#ddd;">❤️ ${p.likeCount}・24 小時後自動清除</p>
           <p class="an-zoom-hint">雙指自由縮放・雙擊放大／還原・放大後拖曳移動</p>
@@ -433,15 +433,33 @@ window.PAGES["anon"] = {
       return list[Math.floor(Math.random() * list.length)];
     }
 
-    /* 浮水印：隨機四個角之一，文字「標題 by 匿名者 YYYY/MM/DD」，不印活動名
+    /* 浮水印：隨機四個角之一，文字「#編號 標題 by 匿名者 YYYY/MM/DD HH:MM」，不印活動名
        （怕爭議照片扯到活動）。縮圖與大圖用同一個角，壓縮時直接印進 canvas，
        截圖外流也帶著匿名名。 */
-    function watermarkText(caption) {
+    // 隨機編號：與後端同一算法，由上傳前先產生的貼文 UUID 衍生，
+    // 浮水印、牆面顯示、檢舉與 TG 通知都是同一個編號。
+    function anonPostCode(id) {
+      const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      let h = 2166136261 >>> 0; const str = String(id || "");
+      for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+      let code = ""; for (let i = 0; i < 6; i++) code += alphabet[(h >>> (i * 5)) & 31];
+      return code;
+    }
+    function newPostId() {
+      if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+      return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+        const r = Math.random() * 16 | 0;
+        return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16);
+      });
+    }
+    function watermarkText(caption, code) {
       const t = new Date(Date.now() + 8 * 3600 * 1000); // 台北日期
       const date = `${t.getUTCFullYear()}/${String(t.getUTCMonth() + 1).padStart(2, "0")}/${String(t.getUTCDate()).padStart(2, "0")}`;
+      const time = `${String(t.getUTCHours()).padStart(2, "0")}:${String(t.getUTCMinutes()).padStart(2, "0")}`;
       const name = (data && data.myName) || "匿名者";
       const title = String(caption || "").trim().replace(/\s+/g, " ");
-      return title ? `${title} by ${name} ${date}` : `by ${name} ${date}`;
+      const base = title ? `${title} by ${name} ${date} ${time}` : `by ${name} ${date} ${time}`;
+      return code ? `#${code} ${base}` : base;
     }
 
     function drawWatermark(ctx, w, h, text, corner) {
@@ -452,9 +470,14 @@ window.PAGES["anon"] = {
       const margin = Math.round(fontSize * 0.7);
       const maxTextW = w - margin * 2 - pad * 2;
       let shown = text;
-      while (shown.length > 4 && ctx.measureText(shown).width > maxTextW) {
-        shown = shown.slice(0, -2).trimEnd() + "…";
+      const codeMatch = shown.match(/^(#[A-Z2-9]{6})\s/);
+      const codePrefix = codeMatch ? codeMatch[1] + " " : "";
+      let rest = codePrefix ? shown.slice(codePrefix.length) : shown;
+      const origRest = rest;
+      while (rest.length > 4 && ctx.measureText(codePrefix + rest + "…").width > maxTextW) {
+        rest = rest.slice(0, -1).trimEnd();
       }
+      shown = codePrefix + rest + (rest === origRest ? "" : "…");
       const boxW = Math.ceil(ctx.measureText(shown).width) + pad * 2;
       const boxH = fontSize + pad * 2;
       const x = corner % 2 === 0 ? margin : w - margin - boxW;      // 0左上 1右上 2左下 3右下
@@ -499,7 +522,7 @@ window.PAGES["anon"] = {
           <img class="an-up-preview" src="${previewUrl}" alt="">
           <p style="margin:8px 0 4px;">說明文字（不遮罩，會送 AI 審核，最多 100 字）</p>
           <textarea class="an-in" id="anCaption" maxlength="100" rows="2" placeholder="想說什麼…（留空會依主題隨機產生一段）"></textarea>
-          <p style="font-size:.85rem;margin:6px 0;">照片全遮罩、24 小時後自動清除，並會印上「標題 by 你的匿名名 日期」浮水印；沒輸入文字會依主題隨機產生標題。請勿散布色情、暴力、政治、詐騙等不當內容，照片與文字都會送 AI 審核。</p>
+          <p style="font-size:.85rem;margin:6px 0;">照片全遮罩、24 小時後自動清除，並會印上「#編號 標題 by 你的匿名名 日期 時間」浮水印；沒輸入文字會依主題隨機產生標題。請勿散布色情、暴力、政治、詐騙等不當內容，照片與文字都會送 AI 審核。</p>
           <label style="display:flex;gap:8px;align-items:flex-start;">
             <input type="checkbox" id="anDecl" style="width:20px;height:20px;">
             <span>我已閱讀並同意以上宣告</span></label>
@@ -523,13 +546,16 @@ window.PAGES["anon"] = {
             }
             // 浮水印含標題，標題確定後才壓：縮圖不用預覽那張，重新壓並印字；
             // 角落每張上傳隨機抽一次，縮圖與大圖同角。
-            const watermark = { text: watermarkText(caption), corner: Math.floor(Math.random() * 4) };
+            const postId = newPostId();
+            const code = anonPostCode(postId);
+            const watermark = { text: watermarkText(caption, code), corner: Math.floor(Math.random() * 4) };
             thumb = await compress(file, 400, 0.7, watermark);
             const large = await compress(file, 1600, 0.8, watermark);
             const form = new FormData();
             form.append("thumb", thumb, "thumb.jpg");
             form.append("large", large, "large.jpg");
             form.append("caption", caption);
+            form.append("postId", postId);
             const id = await getIdToken();
             const res = await fetch(`/api/activities/${encodeURIComponent(activityId)}/anon/upload`, {
               method: "POST",
