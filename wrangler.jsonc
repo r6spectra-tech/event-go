@@ -39,6 +39,7 @@
   // Secret（在 Cloudflare 後台 Worker → Settings → Variables and Secrets 設定，
   // runtime 變數、不是 build 變數，不要寫進 repo）：
   //   LINE_CHANNEL_ACCESS_TOKEN（Messaging API 推播用）
+  //   GEMINI_API_KEY（secret，Gemini 免費 API 審查匿名照片+文字；未設跳過人工審）
   //   TELEGRAM_BOT_TOKEN（secret，彩虹出任務 rainbow_mission_bot 通知用）
   //   TELEGRAM_CHAT_ID（變數，收通知的個人 chat_id；群組記錄頁可取得）
   // 照片讀取直連（選填，未設自動降級）：

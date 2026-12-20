@@ -1908,14 +1908,49 @@ async function gradientPng(index) {
 function photoTableMissing(e){return /no such table: (activity_photos|photo_|anon_|age_confirmations)/.test(String(e&&e.message||e));}
 async function photoQuery(fn){try{return await fn();}catch(e){if(photoTableMissing(e))throw new ApiError(503,"照片功能尚未啟用（資料表未建立，請先執行 import-photos SQL）");throw e;}}
 function requireR2(env){if(!env.PHOTOS)throw new ApiError(503,"照片儲存尚未啟用：請管理者在 Cloudflare 後台啟用 R2、建立 bucket 並綁定 PHOTOS");}
-// AI 審查架構：env.AI + PHOTO_AI_MODEL 有設才跑，否則 skipped；標記只遮罩不自動刪
+// AI 審查：Gemini 免費 API（secret GEMINI_API_KEY，選填變數 GEMINI_MODEL 換模型）。
+// 未設 key 回 skipped；超額(429)/逾時/失敗回 error、flagged=false，照常上牆走人工
+// （匿名發文與檢舉本來就 TG 通知管理者）。標記只遮罩/不上牆，不自動刪。
+function bytesToBase64(bytes){
+  const u=new Uint8Array(bytes); let bin="";
+  for(let i=0;i<u.length;i+=0x8000) bin+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));
+  return btoa(bin);
+}
+async function geminiReview(env,parts){
+  if(!env.GEMINI_API_KEY) return {status:"skipped",flagged:false};
+  const model=env.GEMINI_MODEL||"gemini-2.5-flash-lite";
+  const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),15000);
+  try{
+    const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{
+      method:"POST",signal:ctrl.signal,
+      headers:{"content-type":"application/json","x-goog-api-key":env.GEMINI_API_KEY},
+      body:JSON.stringify({contents:[{parts}],
+        generationConfig:{temperature:0,maxOutputTokens:200,responseMimeType:"application/json"},
+        safetySettings:["HARM_CATEGORY_SEXUALLY_EXPLICIT","HARM_CATEGORY_HATE_SPEECH","HARM_CATEGORY_HARASSMENT","HARM_CATEGORY_DANGEROUS_CONTENT"]
+          .map(category=>({category,threshold:"BLOCK_NONE"}))})});
+    if(!res.ok){ console.log("gemini review http",res.status); return {status:"error",flagged:false}; }
+    const r=await res.json();
+    // Gemini 對露骨內容可能直接擋下不給答案：被擋視同標記
+    if(r.promptFeedback&&r.promptFeedback.blockReason) return {status:"flagged",flagged:true,reason:"blocked"};
+    const cand=(r.candidates||[])[0];
+    if(cand&&cand.finishReason==="SAFETY") return {status:"flagged",flagged:true,reason:"safety"};
+    const text=((cand&&cand.content&&cand.content.parts)||[]).map(x=>x.text||"").join("");
+    const m=text.match(/\{[\s\S]*\}/); if(!m) return {status:"error",flagged:false};
+    const out=JSON.parse(m[0]);
+    const flagged=out.flagged===true;
+    return {status:flagged?"flagged":"passed",flagged,reason:String(out.reason||"").slice(0,100)};
+  }catch(e){ console.log("gemini review failed",String(e&&e.message||e)); return {status:"error",flagged:false}; }
+  finally{ clearTimeout(timer); }
+}
+const AI_REVIEW_RULE="你是活動照片牆的內容審查員。判斷內容是否含：色情/裸露/性暗示、暴力血腥、政治煽動、詐騙、仇恨或騷擾、未成年不當內容。泳裝/溫泉/一般旅遊照片不算違規。只回 JSON：{\"flagged\":true或false,\"reason\":\"簡短原因，沒違規填空字串\"}";
 async function aiReviewPhoto(env,bytes){
-  if(!env.AI||!env.PHOTO_AI_MODEL)return {status:"skipped",flagged:false};
-  try{const r=await env.AI.run(env.PHOTO_AI_MODEL,{image:[...new Uint8Array(bytes)]});
-    const labels=JSON.stringify(r).toLowerCase();
-    const flagged=/(nsfw|nude|nudity|explicit|porn)/.test(labels);
-    return {status:flagged?"flagged":"passed",flagged};
-  }catch(e){console.log("photo ai review failed",String(e&&e.message||e));return {status:"error",flagged:false};}
+  return geminiReview(env,[{text:AI_REVIEW_RULE+"\n審查這張照片。"},
+    {inlineData:{mimeType:"image/jpeg",data:bytesToBase64(bytes)}}]);
+}
+// 匿名牆照片+標題一次審，省免費額度
+async function aiReviewAnon(env,bytes,caption){
+  return geminiReview(env,[{text:AI_REVIEW_RULE+"\n審查這張照片與標題，任一違規就 flagged。標題：「"+(caption||"（無標題）")+"」"},
+    {inlineData:{mimeType:"image/jpeg",data:bytesToBase64(bytes)}}]);
 }
 async function canUploadPhoto(env,activityId,user){
   if(await isManagerUser(env,user.userId))return true;
@@ -2195,16 +2230,10 @@ async function cleanupExpiredAnon(env){
   }
   return rows.length;
 }
-// 文字 AI 審查：設 ANON_TEXT_AI_MODEL 才跑；未設 skipped（不假裝有審）
+// 文字 AI 審查（匿名留言）：Gemini，未設 key skipped、失敗 error 不擋（人工把關）
 async function aiReviewText(env,text){
-  if(!text||!env.AI||!env.ANON_TEXT_AI_MODEL) return {status:"skipped",flagged:false};
-  try{
-    const r=await env.AI.run(env.ANON_TEXT_AI_MODEL,{messages:[
-      {role:"system",content:"判斷這段中文是否含色情、暴力、政治煽動或詐騙內容，只回 JSON {\"flagged\":true/false}"},
-      {role:"user",content:text}]});
-    const flagged=/\"flagged\"\s*:\s*true/.test(JSON.stringify(r));
-    return {status:flagged?"flagged":"passed",flagged};
-  }catch(e){ console.log("anon text ai failed",String(e&&e.message||e)); return {status:"error",flagged:false}; }
+  if(!text) return {status:"skipped",flagged:false};
+  return geminiReview(env,[{text:AI_REVIEW_RULE+"\n審查這段文字：「"+text+"」"}]);
 }
 async function signedAnonUrl(env,postId,kind){
   const exp=Math.floor(Date.now()/1000)+PHOTO_URL_TTL;
@@ -2249,8 +2278,8 @@ async function handleAnonUpload(request,env,ctx,activityId){
   if(dup) throw new ApiError(409,"編號重複，請重新上傳");
   const thumbKey=`anon/${activityId}/${id}-thumb.jpg`, largeKey=`anon/${activityId}/${id}-large.jpg`;
   const thumbBytes=await thumb.arrayBuffer(), largeBytes=await large.arrayBuffer();
-  const [aiPhoto,aiText]=await Promise.all([aiReviewPhoto(env,thumbBytes),aiReviewText(env,caption)]);
-  const flagged=aiPhoto.flagged||aiText.flagged;
+  const ai=await aiReviewAnon(env,thumbBytes,caption);
+  const flagged=ai.flagged;
   await env.PHOTOS.put(thumbKey,thumbBytes,{httpMetadata:{contentType:"image/jpeg"}});
   await env.PHOTOS.put(largeKey,largeBytes,{httpMetadata:{contentType:"image/jpeg"}});
   const anonName=await ensureAnonName(env,activityId,user.userId,settings.theme);
@@ -2258,12 +2287,12 @@ async function handleAnonUpload(request,env,ctx,activityId){
   await photoQuery(()=>env.DB.prepare(
     `INSERT INTO anon_posts (id,activity_id,user_id,anon_name,caption,thumb_key,large_key,ai_status,expires_at,created_at)
      VALUES (?,?,?,?,?,?,?,?,?,?)`).bind(id,activityId,user.userId,anonName,caption,thumbKey,largeKey,
-      flagged?"flagged":(aiPhoto.status==="passed"||aiText.status==="passed"?"passed":"skipped"),
+      flagged?"flagged":ai.status,
       new Date(now+86400000).toISOString(),new Date(now).toISOString()).run());
   await recordPhotoUsage(ctx,env,thumbBytes.byteLength+largeBytes.byteLength);
   notifyTelegram(ctx,env,flagged
     ? `🕶️ 匿名牆 AI 標記：活動「${s(act.title)}」，編號 #${code}，匿名名 ${anonName}，標題「${caption||"（無標題）"}」，貼文已先不上牆。請至匿名照片牆管理區下架或放行。`
-    : `🕶️ 有人發匿名照片：活動「${s(act.title)}」，編號 #${code}，匿名名 ${anonName}，標題「${caption||"（無標題）"}」。`);
+    : `🕶️ 有人發匿名照片：活動「${s(act.title)}」，編號 #${code}，匿名名 ${anonName}，標題「${caption||"（無標題）"}」${ai.status==="error"?"（AI 審查未完成，請人工留意）":""}。`);
   return json({ok:true,id,code,anonName,flagged,
     message:flagged?"內容經 AI 標記，暫不上牆，管理者確認後才會顯示":"已上傳，24 小時後自動清除"});
 }
