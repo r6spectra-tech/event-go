@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261220-104";
+const ASSETS_VERSION = "20261220-105";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1277,6 +1277,22 @@ function getRealQueryParams() {
     } catch (e) { /* 解析失敗就退回原本的 params */ }
   }
   return params;
+}
+
+// 選照片防跳首頁：iOS LIFF 開相簿選圖時，WKWebView 可能因記憶體壓力重載，
+// 重載後網址回到 LIFF 入口（無 page 參數），router 就顯示活動列表首頁，
+// 使用者以為上傳點完被踢回首頁。開選圖器前先記下目前頁面，router 啟動時
+// 若網址無 page 且有 15 分鐘內的待選圖紀錄，還原回該頁（見 router startRouter）。
+// 正常選完（change）或取消選圖就清掉紀錄，不影響之後主動開首頁。
+const PICKER_PENDING_KEY = "pickerPending";
+function markPickerPending(page, id) {
+  try {
+    localStorage.setItem(PICKER_PENDING_KEY,
+      JSON.stringify({ page, id: id || "", at: Date.now() }));
+  } catch (e) { /* 存不了就照舊流程 */ }
+}
+function clearPickerPending() {
+  try { localStorage.removeItem(PICKER_PENDING_KEY); } catch (e) {}
 }
 
 // 回到頁面（visibilitychange 變 visible）自動靜默重抓：節流 30 秒內不重複打 API

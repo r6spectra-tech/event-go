@@ -28,7 +28,7 @@ window.PAGES["anon"] = {
   ].join(""),
   html: '<div class="an-wrap" id="anRoot">載入匿名照片牆中…</div>',
   mount: function (root, document) {
-    const params = new URLSearchParams(location.search);
+    const params = getRealQueryParams(); // 經 liff.line.me 進來時 id 可能包在 liff.state 裡
     const activityId = params.get("id") || params.get("activityId") || "";
     const el = () => document.getElementById("anRoot");
     let data = null;
@@ -54,10 +54,13 @@ window.PAGES["anon"] = {
     }
 
     function render() {
-      const agreed = sessionStorage.getItem("anonAgreed:" + activityId) === "1";
+      // 同意紀錄放 localStorage：iOS LIFF 選圖時 webview 若重載，sessionStorage 會遺失，
+      // 畫面就退回宣告頁（匿名牆首頁），看起來像上傳點完被踢回去。
+      const agreed = localStorage.getItem("anonAgreed:" + activityId) === "1";
       let head = `
         <div class="an-nav"><button class="btn btn-ghost" id="anBack">‹ 回活動詳情</button>
-        ${data.enabled ? '<button class="btn btn-teal" id="anUploadBtn">＋ 上傳匿名照片</button>' : ""}</div>
+        ${data.enabled ? `<label class="btn btn-teal" for="anFile">＋ 上傳匿名照片</label>
+          <input type="file" id="anFile" accept="image/*" style="display:none;">` : ""}</div>
         <h2 style="margin:4px 0;">🕶️ 匿名照片牆</h2>
         <p style="color:#666;margin:0 0 6px;">${escHtml(data.activityTitle || "")}</p>`;
       if (!data.tableReady) {
@@ -85,7 +88,7 @@ window.PAGES["anon"] = {
         el().innerHTML = head + declarationHtml();
         bindHead();
         document.getElementById("anAgree").addEventListener("click", () => {
-          sessionStorage.setItem("anonAgreed:" + activityId, "1"); render();
+          localStorage.setItem("anonAgreed:" + activityId, "1"); render();
         });
         return;
       }
@@ -124,8 +127,20 @@ window.PAGES["anon"] = {
     function bindHead() {
       const back = document.getElementById("anBack");
       if (back) back.addEventListener("click", () => goPage("detail", { id: activityId }));
-      const up = document.getElementById("anUploadBtn");
-      if (up) up.addEventListener("click", uploadFlow);
+      // 選圖 input 直接掛在 DOM 用 label 觸發（不要 detached input + JS click：
+      // iOS LIFF 下 detached input 選完圖 change 可能不觸發、webview 還可能重載回首頁）。
+      // 開選圖器前記下本頁，webview 若重載 router 會還原回匿名牆。
+      const fileInput = document.getElementById("anFile");
+      if (fileInput) {
+        fileInput.addEventListener("click", () => markPickerPending("anon", activityId));
+        fileInput.addEventListener("cancel", clearPickerPending);
+        fileInput.addEventListener("change", () => {
+          clearPickerPending();
+          const file = fileInput.files && fileInput.files[0];
+          fileInput.value = ""; // 清掉，下次選同一張也會觸發 change
+          if (file) uploadFlow(file);
+        });
+      }
       const save = document.getElementById("anSaveSettings");
       if (save) save.addEventListener("click", async () => {
         try {
@@ -245,16 +260,19 @@ window.PAGES["anon"] = {
       return new Promise((res) => canvas.toBlob(res, "image/jpeg", quality));
     }
 
-    function uploadFlow() {
-      const input = window.document.createElement("input");
-      input.type = "file"; input.accept = "image/*";
-      input.addEventListener("change", async () => {
-        const file = input.files && input.files[0]; if (!file) return;
+    async function uploadFlow(file) {
+        // 先壓縮圖再預覽：直接預覽原圖（尤其 HEIC 大圖）吃記憶體，
+        // iOS LIFF webview 可能因此重載，畫面退回匿名牆首頁、選好的圖也消失。
+        let thumb = null, previewUrl = "";
+        try {
+          thumb = await compress(file, 400, 0.7);
+          previewUrl = URL.createObjectURL(thumb);
+        } catch (e) { previewUrl = URL.createObjectURL(file); }
         const modal = window.document.createElement("div");
         modal.className = "an-modal";
         modal.innerHTML = `<div class="an-modal-box">
           <h3 style="margin:0 0 8px;">上傳匿名照片</h3>
-          <img src="${URL.createObjectURL(file)}" style="width:100%;border-radius:12px;">
+          <img src="${previewUrl}" style="width:100%;border-radius:12px;">
           <p style="margin:10px 0 4px;">說明文字（不遮罩，會送 AI 審核，最多 100 字）</p>
           <textarea class="an-in" id="anCaption" maxlength="100" rows="2" placeholder="想說什麼…"></textarea>
           <p style="font-size:.88rem;">照片全遮罩、24 小時後自動清除。請勿散布色情、暴力、政治、詐騙等不當內容，照片與文字都會送 AI 審核。</p>
@@ -272,7 +290,7 @@ window.PAGES["anon"] = {
           okBtn.disabled = true;
           modal.querySelector("#anUpMsg").textContent = "壓縮上傳中，請勿關閉頁面…";
           try {
-            const thumb = await compress(file, 400, 0.7);
+            if (!thumb) thumb = await compress(file, 400, 0.7);
             const large = await compress(file, 1600, 0.8);
             const form = new FormData();
             form.append("thumb", thumb, "thumb.jpg");
@@ -292,8 +310,6 @@ window.PAGES["anon"] = {
             okBtn.disabled = false;
           }
         });
-      });
-      input.click();
     }
 
     load();

@@ -52,7 +52,7 @@ window.PAGES["photos"] = {
   ].join(""),
   html: '<div class="ph-wrap" id="phRoot">載入活動照片中…</div>',
   mount: function (root, document) {
-    const params = new URLSearchParams(location.search);
+    const params = getRealQueryParams();
     const activityId = params.get("id") || params.get("activityId") || "";
     let filterPlace = params.get("place") || "";
     let filterUploader = params.get("uploader") || "";
@@ -106,12 +106,14 @@ window.PAGES["photos"] = {
       el().innerHTML = `
         <div class="ph-nav">
           <button class="btn btn-ghost" id="phBack">‹ 回活動詳情</button>
-          ${data.canUpload && data.r2Bound && data.tableReady ? '<button class="btn btn-teal" id="phUploadBtn">＋ 上傳照片</button>' : ""}
+          ${data.canUpload && data.r2Bound && data.tableReady ? `<label class="btn btn-teal" for="phFile">＋ 上傳照片</label>
+          <input type="file" id="phFile" accept="image/*" multiple style="display:none;">` : ""}
         </div>
         <h2 style="margin:4px 0;">活動照片（${(data.photos || []).length}）</h2>
         <p style="color:#666;margin:0 0 6px;">${escHtml(activity ? activity.title : "")}</p>
         ${setupNote}
-        ${data.isManager && data.r2Bound ? '<button class="btn btn-ghost btn-block" id="phCoverUploadBtn">🖼️ 上傳活動封面照片（管理者）</button>' : ""}
+        ${data.isManager && data.r2Bound ? `<label class="btn btn-ghost btn-block" for="phCoverFile">🖼️ 上傳活動封面照片（管理者）</label>
+        <input type="file" id="phCoverFile" accept="image/*" style="display:none;">` : ""}
         <div class="ph-chips">
           <button class="ph-chip ${!filterPlace ? "on" : ""}" data-place="">全部</button>
           ${places().map(([name, n]) => `<button class="ph-chip ${filterPlace === name ? "on" : ""}" data-place="${escHtml(name)}">${escHtml(name)} ${n}</button>`).join("")}
@@ -151,10 +153,19 @@ window.PAGES["photos"] = {
         </div>
         <p style="color:#888;font-size:.82rem;">點縮圖放大・愛心數在左下角・右上角 ⬇ 表示大圖已在本機暫存，下載直接存相簿。</p>`;
       document.getElementById("phBack").addEventListener("click", () => goPage("detail", { id: activityId }));
-      const up = document.getElementById("phUploadBtn");
-      if (up) up.addEventListener("click", openUpload);
-      const cov = document.getElementById("phCoverUploadBtn");
-      if (cov) cov.addEventListener("click", coverUpload);
+      // 選圖 input 掛 DOM 用 label 觸發＋記待選圖頁面，防 iOS LIFF 選圖重載跳回首頁（同 anon）
+      const up = document.getElementById("phFile");
+      if (up) {
+        up.addEventListener("click", () => markPickerPending("photos", activityId));
+        up.addEventListener("cancel", clearPickerPending);
+        up.addEventListener("change", () => { clearPickerPending(); openUpload(up); });
+      }
+      const cov = document.getElementById("phCoverFile");
+      if (cov) {
+        cov.addEventListener("click", () => markPickerPending("photos", activityId));
+        cov.addEventListener("cancel", clearPickerPending);
+        cov.addEventListener("change", () => { clearPickerPending(); coverUpload(cov); });
+      }
       el().querySelectorAll("[data-place]").forEach((b) => b.addEventListener("click", () => { filterPlace = b.dataset.place; render(); }));
       el().querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => { filterMode = b.dataset.mode; render(); }));
       document.getElementById("phUploaderSel").addEventListener("change", (e) => { filterUploader = e.target.value; render(); });
@@ -533,22 +544,18 @@ window.PAGES["photos"] = {
       else if (id.devUserId) h["X-Dev-User-Id"] = id.devUserId;
       return h;
     }
-    function openUpload() {
-      const input = window.document.createElement("input");
-      input.type = "file"; input.accept = "image/*"; input.multiple = true;
-      input.addEventListener("change", async () => {
-        const files = [...input.files].slice(0, 50);
-        if (!files.length) return;
-        const items = [];
-        for (const f of files) {
-          const thumb = await compress(f, 400, 0.7); // 約30K
-          const hash = await sha256(thumb);
-          const dup = (data.photos || []).some((p) => p.hash === hash);
-          items.push({ file: f, thumb, hash, dup, isPublic: false, url: URL.createObjectURL(thumb) });
-        }
-        renderUploadForm(items);
-      });
-      input.click();
+    async function openUpload(input) {
+      const files = [...input.files].slice(0, 50);
+      input.value = "";
+      if (!files.length) return;
+      const items = [];
+      for (const f of files) {
+        const thumb = await compress(f, 400, 0.7); // 約30K
+        const hash = await sha256(thumb);
+        const dup = (data.photos || []).some((p) => p.hash === hash);
+        items.push({ file: f, thumb, hash, dup, isPublic: false, url: URL.createObjectURL(thumb) });
+      }
+      renderUploadForm(items);
     }
     function renderUploadForm(items, placeIdx) {
       const opts = placeOptions();
@@ -751,22 +758,17 @@ window.PAGES["photos"] = {
         done.addEventListener("click", load);
       })();
     }
-    function coverUpload() {
-      const input = window.document.createElement("input");
-      input.type = "file"; input.accept = "image/*";
-      input.addEventListener("change", async () => {
-        const f = input.files[0]; if (!f) return;
-        try {
-          const img = await compress(f, 1600, 0.8);
-          const form = new FormData(); form.append("image", img, "cover.jpg");
-          const res = await fetch(`/api/activities/${encodeURIComponent(activityId)}/cover-upload`,
-            { method: "POST", headers: await authHeaders(), body: form });
-          const json = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(json.error || "封面上傳失敗");
-          alert("活動封面已更新。");
-        } catch (e) { alert(e.message); }
-      });
-      input.click();
+    async function coverUpload(input) {
+      const f = input.files[0]; input.value = ""; if (!f) return;
+      try {
+        const img = await compress(f, 1600, 0.8);
+        const form = new FormData(); form.append("image", img, "cover.jpg");
+        const res = await fetch(`/api/activities/${encodeURIComponent(activityId)}/cover-upload`,
+          { method: "POST", headers: await authHeaders(), body: form });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(json.error || "封面上傳失敗");
+        alert("活動封面已更新。");
+      } catch (e) { alert(e.message); }
     }
 
     if (!activityId) { el().innerHTML = "缺少活動編號。"; return; }
