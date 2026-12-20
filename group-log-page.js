@@ -601,7 +601,9 @@ function render(data) {
         (b.hint ? `<br>　→ ${escHtml(b.hint)}` : "")).join("");
       msg.innerHTML = `Discord 完成：指令 /${escHtml(r.command)} 已註冊，已綁定活動 ${r.built.filter(b=>b.ok).length}/${r.built.length} 建好頻道。` +
         `<br>伺服器：${escHtml(d.guildName || "（讀不到）")}｜活動類別：${escHtml(d.activityCategory || "")}｜管理類別：${escHtml(d.managerCategory || "")}` +
-        `<br>bot 權限：管理頻道 ${yn(d.canManageChannels)}、管理身分組 ${yn(d.canManageRoles)}` +
+        `<br>bot 權限：管理頻道 ${yn(d.canManageChannels)}、管理身分組 ${yn(d.canManageRoles)}、建立邀請 ${yn(d.canCreateInvite)}（一鍵加入需要）` +
+        `<br>OAuth 一鍵加入：${r.oauthReady ? "✅ 已啟用" : "❌ 未啟用（Cloudflare 加 DISCORD_CLIENT_SECRET，並在 Developer Portal → OAuth2 → Redirects 加下方網址）"}` +
+        (r.oauthRedirectUri ? `<br>OAuth Redirect URI：<br><strong>${escHtml(r.oauthRedirectUri)}</strong>` : "") +
         (d.error ? `<br>健檢失敗：${escHtml(d.error)}${d.hint ? " → " + escHtml(d.hint) : ""}` : "") +
         fails +
         `<br>請到 Developer Portal → 一般資訊 → Interactions Endpoint URL 填：<br><strong>${escHtml(r.interactionsUrl)}</strong>`;

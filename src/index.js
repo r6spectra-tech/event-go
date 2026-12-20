@@ -500,8 +500,11 @@ const DISCORD_503 = "Discord 功能尚未啟用（資料表未建立，請先執
 function discordConfig(env) {
   const cfg = { token: s(env.DISCORD_BOT_TOKEN).trim(), guildId: s(env.DISCORD_GUILD_ID).trim(),
     activityCategoryId: s(env.DISCORD_ACTIVITY_CATEGORY_ID).trim(),
-    managerCategoryId: s(env.DISCORD_MANAGER_CATEGORY_ID).trim() };
+    managerCategoryId: s(env.DISCORD_MANAGER_CATEGORY_ID).trim(),
+    clientId: s(env.DISCORD_CLIENT_ID).trim(),
+    clientSecret: s(env.DISCORD_CLIENT_SECRET).trim() };
   cfg.ready = Boolean(cfg.token && /^\d+$/.test(cfg.guildId) && /^\d+$/.test(cfg.activityCategoryId));
+  cfg.oauthReady = Boolean(cfg.ready && cfg.clientSecret);
   return cfg;
 }
 function discordApiBase(env) { return env.DISCORD_API_BASE_URL || "https://discord.com/api/v10"; }
@@ -594,7 +597,7 @@ async function ensureDiscordActivity(env, act) {
 async function discordDiagnostics(env) {
   const cfg = discordConfig(env);
   const out = { guildName: "", activityCategory: "", managerCategory: "",
-    canManageChannels: null, canManageRoles: null, error: "" };
+    canManageChannels: null, canManageRoles: null, canCreateInvite: null, error: "" };
   try {
     const [guild, channels, me] = await Promise.all([
       discordApi(env, "GET", `/guilds/${cfg.guildId}`),
@@ -622,6 +625,7 @@ async function discordDiagnostics(env) {
     const admin = (perms & 0x8n) !== 0n;
     out.canManageChannels = admin || (perms & 0x10n) !== 0n;
     out.canManageRoles = admin || (perms & 0x10000000n) !== 0n;
+    out.canCreateInvite = admin || (perms & 0x1n) !== 0n;
   } catch (e) { out.error = String(e && e.message || e); out.hint = discordErrorHint(e); }
   return out;
 }
@@ -688,6 +692,136 @@ async function handleDiscordInteractions(request, env) {
   } catch (e) {
     console.log("discord join failed", String(e && e.message || e));
     return reply("綁定失敗，請聯繫管理者（bot 身分組需在活動身分組上方）。");
+  }
+}
+
+// ---------- Discord OAuth 一次性加入連結（v139，取代手打代碼為主流程）----------
+// 評估：Gateway 需常駐 WebSocket 聽 GUILD_MEMBER_ADD，且事件不帶用了哪個邀請，
+// 只能比對邀請使用次數推測，多人同時加入會誤判，Worker 也無法常駐。
+// OAuth guilds.join 官方支援：使用者點專屬一次性連結→Discord 授權頁同意
+// identify+guilds.join→callback 換 token→bot 用 Add Guild Member 直接把人拉進
+// 伺服器並帶 roles，一次完成加入+綁 LINE userId+發身分組，不用打代碼。
+// 前置：DISCORD_CLIENT_SECRET secret、Developer Portal OAuth2 Redirects 加
+// <origin>/api/discord/oauth/callback、bot 身分組需「建立邀請」權限
+// （官方文件：Add Guild Member 需 CREATE_INSTANT_INVITE）。
+// state 用 discord_bind_codes 存 32 碼長 token（與 8 碼手打代碼並存，任一用掉全作廢）。
+function discordHtmlPage(title, bodyHtml, status = 200) {
+  return new Response(`<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light"><title>${title}</title>
+<style>:root{color-scheme:light only}body{font-family:-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;
+background:#f7f3ea;color:#1d2b26;margin:0;padding:24px 18px;line-height:1.7}
+.card{max-width:460px;margin:8vh auto;background:#fff;border-radius:16px;padding:26px 22px;
+box-shadow:0 4px 20px rgba(0,0,0,.08)}h1{font-size:1.3rem;margin:0 0 10px}
+a.btn{display:block;text-align:center;background:#5865F2;color:#fff;text-decoration:none;
+border-radius:12px;padding:14px;margin-top:18px;font-weight:700}
+.note{color:#667;font-size:.92rem}</style></head>
+<body><div class="card"><h1>${title}</h1>${bodyHtml}</div></body></html>`,
+    { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+}
+async function discordClientId(env) {
+  const cfg = discordConfig(env);
+  if (/^\d+$/.test(cfg.clientId)) return cfg.clientId;
+  const app = await discordApi(env, "GET", "/oauth2/applications/@me");
+  return String(app.id);
+}
+async function discordBindRow(env, code) {
+  if (!code) return null;
+  try {
+    return await env.DB.prepare(
+      "SELECT * FROM discord_bind_codes WHERE code=? AND used_at IS NULL AND expires_at>?")
+      .bind(code, nowIso()).first();
+  } catch { return null; }
+}
+async function handleDiscordJoin(request, env, url) {
+  const cfg = discordConfig(env);
+  const state = s(url.searchParams.get("state")).trim();
+  const row = await discordBindRow(env, state);
+  if (!row) return discordHtmlPage("連結無效或已過期",
+    "<p>這個一次性加入連結已使用、已作廢或超過 24 小時。請回 LINE 活動頁重新取得。</p>", 410);
+  if (!cfg.oauthReady) return discordHtmlPage("尚未啟用一鍵加入",
+    "<p>管理者尚未完成 Discord OAuth 設定（DISCORD_CLIENT_SECRET）。請先用 LINE 活動頁的 8 碼代碼，在 Discord 輸入 /加入活動 代碼。</p>", 503);
+  try {
+    const redirectUri = `${url.origin}/api/discord/oauth/callback`;
+    const auth = new URL("https://discord.com/oauth2/authorize");
+    auth.searchParams.set("client_id", await discordClientId(env));
+    auth.searchParams.set("redirect_uri", redirectUri);
+    auth.searchParams.set("response_type", "code");
+    auth.searchParams.set("scope", "identify guilds.join");
+    auth.searchParams.set("state", state);
+    return Response.redirect(auth.toString(), 302);
+  } catch (e) {
+    console.log("discord join redirect failed", String(e && e.message || e));
+    return discordHtmlPage("加入失敗", "<p>無法連到 Discord，請稍後再點一次連結，或改用 8 碼代碼加入。</p>", 502);
+  }
+}
+async function handleDiscordOAuthCallback(request, env, url) {
+  const cfg = discordConfig(env);
+  const state = s(url.searchParams.get("state")).trim();
+  const code = s(url.searchParams.get("code")).trim();
+  if (url.searchParams.get("error")) return discordHtmlPage("已取消授權",
+    "<p>你取消了 Discord 授權，尚未加入。回 LINE 活動頁重新取得連結即可再試。</p>", 400);
+  const row = await discordBindRow(env, state);
+  if (!row || !code) return discordHtmlPage("連結無效或已過期",
+    "<p>這個一次性加入連結已使用、已作廢或超過 24 小時。請回 LINE 活動頁重新取得。</p>", 410);
+  if (!cfg.oauthReady) return discordHtmlPage("尚未啟用一鍵加入",
+    "<p>管理者尚未完成 Discord OAuth 設定，請改用 8 碼代碼加入。</p>", 503);
+  try {
+    const redirectUri = `${url.origin}/api/discord/oauth/callback`;
+    const tokenResp = await fetch(`${discordApiBase(env)}/oauth2/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: await discordClientId(env), client_secret: cfg.clientSecret,
+        grant_type: "authorization_code", code, redirect_uri: redirectUri,
+      }).toString(),
+      signal: AbortSignal.timeout(10000),
+    });
+    const tokenData = await tokenResp.json().catch(() => ({}));
+    if (!tokenResp.ok || !tokenData.access_token) {
+      console.log("discord oauth token failed", tokenResp.status, s(tokenData.error));
+      return discordHtmlPage("授權失敗",
+        "<p>Discord 授權交換失敗（多半是 Redirect URI 或 Client Secret 設定不符）。請聯繫管理者，或改用 8 碼代碼加入。</p>", 502);
+    }
+    const meResp = await fetch(`${discordApiBase(env)}/users/@me`, {
+      headers: { authorization: `Bearer ${tokenData.access_token}` },
+      signal: AbortSignal.timeout(10000),
+    });
+    const me = await meResp.json().catch(() => ({}));
+    if (!meResp.ok || !me.id) return discordHtmlPage("授權失敗",
+      "<p>讀不到你的 Discord 帳號，請重新取得連結再試。</p>", 502);
+    const act = await getActivityRow(env, row.activity_id);
+    const dc = act && await ensureDiscordActivity(env, act);
+    if (!dc) return discordHtmlPage("活動頻道尚未建立",
+      "<p>請聯繫管理者先建立 Discord 活動頻道，再重新取得連結。</p>", 503);
+    const roles = await groupRoles(env, row.activity_id, row.line_user_id);
+    const roleIds = [String(dc.role_id)];
+    if (roles.canManage) roleIds.push(String(dc.leader_role_id));
+    // Add Guild Member：201 新加入（可帶 roles）；204 已在伺服器（roles 不套用，下方逐一補發）
+    await discordApi(env, "PUT", `/guilds/${cfg.guildId}/members/${me.id}`,
+      { access_token: tokenData.access_token, roles: roleIds });
+    for (const roleId of roleIds) {
+      await discordApi(env, "PUT", `/guilds/${cfg.guildId}/members/${me.id}/roles/${roleId}`);
+    }
+    await env.DB.batch([
+      env.DB.prepare("UPDATE discord_bind_codes SET used_at=?,discord_user_id=? WHERE activity_id=? AND line_user_id=? AND used_at IS NULL")
+        .bind(nowIso(), String(me.id), row.activity_id, row.line_user_id),
+      env.DB.prepare(`INSERT INTO discord_bindings (line_user_id,discord_user_id,discord_name,bound_at)
+        VALUES (?,?,?,?) ON CONFLICT(line_user_id) DO UPDATE SET
+        discord_user_id=excluded.discord_user_id,discord_name=excluded.discord_name,bound_at=excluded.bound_at`)
+        .bind(row.line_user_id, String(me.id), s(me.username), nowIso()),
+    ]);
+    const channelUrl = `https://discord.com/channels/${cfg.guildId}/${dc.channel_id}`;
+    return discordHtmlPage("🌈 加入成功",
+      `<p>${row.display_name ? "「" + s(row.display_name).replace(/[<>&"]/g, "") + "」" : "你"}已加入 Discord 伺服器，活動頻道已開放${roles.canManage ? "，車長身分組與管理頻道也已開放" : ""}。</p>
+       <a class="btn" href="${channelUrl}">開啟 Discord 活動頻道</a>
+       <p class="note">若 Discord App 沒有自動跳轉，請手動開啟 Discord，活動頻道會出現在活動類別下。</p>`);
+  } catch (e) {
+    console.log("discord oauth join failed", String(e && e.message || e));
+    const hint = e && e.discordStatus === 403
+      ? "bot 權限不足：需確認 bot 身分組有「建立邀請＋管理身分組」且拖到活動身分組上方。"
+      : "請回 LINE 活動頁重新取得連結再試，或改用 8 碼代碼加入。";
+    return discordHtmlPage("加入失敗", `<p>${hint}</p>`, 502);
   }
 }
 async function registerDiscordCommand(env) {
@@ -3225,6 +3359,12 @@ export default {
       if (path === "/api/discord/interactions" && method === "POST") {
         return handleDiscordInteractions(request, env);
       }
+      if (path === "/api/discord/join" && method === "GET") {
+        return handleDiscordJoin(request, env, url);
+      }
+      if (path === "/api/discord/oauth/callback" && method === "GET") {
+        return handleDiscordOAuthCallback(request, env, url);
+      }
       if (path === "/api/telegram/webhook" && method === "POST") {
         return handleTelegramWebhook(request, env);
       }
@@ -4003,6 +4143,8 @@ export default {
         const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
         const bytes = crypto.getRandomValues(new Uint8Array(8));
         const code = [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
+        const tokenBytes = crypto.getRandomValues(new Uint8Array(24));
+        const joinToken = [...tokenBytes].map((b) => alphabet[b % alphabet.length]).join("");
         const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
         try {
           await env.DB.batch([
@@ -4011,12 +4153,17 @@ export default {
             env.DB.prepare(`INSERT INTO discord_bind_codes
               (code,activity_id,line_user_id,display_name,expires_at,created_at) VALUES (?,?,?,?,?,?)`)
               .bind(code, id, user.userId, displayName, expiresAt, nowIso()),
+            env.DB.prepare(`INSERT INTO discord_bind_codes
+              (code,activity_id,line_user_id,display_name,expires_at,created_at) VALUES (?,?,?,?,?,?)`)
+              .bind(joinToken, id, user.userId, displayName, expiresAt, nowIso()),
           ]);
         } catch (err) {
           if (/no such table/.test(String(err && err.message || err))) throw new ApiError(503, DISCORD_503);
           throw err;
         }
+        const cfg = discordConfig(env);
         return json({ ok: true, code, expiresAt: formatTaipei(expiresAt),
+          joinUrl: cfg.oauthReady ? `${url.origin}/api/discord/join?state=${joinToken}` : "",
           instruction: "加入 Discord 伺服器後，在任一頻道輸入 /加入活動 代碼" });
       }
       if (method === "POST" && path === "/api/admin/discord-setup") {
@@ -4037,6 +4184,8 @@ export default {
               managerChannelId: r.row ? r.row.manager_channel_id : null });
           }
           return json({ ok: true, command: cmd.name, built, diagnostics,
+            oauthReady: cfg.oauthReady,
+            oauthRedirectUri: `${url.origin}/api/discord/oauth/callback`,
             interactionsUrl: `${url.origin}/api/discord/interactions` });
         } catch (e) { throw new ApiError(502, "Discord 設定失敗：" + String(e && e.message || e).slice(0, 200)); }
       }

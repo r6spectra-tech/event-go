@@ -45,6 +45,9 @@
   //   DISCORD_WEBHOOK_MANAGER（secret，Discord 管理通知頻道 webhook 網址；同步 TG 管理通知）
   //   DISCORD_BOT_TOKEN / DISCORD_GUILD_ID / DISCORD_ACTIVITY_CATEGORY_ID /
   //   DISCORD_MANAGER_CATEGORY_ID（secrets，Discord 活動/管理頻道自動建立用）
+  //   DISCORD_CLIENT_SECRET（secret，OAuth 一次性加入連結用；Developer Portal
+  //     OAuth2 頁的 Client Secret，並在 Redirects 加 /api/discord/oauth/callback；
+  //     DISCORD_CLIENT_ID 可缺，缺時自動向 Discord 查 application id）
   // 照片讀取直連（選填，未設自動降級）：
   //   R2_PUBLIC_BASE_URL（變數，公開照片直連網域，如 https://pub-xxxx.r2.dev 或自訂網域；
   //     需在 R2 bucket 設定開啟公開存取；未設時公開照片走 Worker 邊緣快取）

@@ -153,8 +153,8 @@ window.PAGES["detail"] = {
         <div id="photoSection"></div>
         <div class="footer-card" style="margin-top:14px;">
           <strong>Discord 活動頻道</strong>
-          <p class="join-note" style="margin:6px 0;">群組成員取得一次性代碼後，加入 Discord 伺服器輸入 /加入活動 代碼，即開放本活動頻道（車長另開管理頻道）。</p>
-          <button type="button" class="btn btn-ghost btn-block" id="discordCodeBtn">取得 Discord 一次性代碼</button>
+          <p class="join-note" style="margin:6px 0;">群組成員取得專屬一次性加入連結，點開授權後自動加入 Discord 伺服器並開放本活動頻道（車長另開管理頻道），不用打代碼。連結 24 小時有效、只能用一次，請勿轉給他人。</p>
+          <button type="button" class="btn btn-ghost btn-block" id="discordCodeBtn">取得 Discord 一次性加入連結</button>
           <div id="discordCodeMsg" style="font-size:.92rem;margin-top:8px;line-height:1.7;"></div>
         </div>
 
@@ -185,12 +185,16 @@ window.PAGES["detail"] = {
       document.getElementById("openRsvpBtn").addEventListener("click", ()=> openRsvpModal(a));
       document.getElementById("discordCodeBtn").addEventListener("click", async (ev) => {
         const msg = document.getElementById("discordCodeMsg");
-        ev.target.disabled = true; msg.textContent = "產生代碼中…";
+        ev.target.disabled = true; msg.textContent = "產生連結中…";
         try {
           const r = await fetchDiscordCode(a.id);
           const command = `/加入活動 代碼 ${r.code}`;
-          msg.innerHTML = `一次性代碼（24 小時有效）：<strong style="font-size:1.25rem;letter-spacing:2px;">${escHtml(r.code)}</strong><br>${escHtml(r.instruction)} ${escHtml(r.code)}`
-            + `<button type="button" class="btn btn-teal btn-block" id="discordCopyBtn" style="margin-top:10px;">📋 一鍵複製 ${escHtml(command)}</button>`;
+          msg.innerHTML = (r.joinUrl
+              ? `<a class="btn btn-teal btn-block" href="${escHtml(r.joinUrl)}" target="_blank" rel="noopener" style="text-decoration:none;">🚀 一鍵加入 Discord（自動綁定）</a>`
+                + `<div style="margin-top:8px;">點上方按鈕，在 Discord 授權頁按「授權」即自動加入並開放頻道。連結 24 小時有效、只能用一次。</div>`
+              : `<div>一鍵加入尚未啟用，請用下方代碼加入。</div>`)
+            + `<div style="margin-top:12px;">備用代碼（24 小時有效）：<strong style="font-size:1.25rem;letter-spacing:2px;">${escHtml(r.code)}</strong><br>${escHtml(r.instruction)} ${escHtml(r.code)}</div>`
+            + `<button type="button" class="btn btn-ghost btn-block" id="discordCopyBtn" style="margin-top:10px;">📋 一鍵複製 ${escHtml(command)}</button>`;
           const copyBtn = msg.querySelector("#discordCopyBtn");
           copyBtn.addEventListener("click", async () => {
             const original = copyBtn.textContent;
