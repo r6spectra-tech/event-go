@@ -629,12 +629,8 @@ function backupFlexCarousel(env, act) {
     ], [viewBtn]),
   ] };
 }
-const COMMAND_LIST = [
+const COMMAND_GENERAL = [
   ["阿清旅遊", "進行中活動列表"],
-  ["/行程", "綁定活動當日行程與群友建議"],
-  ["/當日行程", "今天行程；後加數字看第 N 天（如 /當日行程 2）"],
-  ["/調查", "綁定活動進行中的調查（口味/飲料）"],
-  ["/點歌", "綁定活動車上點歌"],
   ["/報到", "上車報到"],
   ["/活動相簿", "活動照片牆"],
   ["/匿名照片", "匿名照片牆（/匿名板同義）"],
@@ -642,11 +638,37 @@ const COMMAND_LIST = [
   ["/我的活動", "我參加/候補/分享/看過的活動"],
   ["/指令", "本說明"],
 ];
+const COMMAND_GROUP_ONLY = [
+  ["/行程", "綁定活動當日行程與群友建議"],
+  ["/當日行程", "今天行程；後加數字看第 N 天（如 /當日行程 2）"],
+  ["/調查", "綁定活動進行中的調查（口味/飲料）"],
+  ["/點歌", "綁定活動車上點歌"],
+];
+const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
+function commandListText() {
+  return "🤖 可用指令\n\n【一般】一對一或群組都可使用\n" +
+    COMMAND_GENERAL.map(([c, d]) => `${c}：${d}`).join("\n") +
+    "\n\n【活動群組專用】僅限已綁定活動的群組\n" +
+    COMMAND_GROUP_ONLY.map(([c, d]) => `${c}：${d}`).join("\n");
+}
 function commandListBubble(env) {
-  return entryFlexBubble(env, { title: "🤖 可用指令", hero: false,
-    desc: COMMAND_LIST.map(([c, d]) => `${c}：${d}`).join("\n") +
-      "\n\n/行程、/當日行程、/調查、/點歌僅限已綁定活動的群組使用；其他指令一對一輸入會列進行中活動讓你選。",
-    buttons: [{ label: "查看我的活動", uri: liffUrl(env, "page=me") }] });
+  const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
+  const section = (title, note, list) => [
+    txt(title, { weight: "bold", size: "md", color: "#2F7A72", margin: "md" }),
+    txt(note, { size: "xs", color: "#8a8a8a" }),
+    ...list.map(([c, d]) => txt(`${c}：${d}`, { size: "sm" })),
+  ];
+  return { type: "bubble",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      txt("🤖 可用指令", { weight: "bold", size: "lg" }),
+      ...section("【一般】", "一對一或群組都可使用；一對一輸入會列進行中活動讓你選", COMMAND_GENERAL),
+      { type: "separator", margin: "md" },
+      ...section("【活動群組專用】", "僅限已綁定活動的群組使用", COMMAND_GROUP_ONLY),
+    ] },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "button", style: "primary", color: "#17233D", height: "sm",
+        action: { type: "uri", label: "查看我的活動", uri: liffUrl(env, "page=me") } },
+    ] } };
 }
 function unboundGroupFlexBubble(env, cmdLabel) {
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
@@ -1095,7 +1117,7 @@ async function handleLineWebhook(request, env, ctx) {
         const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
         if (cmdName === "指令" || cmdName === "說明") {
           await replyFlexOrText(env, ev.replyToken, "可用指令", commandListBubble(env),
-            "可用指令\n" + COMMAND_LIST.map(([c, d]) => `${c}：${d}`).join("\n"));
+            commandListText());
         } else if (["行程","調查","點歌"].includes(cmdName) && !boundAct) {
           // 限定綁定活動使用：未綁定（含一對一）不列活動輪播，回未綁定 Flex
           await replyUnboundGroup(env, ev.replyToken, cmdName);
