@@ -473,16 +473,8 @@ function flexCoverUrl(v) {
 function activityFlexBubble(env, r, token) {
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
   const uri = `https://liff.line.me/${liffId}/index.html?page=detail&id=${encodeURIComponent(r.id)}${token ? `&st=${encodeURIComponent(token)}` : ""}`;
-  const capacity = Number(r.capacity) || 0;
-  const joined = Number(r.joined) || 0;
-  const occupied = r._seat ? r._seat.occupied : joined;
-  const isFull = r._seat ? r._seat.full : (capacity > 0 && joined >= capacity);
-  const waitlistOpen = s(r.waitlist_status).trim().toLowerCase() !== "closed";
-  const status = capacity <= 0
-    ? `尚可報名${joined ? `・已報名 ${joined} 人` : ""}`
-    : isFull
-      ? (waitlistOpen ? `已額滿・候補中 ${occupied}/${capacity}` : `已額滿 ${occupied}/${capacity}`)
-      : `尚可報名 ${occupied}/${capacity}`;
+  // 卡片不寫可否報名與人數（2026-12-20 Chuan 定）：狀態進活動頁點「查看報名情形」才看，
+  // 分享出去的卡片也不會因人數變動過時。
   const sub = [s(r.area), s(r.date_text)].filter(Boolean).join("｜");
   const bubble = {
     type: "bubble",
@@ -492,7 +484,6 @@ function activityFlexBubble(env, r, token) {
         { type: "text", text: (s(r.title) || "旅行活動").slice(0, 100), weight: "bold", size: "lg", wrap: true },
         sub ? { type: "text", text: sub.slice(0, 100), size: "sm", color: "#8a8a8a", wrap: true } : null,
         s(r.price) ? { type: "text", text: `NT$ ${s(r.price)}`, size: "md", color: "#2F7A72", weight: "bold" } : null,
-        { type: "text", text: status, size: "sm", color: isFull ? "#D8572A" : "#2F7A72", weight: "bold", margin: "md", wrap: true },
       ].filter(Boolean),
     },
     footer: {
@@ -506,6 +497,53 @@ function activityFlexBubble(env, r, token) {
   const cover = flexCoverUrl(r.cover_image);
   if (cover) bubble.hero = { type: "image", url: cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" };
   return bubble;
+}
+
+// /活動相簿 入口卡：進該活動 photos 頁（不寫人數/張數，避免卡片過時）
+function photosFlexBubble(env, r) {
+  const sub = [s(r.area), s(r.date_text)].filter(Boolean).join("｜");
+  const bubble = {
+    type: "bubble",
+    body: {
+      type: "box", layout: "vertical", spacing: "sm",
+      contents: [
+        { type: "text", text: "📷 活動相簿", weight: "bold", size: "lg", wrap: true },
+        { type: "text", text: (s(r.title) || "旅行活動").slice(0, 100), size: "md", weight: "bold", wrap: true },
+        sub ? { type: "text", text: sub.slice(0, 100), size: "sm", color: "#8a8a8a", wrap: true } : null,
+        { type: "text", text: "依地點分相簿，可上傳、按愛心、留言與下載照片。", size: "sm", wrap: true },
+      ].filter(Boolean),
+    },
+    footer: {
+      type: "box", layout: "vertical",
+      contents: [
+        { type: "button", style: "primary", color: "#17233D", height: "sm",
+          action: { type: "uri", label: "查看活動相簿",
+            uri: liffUrl(env, `page=photos&id=${encodeURIComponent(r.id)}`) } },
+      ],
+    },
+  };
+  const cover = flexCoverUrl(r.cover_image);
+  if (cover) bubble.hero = { type: "image", url: cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" };
+  return bubble;
+}
+// 指令共用：群組已綁定的活動（最近綁定的優先）；未綁/一對一回 null
+async function boundActivityForGroup(env, gid) {
+  if (!gid) return null;
+  try {
+    return await env.DB.prepare(
+      `SELECT a.* FROM activity_group_bindings b JOIN activities a ON a.id=b.activity_id
+       WHERE b.group_id=? ORDER BY b.bound_at DESC LIMIT 1`).bind(gid).first();
+  } catch { return null; }
+}
+// 指令共用：進行中活動（同阿清旅遊定義，日期近到遠、沒日期排最後）
+async function ongoingActivities(env, limit) {
+  const { results } = await env.DB.prepare(
+    `${ACTIVITY_SELECT}
+     WHERE a.event_date IS NULL OR a.event_date='' OR substr(a.event_date,1,10) >= ?
+     ORDER BY CASE WHEN a.event_date IS NULL OR a.event_date='' THEN 1 ELSE 0 END, a.event_date, a.id
+     LIMIT ?`
+  ).bind(todayTaipei(), limit || 5).all();
+  return results || [];
 }
 
 async function replyLine(env, replyToken, messages) {
@@ -867,39 +905,43 @@ async function handleLineWebhook(request, env, ctx) {
         continue;
       }
       if (ev.type !== "message" || ev.message?.type !== "text") continue;
-      if (["/匿名板","匿名板"].includes(s(ev.message.text).trim())) {
-        const gid = ev.source && ev.source.groupId;
-        let boundAct = null;
-        if (gid) {
-          try { boundAct = await env.DB.prepare(
-            `SELECT a.* FROM activity_group_bindings b JOIN activities a ON a.id=b.activity_id
-             WHERE b.group_id=? ORDER BY b.bound_at DESC LIMIT 1`).bind(gid).first(); } catch {}
-        }
-        if (!boundAct) {
-          await replyLine(env, ev.replyToken, [{type:"text",
-            text:"請在已綁定活動的群組輸入 /匿名板，或從活動頁進入匿名照片牆。"}]);
-        } else {
-          const st = await anonSettings(env, boundAct.id).catch(()=>({enabled:false}));
-          if (!st.enabled) {
-            await replyLine(env, ev.replyToken, [{type:"text",text:"本活動匿名照片牆尚未開啟。"}]);
-          } else {
-            const sent = await replyLine(env, ev.replyToken, [
-              {type:"flex",altText:"匿名照片牆",contents:anonFlexBubble(env,boundAct)}]);
-            if (!sent.ok && !sent.skipped) await replyLine(env, ev.replyToken,
-              [{type:"text",text:"匿名照片牆\n"+liffUrl(env,`page=anon&id=${encodeURIComponent(boundAct.id)}`)}]);
+      // /活動相簿、/匿名照片（/匿名板同義）：綁定群組回該活動入口卡；
+      // 一對一/未綁群組回進行中活動輪播（匿名只列已開啟的），點卡進對應頁。
+      const cmd = s(ev.message.text).trim();
+      const isPhotosCmd = ["/活動相簿","活動相簿"].includes(cmd);
+      const isAnonCmd = ["/匿名照片","匿名照片","/匿名板","匿名板"].includes(cmd);
+      if (isPhotosCmd || isAnonCmd) {
+        const label = isPhotosCmd ? "活動相簿" : "匿名照片牆";
+        const page = isPhotosCmd ? "photos" : "anon";
+        const bubbleOf = isPhotosCmd ? photosFlexBubble : anonFlexBubble;
+        const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
+        let acts = boundAct ? [boundAct] : await ongoingActivities(env, 5);
+        if (isAnonCmd) {
+          const enabled = [];
+          for (const a of acts) {
+            const st = await anonSettings(env, a.id).catch(() => ({ enabled: false }));
+            if (st.enabled) enabled.push(a);
           }
+          acts = enabled;
+        }
+        if (!acts.length) {
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: isAnonCmd
+              ? (boundAct ? "本活動匿名照片牆尚未開啟。" : "目前沒有已開啟匿名照片牆的進行中活動。")
+              : "目前沒有進行中的活動，敬請期待下一團！" }]);
+        } else {
+          const contents = acts.length === 1 ? bubbleOf(env, acts[0])
+            : { type: "carousel", contents: acts.map((a) => bubbleOf(env, a)) };
+          const sent = await replyLine(env, ev.replyToken, [
+            { type: "flex", altText: label, contents }]);
+          if (!sent.ok && !sent.skipped) await replyLine(env, ev.replyToken,
+            [{ type: "text", text: label + "\n" + acts.map((a) =>
+              `${s(a.title)}\n${liffUrl(env, `page=${page}&id=${encodeURIComponent(a.id)}`)}`).join("\n") }]);
         }
         continue;
       }
       if (s(ev.message.text).trim() !== "阿清旅遊") continue;
-      // 進行中定義同前端 list.js：event_date 今天以前才算過期，沒填日期不算過期；日期近到遠、沒日期排最後。
-      const { results } = await env.DB.prepare(
-        `${ACTIVITY_SELECT}
-         WHERE a.event_date IS NULL OR a.event_date='' OR substr(a.event_date,1,10) >= ?
-         ORDER BY CASE WHEN a.event_date IS NULL OR a.event_date='' THEN 1 ELSE 0 END, a.event_date, a.id
-         LIMIT 5`
-      ).bind(todayTaipei()).all();
-      await enrichSeatStatus(env, results).catch(() => {});
+      const results = await ongoingActivities(env, 5);
       if (!results.length) {
         await replyLine(env, ev.replyToken, [
           { type: "text", text: "目前沒有進行中的活動，敬請期待下一團！\n輸入「阿清旅遊」可隨時查詢最新活動。" },
