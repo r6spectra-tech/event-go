@@ -552,14 +552,27 @@ function notOpenFlexBubble(title, desc, act, env) {
 }
 // /行程：今天是活動第幾天（未開始=1，已結束=最後一天）
 function currentDayNumber(act) {
-  const days = Math.max(1, Number(act.days) || 1);
+  const days = Math.max(1, activityDayCount(act) || 1);
   const start = s(act.event_date).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return 1;
   const diff = Math.round((Date.parse(todayTaipei()) - Date.parse(start)) / 86400000) + 1;
   return Math.min(days, Math.max(1, diff));
 }
-function dayEntryBubble(env, act) {
-  const day = currentDayNumber(act);
+function activityDayCount(act) {
+  const declared = Number(act.days) || 0;
+  if (declared > 0) return declared;
+  let arr = [];
+  try { arr = JSON.parse(act.itinerary_days || "[]"); } catch { arr = []; }
+  if (Array.isArray(arr)) {
+    let n = arr.length;
+    while (n > 0 && !s(arr[n - 1]).trim()) n--;
+    if (n > 0) return n;
+  }
+  const chunks = s(act.itinerary).split("||").map((x) => x.trim()).filter(Boolean);
+  return chunks.length;
+}
+function dayEntryBubble(env, act, dayOverride) {
+  const day = dayOverride || currentDayNumber(act);
   return entryFlexBubble(env, { title: `🗓️ 第 ${day} 天行程`, act,
     desc: "查看當日行程、地點與群友建議，也可以提供個人的地點。",
     buttons: [{ label: "查看當日行程", uri: liffUrl(env, `page=day&id=${encodeURIComponent(act.id)}&day=${day}`) }] });
@@ -618,9 +631,10 @@ function backupFlexCarousel(env, act) {
 }
 const COMMAND_LIST = [
   ["阿清旅遊", "進行中活動列表"],
-  ["/行程", "當日行程與群友建議"],
-  ["/調查", "進行中的調查（口味/飲料）"],
-  ["/點歌", "車上點歌"],
+  ["/行程", "綁定活動當日行程與群友建議"],
+  ["/當日行程", "今天行程；後加數字看第 N 天（如 /當日行程 2）"],
+  ["/調查", "綁定活動進行中的調查（口味/飲料）"],
+  ["/點歌", "綁定活動車上點歌"],
   ["/報到", "上車報到"],
   ["/活動相簿", "活動照片牆"],
   ["/匿名照片", "匿名照片牆（/匿名板同義）"],
@@ -631,8 +645,19 @@ const COMMAND_LIST = [
 function commandListBubble(env) {
   return entryFlexBubble(env, { title: "🤖 可用指令", hero: false,
     desc: COMMAND_LIST.map(([c, d]) => `${c}：${d}`).join("\n") +
-      "\n\n在活動群組輸入會直接開該活動；一對一輸入會列進行中活動讓你選。",
+      "\n\n/行程、/當日行程、/調查、/點歌僅限已綁定活動的群組使用；其他指令一對一輸入會列進行中活動讓你選。",
     buttons: [{ label: "查看我的活動", uri: liffUrl(env, "page=me") }] });
+}
+function unboundGroupFlexBubble(env, cmdLabel) {
+  const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+  return entryFlexBubble(env, { title: "⚠️ 此群組尚未綁定", hero: false,
+    desc: `「/${cmdLabel}」指令無法使用。\n請管理員點「綁定群組」按鈕，將此群組綁定到活動後再試。`,
+    buttons: [{ label: "綁定群組", uri: `https://liff.line.me/${liffId}/admin/group-log.html` }] });
+}
+async function replyUnboundGroup(env, replyToken, cmdLabel) {
+  await replyFlexOrText(env, replyToken, "此群組尚未綁定",
+    unboundGroupFlexBubble(env, cmdLabel),
+    `⚠️ 此群組尚未綁定，「/${cmdLabel}」指令無法使用。請管理員點「綁定群組」按鈕，將此群組綁定到活動後再試。`);
 }
 async function latestCheckinRound(env, activityId) {
   try {
@@ -1043,13 +1068,37 @@ async function handleLineWebhook(request, env, ctx) {
       const cmd = s(ev.message.text).trim();
 
       // 新指令：/指令 /行程 /調查 /點歌 /我的活動 /小飛機 /報到（可不加斜線）
-      // 綁定群組回該活動；一對一/未綁群組回進行中活動輪播/入口卡。
+      // /行程 /調查 /點歌限定綁定活動，未綁定回未綁定 Flex；
+      // 其餘一對一/未綁群組回進行中活動輪播/入口卡。
       const cmdName = cmd.replace(/^\//, "");
+      // /當日行程：預設依今天日期算第幾天；後加數字（/當日行程 2）看第 N 天。
+      // 同 /行程 僅限綁定活動群組；指定天數不存在回純文字「無第 N 天行程」。
+      const dayCmd = cmd.match(/^\/?當日行程(?:\s*第?\s*(\d{1,2})\s*天?)?$/);
+      if (dayCmd) {
+        const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
+        if (!boundAct) {
+          await replyUnboundGroup(env, ev.replyToken, "當日行程");
+        } else {
+          const totalDays = activityDayCount(boundAct);
+          const day = dayCmd[1] ? Number(dayCmd[1]) : currentDayNumber(boundAct);
+          if (!day || (totalDays > 0 && day > totalDays)) {
+            await replyLine(env, ev.replyToken, [{ type: "text", text: `無第${day}天行程` }]);
+          } else {
+            await replyFlexOrText(env, ev.replyToken, `第 ${day} 天行程`,
+              dayEntryBubble(env, boundAct, day),
+              `第 ${day} 天行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}&day=${day}`)}`);
+          }
+        }
+        continue;
+      }
       if (["指令","說明","行程","調查","點歌","我的活動","小飛機","報到"].includes(cmdName)) {
         const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
         if (cmdName === "指令" || cmdName === "說明") {
           await replyFlexOrText(env, ev.replyToken, "可用指令", commandListBubble(env),
             "可用指令\n" + COMMAND_LIST.map(([c, d]) => `${c}：${d}`).join("\n"));
+        } else if (["行程","調查","點歌"].includes(cmdName) && !boundAct) {
+          // 限定綁定活動使用：未綁定（含一對一）不列活動輪播，回未綁定 Flex
+          await replyUnboundGroup(env, ev.replyToken, cmdName);
         } else if (cmdName === "我的活動") {
           await replyFlexOrText(env, ev.replyToken, "我的活動",
             entryFlexBubble(env, { title: "👤 我的活動", hero: false,
