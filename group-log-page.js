@@ -596,8 +596,8 @@ function render(data) {
       const r = await discordSetup();
       const d = r.diagnostics || {};
       const yn = (v) => v === null || v === undefined ? "未知" : (v ? "✅ 有" : "❌ 沒有");
-      const fails = r.built.filter(b => !b.ok).map(b =>
-        `<br>❌ ${escHtml(b.title || b.activityId)}：卡在「${escHtml(b.step || "")}」— ${escHtml(b.error || "")}` +
+      const fails = r.built.filter(b => !b.ok || b.error).map(b =>
+        `<br>${b.ok ? "⚠️" : "❌"} ${escHtml(b.title || b.activityId)}：卡在「${escHtml(b.step || "")}」— ${escHtml(b.error || "")}` +
         (b.hint ? `<br>　→ ${escHtml(b.hint)}` : "")).join("");
       msg.innerHTML = `Discord 完成：指令 /${escHtml(r.command)} 已註冊，已綁定活動 ${r.built.filter(b=>b.ok).length}/${r.built.length} 建好頻道。` +
         `<br>伺服器：${escHtml(d.guildName || "（讀不到）")}｜活動類別：${escHtml(d.activityCategory || "")}｜管理類別：${escHtml(d.managerCategory || "")}` +

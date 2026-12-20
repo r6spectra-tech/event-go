@@ -522,12 +522,45 @@ async function discordApi(env, method, path, body) {
   }
   return data;
 }
+function discordSanitizeChannelName(raw, fallback) {
+  const base = s(raw).toLowerCase().replace(/[\s_]+/g, "-")
+    .replace(/[^\p{L}\p{N}-]/gu, "").replace(/-+/g, "-").replace(/^-|-$/g, "");
+  return (base || fallback).slice(0, 90);
+}
 function discordChannelName(act, suffix) {
   const num = (s(act.id).match(/(\d+)$/) || [])[1];
-  const base = `行程${num ? Number(num) : ""}-${s(act.title) || act.id}${suffix || ""}`
-    .toLowerCase().replace(/[\s_]+/g, "-").replace(/[^\p{L}\p{N}-]/gu, "").replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-  return (base || `activity-${act.id}`).slice(0, 90);
+  return discordSanitizeChannelName(
+    `行程${num ? Number(num) : ""}-${s(act.title) || act.id}${suffix || ""}`, `activity-${act.id}`);
+}
+// 車長身分組/管理頻道命名：「活動11車長群 活動名」
+function discordLeaderLabel(act) {
+  const num = (s(act.id).match(/(\d+)$/) || [])[1];
+  return `活動${num ? Number(num) : ""}車長群 ${s(act.title) || act.id}`.slice(0, 100);
+}
+function discordLeaderChannelName(act) {
+  return discordSanitizeChannelName(discordLeaderLabel(act), `activity-${act.id}-leaders`);
+}
+const discordRenameCheckedAt = new Map();
+// 既有活動同步車長群改名（身分組＋管理頻道名稱/topic）；已正確則不 PATCH。
+async function syncDiscordLeaderNames(env, cfg, act, row) {
+  const last = discordRenameCheckedAt.get(act.id) || 0;
+  if (Date.now() - last < 10 * 60 * 1000) return;
+  const leaderLabel = discordLeaderLabel(act);
+  const leaderChannelName = discordLeaderChannelName(act);
+  if (row.leader_role_id) {
+    const roles = await discordApi(env, "GET", `/guilds/${cfg.guildId}/roles`);
+    const role = (roles || []).find((r) => String(r.id) === String(row.leader_role_id));
+    if (role && role.name !== leaderLabel)
+      await discordApi(env, "PATCH", `/guilds/${cfg.guildId}/roles/${row.leader_role_id}`,
+        { name: leaderLabel });
+  }
+  if (row.manager_channel_id) {
+    const channel = await discordApi(env, "GET", `/channels/${row.manager_channel_id}`);
+    if (channel && (channel.name !== leaderChannelName || s(channel.topic) !== leaderLabel))
+      await discordApi(env, "PATCH", `/channels/${row.manager_channel_id}`,
+        { name: leaderChannelName, topic: leaderLabel });
+  }
+  discordRenameCheckedAt.set(act.id, Date.now());
 }
 async function discordActivityRow(env, activityId) {
   try { return await env.DB.prepare("SELECT * FROM discord_activity_channels WHERE activity_id=?")
@@ -552,7 +585,17 @@ async function ensureDiscordActivityDetailed(env, act) {
   try {
     const existing = await env.DB.prepare("SELECT * FROM discord_activity_channels WHERE activity_id=?")
       .bind(act.id).first();
-    if (existing) return { row: existing, step: "已建立", error: "" };
+    if (existing) {
+      step = "同步車長群改名";
+      try {
+        await syncDiscordLeaderNames(env, cfg, act, existing);
+        return { row: existing, step: "已建立（車長群名稱已同步）", error: "" };
+      } catch (e) {
+        const error = String(e && e.message || e);
+        console.log("discord leader rename failed", act.id, error);
+        return { row: existing, step, error, hint: discordErrorHint(e) };
+      }
+    }
     const num = (s(act.id).match(/(\d+)$/) || [])[1];
     const label = `行程${num ? Number(num) : ""} ${s(act.title) || act.id}`.slice(0, 90);
     step = "建立活動身分組";
@@ -560,7 +603,7 @@ async function ensureDiscordActivityDetailed(env, act) {
       { name: label, mentionable: false });
     step = "建立車長身分組";
     const leaderRole = await discordApi(env, "POST", `/guilds/${cfg.guildId}/roles`,
-      { name: `${label} 車長`.slice(0, 100), mentionable: false });
+      { name: discordLeaderLabel(act), mentionable: false });
     const VIEW = "1024", ALLOW = String(1024 + 2048 + 32768 + 65536);
     const overwrites = (roleId) => [
       { id: cfg.guildId, type: 0, deny: VIEW },
@@ -572,9 +615,9 @@ async function ensureDiscordActivityDetailed(env, act) {
       topic: `${label}｜LINE 群組成員專屬`, permission_overwrites: overwrites(role.id) });
     step = "建立管理頻道（管理類別下）";
     const managerChannel = await discordApi(env, "POST", `/guilds/${cfg.guildId}/channels`, {
-      name: discordChannelName(act, "-管理"), type: 0,
+      name: discordLeaderChannelName(act), type: 0,
       parent_id: /^\d+$/.test(cfg.managerCategoryId) ? cfg.managerCategoryId : cfg.activityCategoryId,
-      topic: `${label} 管理/車長`, permission_overwrites: overwrites(leaderRole.id) });
+      topic: discordLeaderLabel(act), permission_overwrites: overwrites(leaderRole.id) });
     step = "寫入資料表";
     await env.DB.prepare(`INSERT INTO discord_activity_channels
       (activity_id,role_id,leader_role_id,channel_id,manager_channel_id,created_at)
