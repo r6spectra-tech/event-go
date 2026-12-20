@@ -577,6 +577,97 @@ function dayEntryBubble(env, act, dayOverride) {
     desc: "查看當日行程、地點與群友建議，也可以提供個人的地點。",
     buttons: [{ label: "查看當日行程", uri: liffUrl(env, `page=day&id=${encodeURIComponent(act.id)}&day=${day}`) }] });
 }
+
+// /行程N 後端多頁 Flex：同前端 shareDay（漸層時間表＋分類卡），bot reply 直接送
+const DAY_FLEX_PALETTES=[["#2F7A72","#7FC8A9"],["#17233D","#3E6AE1"],["#D8572A","#F2A65A"],["#7B4397","#DC2430"],["#0F766E","#2DD4BF"],["#B45309","#F59E0B"],["#9D4EDD","#FF8FA3"],["#1D4ED8","#38BDF8"],["#BE185D","#FB923C"],["#365314","#84CC16"],["#334155","#94A3B8"],["#7C2D12","#EA580C"]];
+const DAY_FLEX_CATS=[["place","地點","📍"],["spot","景點","🌿"],["food","餐廳/小吃","🍽️"],["stay","住宿","🏨"]];
+function flexTxt(v,fb,max){const x=s(v).trim()||fb;return x.slice(0,max||60)}
+function dayRawTexts(act){let arr=[];try{arr=JSON.parse(act.itinerary_days||"[]")}catch{arr=[]}
+ if(Array.isArray(arr)&&arr.some(x=>s(x).trim()))return arr.map(x=>s(x));
+ return s(act.itinerary).split("||").map(x=>x.replace(/<br\s*\/?>/gi,"\n"))}
+function classifyDayItem(name){const m=s(name).match(/^\s*\[(地點|景點|餐廳|小吃|住宿)\]\s*/);
+ if(m)return{category:m[1]==="地點"?"place":m[1]==="景點"?"spot":m[1]==="住宿"?"stay":"food",name:s(name).slice(m[0].length).trim()};
+ const n=s(name);if(/飯店|民宿|旅館|酒店|住宿|渡假村|度假村|青年旅舍|背包客棧/.test(n))return{category:"stay",name:n};
+ if(/餐廳|小吃|午餐|晚餐|早餐|夜市|食堂|麵|飯|咖啡|茶|燒烤|火鍋|私廚|炸雞|便當|市場/.test(n))return{category:"food",name:n};
+ if(/集合|捷運|車站|出口|機場|碼頭|轉運站|高鐵|火車站|號站/.test(n))return{category:"place",name:n};
+ return{category:"spot",name:n}}
+function dayFlexItems(act,day){const text=dayRawTexts(act)[day-1]||"";return text.split("\n").map(raw=>{
+ let line=raw.trim();if(!line)return null;let time="";const tm=line.match(/^([01]?\d|2[0-3]):([0-5]\d)[|｜]\s*(.*)$/);
+ if(tm){time=`${tm[1].padStart(2,"0")}:${tm[2]}`;line=tm[3].trim()}
+ const links=[...line.matchAll(/(https?:\/\/\S+)/gi)].map(m=>m[1].replace(/[|｜]+$/,""));
+ let name=line.replace(/https?:\/\/\S+/gi," ").replace(/[|｜]\s*$/,"").replace(/\s+/g," ").trim();
+ const c=classifyDayItem(name);name=c.name;const memos=[];
+ const stripped=name.replace(/\(([^()]*)\)|（([^（）]*)）/g,(m,a,b)=>{const v=(a!==undefined?a:b).trim();if(v)memos.push(v);return" "}).replace(/\s+/g," ").trim();
+ return{time,name:stripped||name,memo:stripped?memos.join("・"):"",category:c.category,links};
+}).filter(x=>x&&(x.name||x.links.length))}
+function dayFlexDate(act,day){const m=s(act.event_date).match(/^(\d{4})-(\d{2})-(\d{2})/);if(!m)return"";
+ const d=new Date(Date.UTC(+m[1],+m[2]-1,+m[3]+day-1));return`${d.getUTCMonth()+1}/${d.getUTCDate()}（週${"日一二三四五六"[d.getUTCDay()]}）`}
+function linkIcon(u){if(/instagram\.com/i.test(u))return"📷";if(/threads\.(com|net)/i.test(u))return"🧵";
+ if(/facebook\.com|fb\.com|fb\.watch/i.test(u))return"📘";if(/youtube\.com|youtu\.be/i.test(u))return"▶️";
+ if(/maps\.app\.goo\.gl|google\.[^/]+\/maps|maps\.google\./i.test(u))return"📍";
+ if(/maps\.apple\.com/i.test(u))return"🗺️";return"🔗"}
+async function buildDayFlexCarousel(env,act,day){
+ const items=dayFlexItems(act,day);let suggestions=[],polls=[];
+ try{suggestions=((await env.DB.prepare(`SELECT s.*,(SELECT COUNT(*) FROM itinerary_suggestion_hearts h WHERE h.suggestion_id=s.id) like_count FROM itinerary_suggestions s WHERE s.activity_id=? AND s.day_number=? AND s.status='approved' ORDER BY like_count DESC,s.created_at`).bind(act.id,day).all()).results||[])
+  .map(r=>({id:Number(r.id),category:r.category,name:s(r.name),links:parsePollLinks(r.links_json),createdByName:s(r.created_by_name),likeCount:Number(r.like_count)||0,managerNote:s(r.manager_memo)}))}catch{}
+ try{polls=((await env.DB.prepare(`SELECT p.*,(SELECT COALESCE(SUM(qty),0) FROM poll_entries e WHERE e.poll_id=p.id AND e.status='joined') total FROM polls p WHERE p.activity_id=? AND p.status='open' AND p.day_number IS NOT NULL`).bind(act.id).all()).results||[])}catch{}
+ const pollFor=(it)=>polls.find(x=>!x.suggestion_id&&s(x.place_name)===it.name&&(Number(x.day_number)===day||(it.consecutive&&Number(x.day_number)===it.fromDay)));
+ const pollSg=(sg)=>polls.find(x=>Number(x.suggestion_id)===sg.id);
+ const badge=(poll)=>{if(!poll)return null;const label=`+${Number(poll.total)||0} 人`;const w=Math.max(52,label.length*9+16);
+  return{type:"box",layout:"horizontal",flex:0,margin:"sm",width:`${w}px`,backgroundColor:"#E6F2EF",cornerRadius:"md",paddingAll:"4px",justifyContent:"center",alignItems:"center",
+   action:{type:"uri",label,uri:liffUrl(env,`page=poll&pollId=${encodeURIComponent(poll.id)}&activityId=${encodeURIComponent(act.id)}`)},
+   contents:[{type:"text",text:label,size:"xs",color:"#2F7A72",weight:"bold",flex:0,wrap:false,align:"center"}]}};
+ const [accent,end]=DAY_FLEX_PALETTES[Math.floor(Math.random()*DAY_FLEX_PALETTES.length)];
+ const dateOnly=dayFlexDate(act,day),dateLabel=`第 ${day} 天${dateOnly?"・"+dateOnly:""}`;
+ const footer=(tab,label)=>({type:"box",layout:"vertical",spacing:"sm",contents:[
+  {type:"button",style:"primary",color:accent,height:"sm",action:{type:"uri",label:`查看當日行程${label?"・"+label:""}`,
+   uri:liffUrl(env,`page=day&id=${encodeURIComponent(act.id)}&day=${day}${tab?`&tab=${tab}`:""}`)}},
+  ...(tab?[{type:"button",style:"secondary",height:"sm",action:{type:"uri",label:"＋ 提供個人的地點",
+   uri:liffUrl(env,`page=day&id=${encodeURIComponent(act.id)}&day=${day}&tab=${tab}&suggest=1`)}}]:[])]});
+ let shownCount=Math.min(items.length,30);
+ const first=()=>{const shown=items.slice(0,shownCount),hasTime=shown.some(x=>x.time);
+  return{type:"bubble",size:"mega",body:{type:"box",layout:"vertical",paddingAll:"none",contents:[
+   {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",background:{type:"linearGradient",angle:"45deg",startColor:accent,endColor:end},contents:[
+    {type:"text",text:`第 ${day} 天行程`,weight:"bold",size:"xl",color:"#FFFFFF",wrap:true},
+    {type:"text",text:flexTxt(act.title,"旅行活動",80),size:"sm",color:"#FFFFFF",wrap:true},
+    ...(dateOnly?[{type:"text",text:`🗓️ ${dateOnly}`,size:"xs",color:"#FFFFFF"}]:[])]},
+   {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",contents:[
+    ...(shown.length?shown.map(it=>({type:"box",layout:"horizontal",spacing:"sm",margin:shown.length>12?"sm":"md",contents:[
+     ...(hasTime?[{type:"box",layout:"vertical",width:"52px",flex:0,contents:[{type:"text",text:it.time||"・",size:"xs",color:it.time?accent:"#CCCCCC",weight:"bold"}]}]:[]),
+     {type:"box",layout:"vertical",flex:1,contents:[{type:"text",text:flexTxt(it.name,"（行程）",60),size:"sm",wrap:true},
+      ...(it.memo?[{type:"text",text:flexTxt(it.memo,"",60),size:"xs",color:"#888888",wrap:true,margin:"xs"}]:[])]},
+     ...(it.links.length?[{type:"text",text:it.links.map(linkIcon).join(""),size:"xs",flex:0}]:[]),
+     ...(badge(pollFor(it))?[badge(pollFor(it))]:[])]}))
+     :[{type:"text",text:"這天還沒有行程內容",size:"sm",color:"#888888"}]),
+    ...(items.length>shown.length?[{type:"text",text:`…還有 ${items.length-shown.length} 項，點開查看`,size:"xs",color:"#888888",margin:"md"}]:[])]}
+  ]},footer:footer(null,"")}};
+ const bubbles=[first()];
+ const row=(it,extra,b)=>({type:"box",layout:"horizontal",spacing:"sm",margin:"md",contents:[
+  {type:"box",layout:"vertical",flex:1,contents:[{type:"text",text:flexTxt(it.name,"（未命名）",60)+(extra||""),size:"sm",wrap:true},
+   ...(it.memo?[{type:"text",text:flexTxt(it.memo,"",60),size:"xs",color:"#888888",wrap:true,margin:"xs"}]:[])]},
+  ...(it.links||[]).map(u=>({type:"text",text:linkIcon(u),size:"xs",color:"#2F7A72",weight:"bold",flex:0,margin:"sm",
+   action:{type:"uri",label:linkIcon(u),uri:u.slice(0,1000)}})),...(b?[b]:[])]});
+ for(const [key,label,icon] of DAY_FLEX_CATS){
+  let catItems;
+  if(key==="stay"){catItems=[];for(let d=day;d>=1;d--){const st=dayFlexItems(act,d).filter(x=>x.category==="stay");
+   if(st.length){catItems=st.map(x=>({...x,fromDay:d,consecutive:d<day}));break}}}
+  else catItems=items.filter(x=>x.category===key);
+  catItems=catItems.filter(x=>x.links.length);
+  const catSugg=suggestions.filter(x=>x.category===key);
+  if(!catItems.length&&!catSugg.length)continue;
+  const contents=[{type:"text",text:flexTxt(act.title,"旅行活動",80),size:"xs",color:"#8a8a8a",wrap:true},
+   {type:"text",text:`${icon} ${label}・${dateLabel}`,weight:"bold",size:"lg",wrap:true,margin:"sm",color:accent}];
+  catItems.slice(0,8).forEach(it=>contents.push(row(it,it.consecutive?`（連住・第 ${it.fromDay} 天起）`:"",badge(pollFor(it)))));
+  if(catSugg.length){if(catItems.length)contents.push({type:"separator",margin:"lg"});
+   contents.push({type:"text",text:"💡 群友建議（依讚數排序）",size:"xs",color:"#D8572A",weight:"bold",margin:"md"});
+   catSugg.slice(0,8).forEach(sg=>{contents.push(row(sg,`（${sg.createdByName||"群友"}提供）👍 ${sg.likeCount}`,badge(pollSg(sg))));
+    if(sg.managerNote.trim())contents.push({type:"text",text:flexTxt(sg.managerNote,"",80),size:"xs",color:"#555555",wrap:true,margin:"xs"})})}
+  bubbles.push({type:"bubble",size:"mega",body:{type:"box",layout:"vertical",spacing:"sm",contents},footer:footer(key,label)});
+ }
+ const carousel={type:"carousel",contents:bubbles.slice(0,12)};
+ while(JSON.stringify(carousel).length>45000&&shownCount>10){shownCount-=5;carousel.contents[0]=first()}
+ return carousel;
+}
 function songEntryBubble(env, act) {
   return entryFlexBubble(env, { title: "🎤 車上點歌", act,
     desc: "輸入音圓編號就能點歌，進去先選車次。",
@@ -630,7 +721,7 @@ function backupFlexCarousel(env, act) {
   ] };
 }
 const COMMAND_GENERAL = [
-  ["阿清旅遊", "進行中活動列表"],
+  ["阿清旅遊", "進行中活動列表；後加編號看單一活動（如 阿清旅遊11）"],
   ["/報到", "上車報到"],
   ["/活動相簿", "活動照片牆"],
   ["/匿名照片", "匿名照片牆（/匿名板同義）"],
@@ -639,8 +730,7 @@ const COMMAND_GENERAL = [
   ["/指令", "本說明"],
 ];
 const COMMAND_GROUP_ONLY = [
-  ["/行程", "綁定活動當日行程與群友建議"],
-  ["/當日行程", "今天行程；後加數字看第 N 天（如 /當日行程 2）"],
+  ["/行程", "綁定活動今天行程；後加數字看第 N 天（如 /行程2、/行程 2）"],
   ["/調查", "綁定活動進行中的調查（口味/飲料）"],
   ["/點歌", "綁定活動車上點歌"],
 ];
@@ -1093,13 +1183,12 @@ async function handleLineWebhook(request, env, ctx) {
       // /行程 /調查 /點歌限定綁定活動，未綁定回未綁定 Flex；
       // 其餘一對一/未綁群組回進行中活動輪播/入口卡。
       const cmdName = cmd.replace(/^\//, "");
-      // /當日行程：預設依今天日期算第幾天；後加數字（/當日行程 2）看第 N 天。
-      // 同 /行程 僅限綁定活動群組；指定天數不存在回純文字「無第 N 天行程」。
-      const dayCmd = cmd.match(/^\/?當日行程(?:\s*第?\s*(\d{1,2})\s*天?)?$/);
+      // /行程（併入原 /當日行程）：預設今天；/行程2、/行程 2 看第 N 天多頁 Flex。
+      const dayCmd = cmd.match(/^\/?(?:行程|當日行程)(?:\s*第?\s*(\d{1,2})\s*天?)?$/);
       if (dayCmd) {
         const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
         if (!boundAct) {
-          await replyUnboundGroup(env, ev.replyToken, "當日行程");
+          await replyUnboundGroup(env, ev.replyToken, "行程");
         } else {
           const totalDays = activityDayCount(boundAct);
           const day = dayCmd[1] ? Number(dayCmd[1]) : currentDayNumber(boundAct);
@@ -1107,18 +1196,18 @@ async function handleLineWebhook(request, env, ctx) {
             await replyLine(env, ev.replyToken, [{ type: "text", text: `無第${day}天行程` }]);
           } else {
             await replyFlexOrText(env, ev.replyToken, `第 ${day} 天行程`,
-              dayEntryBubble(env, boundAct, day),
+              await buildDayFlexCarousel(env, boundAct, day),
               `第 ${day} 天行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}&day=${day}`)}`);
           }
         }
         continue;
       }
-      if (["指令","說明","行程","調查","點歌","我的活動","小飛機","報到"].includes(cmdName)) {
+      if (["指令","說明","調查","點歌","我的活動","小飛機","報到"].includes(cmdName)) {
         const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
         if (cmdName === "指令" || cmdName === "說明") {
           await replyFlexOrText(env, ev.replyToken, "可用指令", commandListBubble(env),
             commandListText());
-        } else if (["行程","調查","點歌"].includes(cmdName) && !boundAct) {
+        } else if (["調查","點歌"].includes(cmdName) && !boundAct) {
           // 限定綁定活動使用：未綁定（含一對一）不列活動輪播，回未綁定 Flex
           await replyUnboundGroup(env, ev.replyToken, cmdName);
         } else if (cmdName === "我的活動") {
@@ -1144,14 +1233,11 @@ async function handleLineWebhook(request, env, ctx) {
             backupFlexCarousel(env, boundAct),
             "照片自動備份到小飛機\n" + liffUrl(env, `page=backup&id=${encodeURIComponent(boundAct.id)}`));
         } else {
-          // 行程/點歌/報到/小飛機（一對一）：活動入口輪播
+          // 點歌/報到/小飛機（一對一）：活動入口輪播
           const acts = boundAct ? [boundAct] : await ongoingActivities(env, 5);
           const bubbles = [], lines = [];
           for (const a of acts) {
-            if (cmdName === "行程") {
-              bubbles.push(dayEntryBubble(env, a));
-              lines.push(`${s(a.title)}\n${liffUrl(env, `page=day&id=${encodeURIComponent(a.id)}&day=${currentDayNumber(a)}`)}`);
-            } else if (cmdName === "點歌") {
+            if (cmdName === "點歌") {
               bubbles.push(songEntryBubble(env, a));
               lines.push(`${s(a.title)}\n${liffUrl(env, `page=song&activityId=${encodeURIComponent(a.id)}`)}`);
             } else if (cmdName === "小飛機") {
@@ -1171,7 +1257,7 @@ async function handleLineWebhook(request, env, ctx) {
               }
             }
           }
-          const label = { "行程": "當日行程", "點歌": "車上點歌", "小飛機": "照片備份到小飛機", "報到": "上車報到" }[cmdName];
+          const label = { "點歌": "車上點歌", "小飛機": "照片備份到小飛機", "報到": "上車報到" }[cmdName];
           if (!bubbles.length) {
             const desc = cmdName === "報到"
               ? "目前沒有進行中的報到調查，車長建立後再輸入「/報到」即可報到。"
@@ -1225,8 +1311,22 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      if (s(ev.message.text).trim() !== "阿清旅遊") continue;
-      const results = await ongoingActivities(env, 5);
+      const tourCmd = cmd.match(/^阿清旅遊\s*(\d{1,4})?$/);
+      if (!tourCmd) continue;
+      let results;
+      if (tourCmd[1]) {
+        const num = tourCmd[1].replace(/^0+(?=\d)/, "");
+        const wantedId = "trip" + num.padStart(3, "0");
+        const one = await getActivityRow(env, wantedId).catch(() => null);
+        if (!one) {
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: `找不到編號 ${num} 的活動（${wantedId}）。輸入「阿清旅遊」可看進行中活動。` }]);
+          continue;
+        }
+        results = [one];
+      } else {
+        results = await ongoingActivities(env, 5);
+      }
       if (!results.length) {
         await replyLine(env, ev.replyToken, [
           { type: "text", text: "目前沒有進行中的活動，敬請期待下一團！\n輸入「阿清旅遊」可隨時查詢最新活動。" },
@@ -1241,7 +1341,7 @@ async function handleLineWebhook(request, env, ctx) {
         }
         const sent = await replyLine(env, ev.replyToken, [
           { type: "flex", altText: "阿清旅遊・進行中活動",
-            contents: { type: "carousel", contents: results.map((r) => activityFlexBubble(env, r, tokens[r.id])) } },
+            contents: results.length === 1 ? activityFlexBubble(env, results[0], tokens[results[0].id]) : { type: "carousel", contents: results.map((r) => activityFlexBubble(env, r, tokens[r.id])) } },
         ]);
         if (!sent.ok && !sent.skipped) {
           // Flex 被 LINE 拒絕時 fallback 純文字，確保指令至少有反應（replyToken 失敗後仍可用一次）
