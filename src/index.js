@@ -276,10 +276,57 @@ async function tgRecipients(env) {
   } catch { /* 資料表未建：只用變數 */ }
   return [...ids].filter(Boolean);
 }
+// ---------- Discord 管理通知（webhook 同步 Telegram 管理通知）----------
+// env：DISCORD_WEBHOOK_MANAGER（secret，管理通知頻道 webhook 網址，不要貼聊天室/repo）。
+// 未設定就靜默跳過；失敗只 log，絕不擋主流程、也不影響 Telegram 送出。
+// 照片相簿不走這裡（維持 Telegram 話題），這裡只同步文字管理通知。
+function discordPlainText(text, buttonText, buttonUrl) {
+  let out = s(text)
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+  if (buttonText && buttonUrl) out += `\n${buttonText}：${buttonUrl}`;
+  return out.slice(0, 2000); // Discord 單則上限 2000 字
+}
+async function sendDiscordManager(env, text, buttonText, buttonUrl) {
+  const hook = s(env.DISCORD_WEBHOOK_MANAGER).trim();
+  if (!hook) return { ok: false, skipped: true, error: "尚未設定 DISCORD_WEBHOOK_MANAGER" };
+  let url;
+  try { url = new URL(hook); } catch { return { ok: false, error: "DISCORD_WEBHOOK_MANAGER 不是有效網址" }; }
+  if (url.protocol !== "https:" ||
+      !["discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com"].includes(url.hostname) ||
+      !url.pathname.startsWith("/api/webhooks/")) {
+    return { ok: false, error: "DISCORD_WEBHOOK_MANAGER 不是 Discord webhook 網址" };
+  }
+  try {
+    const resp = await fetch(url.toString(), {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        username: "彩虹出任務",
+        content: discordPlainText(text, buttonText, buttonUrl),
+        allowed_mentions: { parse: [] }, // 通知內容含使用者名稱，禁止 @everyone 等提及
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (resp.ok) return { ok: true, status: resp.status };
+    const detail = (await resp.text().catch(() => "")).slice(0, 200);
+    return { ok: false, status: resp.status, error: detail || `Discord webhook ${resp.status}` };
+  } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+}
 async function sendTelegram(env, text, buttonText, buttonUrl) {
-  if (!env.TELEGRAM_BOT_TOKEN) return { ok: false, skipped: true, error: "尚未設定 TELEGRAM_BOT_TOKEN" };
+  // Discord 與 Telegram 並行送，任一失敗不擋另一邊
+  const discordP = sendDiscordManager(env, text, buttonText, buttonUrl)
+    .then((r) => { if (!r.ok && !r.skipped) console.log("discord notify failed", r.status || "", r.error || ""); return r; })
+    .catch((e) => { console.log("discord notify error", String(e && e.message || e)); return { ok: false, error: String(e && e.message || e) }; });
+  const finish = async (tg) => {
+    const discord = await discordP;
+    return { ...tg, ok: Boolean(tg.ok || discord.ok),
+      skipped: Boolean(tg.skipped && discord.skipped), discord };
+  };
+  if (!env.TELEGRAM_BOT_TOKEN) return finish({ ok: false, skipped: true, error: "尚未設定 TELEGRAM_BOT_TOKEN" });
   const recipients = await tgRecipients(env);
-  if (!recipients.length) return { ok: false, skipped: true, error: "尚無已綁定管理者（也未設定 TELEGRAM_CHAT_ID）" };
+  if (!recipients.length) return finish({ ok: false, skipped: true, error: "尚無已綁定管理者（也未設定 TELEGRAM_CHAT_ID）" });
   let sent = 0, lastError = "";
   for (const chatId of recipients) {
     const body = { chat_id: chatId, text, parse_mode: "HTML", disable_web_page_preview: true };
@@ -294,8 +341,8 @@ async function sendTelegram(env, text, buttonText, buttonUrl) {
       else lastError = s(data.description || resp.status);
     } catch (e) { lastError = String(e && e.message || e); }
   }
-  return sent ? { ok: true, sent, total: recipients.length }
-    : { ok: false, error: lastError || "送出失敗", sent: 0, total: recipients.length };
+  return finish(sent ? { ok: true, sent, total: recipients.length }
+    : { ok: false, error: lastError || "送出失敗", sent: 0, total: recipients.length });
 }
 // 綁定隨機碼：一次性、10 分鐘。webhook secret 由 bot token 雜湊衍生，不另設變數。
 async function tgWebhookSecret(env) {
@@ -4482,7 +4529,8 @@ export default {
             tgName: r.tg_name || "", boundAt: formatTaipei(r.bound_at), mine: r.user_id === user.userId }));
         } catch { tableReady = false; }
         return json({ tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN),
-          chatIdSet: Boolean(env.TELEGRAM_CHAT_ID), tableReady, bindings });
+          chatIdSet: Boolean(env.TELEGRAM_CHAT_ID),
+          discordSet: Boolean(s(env.DISCORD_WEBHOOK_MANAGER).trim()), tableReady, bindings });
       }
       if (method === "POST" && path === "/api/admin/telegram/link-code") {
         if (!env.TELEGRAM_BOT_TOKEN) throw new ApiError(400, "尚未設定 TELEGRAM_BOT_TOKEN");
@@ -4509,8 +4557,10 @@ export default {
         const r = await sendTelegram(env,
           "🌈 <b>彩虹出任務</b>測試通知\n設定成功，之後活動報名與新地點建議會通知到這裡。");
         if (r.skipped) throw new ApiError(400, r.error);
-        if (!r.ok) throw new ApiError(502, `Telegram 送出失敗：${r.error || r.status}`);
-        return json({ ok: true, sent: r.sent, total: r.total });
+        if (!r.ok) throw new ApiError(502, `通知送出失敗：Telegram ${r.error || r.status || ""}；Discord ${(r.discord && (r.discord.error || r.discord.status)) || ""}`);
+        return json({ ok: true, sent: r.sent, total: r.total,
+          discord: r.discord ? { ok: Boolean(r.discord.ok), skipped: Boolean(r.discord.skipped),
+            status: r.discord.status || null, error: r.discord.ok ? "" : (r.discord.error || "") } : null });
       }
 
       // ===== 群組記錄（bot 進群/發言者/token 點擊，管理者看 log 情形）=====

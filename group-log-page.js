@@ -23,6 +23,65 @@ function escHtml(v) {
   return String(v == null ? "" : v).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
+function expiryHtml(expiresAt) {
+  if (!expiresAt) return "";
+  return `｜<span class="gl-expire" data-expires="${escHtml(expiresAt)}"></span>`;
+}
+function expiryText(expiresAt) {
+  const raw = String(expiresAt || "").trim();
+  const iso = raw.replace(/\//g, "-").replace(" ", "T");
+  const t = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(iso) ? iso : iso + "+08:00");
+  if (!Number.isFinite(t)) return escHtml(raw) + " 到期";
+  let sec = Math.floor((t - Date.now()) / 1000);
+  if (sec <= 0) return `<strong style="color:#D8572A;">已到期</strong>`;
+  let n, unit;
+  if (sec >= 86400) { n = Math.floor(sec / 86400); unit = "天"; }
+  else if (sec >= 3600) { n = Math.floor(sec / 3600); unit = "小時"; }
+  else if (sec >= 60) { n = Math.floor(sec / 60); unit = "分"; }
+  else { n = sec; unit = "秒"; }
+  return `<strong style="color:#D8572A;background:#fff0e6;border-radius:4px;padding:0 4px;">${n}</strong>${unit}到期`;
+}
+function refreshExpiry() {
+  document.querySelectorAll(".gl-expire").forEach((el) => {
+    el.innerHTML = expiryText(el.dataset.expires);
+  });
+}
+function statusTagHtml(status) {
+  const color = status === "matched" ? "#1d7a4f" : status === "pending" ? "#d92d20" : "#b54708";
+  return `<span class="tag" style="color:${color};font-weight:800;">${escHtml(NO_BUS_STATUS_LABEL[status] || status)}</span>`;
+}
+
+/* A版：群組卡收合（同時只展開一群）＋區內收合；展開區 C 樣式
+   （淡底色＋左綠線＋標題列底色）。已有 LINE 名稱者不顯示 userId 尾碼，
+   僅名稱未查得與同名待確認候選按鈕保留尾碼對照。 */
+let openGroupKey; // undefined=預設展開第一群；null=全部收合
+const openSections = new Set();
+const eventPages = {};
+const GROUP_LOG_CSS = `<style>
+.gl-group-head{cursor:pointer}
+.gl-group-body{display:none}
+.gl-group.open .gl-group-body{display:block}
+.gl-bar{height:7px;background:#eee;border-radius:4px;margin-top:7px;overflow:hidden}
+.gl-bar i{display:block;height:100%;background:#2e8b6e;border-radius:4px}
+.gl-sec{border-top:1px solid rgba(23,35,61,.1);margin-top:6px}
+.gl-sec>summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;gap:8px;align-items:baseline;padding:11px 2px;font-weight:800;font-size:.95rem}
+.gl-sec>summary::-webkit-details-marker{display:none}
+.gl-sec>summary .gl-right{color:#999;font-size:.8rem;font-weight:400;white-space:nowrap}
+.gl-sec[open]{background:#eef4f8;border:1px solid #d7e3ee;border-left:4px solid #2e8b6e;border-radius:12px;margin:10px -4px 4px;padding:0 12px 10px;overflow:hidden}
+.gl-sec[open]>summary{background:#dde9f2;margin:0 -12px 8px;padding:11px 12px}
+.gl-sec .gl-nested{margin-top:10px}
+</style>`;
+function activityLabel(activityId, title) {
+  const m = String(activityId || "").match(/(\d+)$/);
+  const no = m ? `行程${parseInt(m[1], 10)}` : "";
+  return [no, title].filter(Boolean).join("・") || activityId;
+}
+function sectionHtml(key, title, right, inner) {
+  return `<details class="gl-sec" data-sec="${escHtml(key)}" ${openSections.has(key) ? "open" : ""}>
+    <summary><span>${title}</span><span class="gl-right">${escHtml(right || "")} ›</span></summary>
+    ${inner}</details>`;
+}
+
 async function load(refresh) {
   const app = document.getElementById("app");
   try {
@@ -38,34 +97,40 @@ async function load(refresh) {
     });
   }
 }
-let eventPage = 0;
 const EVENTS_PER_PAGE = 10;
-function eventsPageHtml(data) {
-  const total = data.events.length;
+function eventsPageHtml(data, gi, groupMasked) {
+  const all = (data.events || []).filter((e) => e.groupMasked === groupMasked);
+  const total = all.length;
   const pages = Math.max(1, Math.ceil(total / EVENTS_PER_PAGE));
-  if (eventPage >= pages) eventPage = pages - 1;
-  if (eventPage < 0) eventPage = 0;
-  const rows = data.events.slice(eventPage * EVENTS_PER_PAGE, (eventPage + 1) * EVENTS_PER_PAGE);
+  let page = eventPages[gi] || 0;
+  if (page >= pages) page = pages - 1;
+  if (page < 0) page = 0;
+  eventPages[gi] = page;
+  const rows = all.slice(page * EVENTS_PER_PAGE, (page + 1) * EVENTS_PER_PAGE);
   const list = rows.length ? rows.map((e) => `
     <div style="display:flex;gap:8px;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
-      <span style="flex:1;">${escHtml(EVENT_LABEL[e.type] || e.type)}｜群組 ${escHtml(e.groupMasked)}${e.displayName ? `｜<strong>${escHtml(e.displayName)}</strong>` : (e.userMasked ? `｜userId ${escHtml(e.userMasked)}` : "")}</span>
-      <span style="color:#999;">${escHtml(e.createdAt)}</span>
+      <span style="flex:1;">${e.type === "message" ? "" : escHtml(EVENT_LABEL[e.type] || e.type)}${e.displayName ? `${e.type === "message" ? "" : "｜"}<strong>${escHtml(e.displayName)}</strong>` : (e.userMasked ? `${e.type === "message" ? "" : "｜"}userId ${escHtml(e.userMasked)}` : "")}</span>
+      <span style="color:#999;white-space:nowrap;">${escHtml(e.createdAt)}</span>
     </div>`).join("") : `<p style="color:#999;">尚無事件</p>`;
   const pager = total > EVENTS_PER_PAGE ? `
     <div style="display:flex;gap:10px;align-items:center;justify-content:center;margin-top:10px;font-size:.88rem;">
-      <button class="btn btn-ghost" id="evPrev" ${eventPage === 0 ? "disabled" : ""} style="padding:4px 14px;">上一頁</button>
-      <span>第 ${eventPage + 1} / ${pages} 頁（共 ${total} 筆）</span>
-      <button class="btn btn-ghost" id="evNext" ${eventPage >= pages - 1 ? "disabled" : ""} style="padding:4px 14px;">下一頁</button>
+      <button class="btn btn-ghost" data-ev-page="${gi}|-1" ${page === 0 ? "disabled" : ""} style="padding:4px 14px;">上一頁</button>
+      <span>第 ${page + 1} / ${pages} 頁（共 ${total} 筆）</span>
+      <button class="btn btn-ghost" data-ev-page="${gi}|1" ${page >= pages - 1 ? "disabled" : ""} style="padding:4px 14px;">下一頁</button>
     </div>` : "";
   return list + pager;
 }
 function bindEventsPager(data) {
-  const prev = document.getElementById("evPrev");
-  const next = document.getElementById("evNext");
-  const go = (delta) => {
-    eventPage += delta;
-    document.getElementById("eventsList").innerHTML = eventsPageHtml(data);
-    bindEventsPager(data);
+  document.querySelectorAll("[data-ev-page]").forEach((btn) => btn.addEventListener("click", () => {
+    const [gi, delta] = btn.dataset.evPage.split("|");
+    eventPages[gi] = (eventPages[gi] || 0) + Number(delta);
+    const g = (data.groups || [])[Number(gi)];
+    const box = document.getElementById("eventsList-" + gi);
+    if (box && g) { box.innerHTML = eventsPageHtml(data, gi, g.groupMasked); bindEventsPager(data); }
+  }));
+}
+function bindCountHandlers(data) {
+  const app = document.getElementById("app");
   app.querySelectorAll("[data-step]").forEach((btn) => btn.addEventListener("click", async () => {
     const [kind, key, delta] = btn.dataset.step.split("|");
     btn.disabled = true;
@@ -137,9 +202,6 @@ function bindEventsPager(data) {
     try { await updateActivityCountSettings(activityId, { registrationOverride: override }); await load(); }
     catch (e) { alert("設定失敗：" + (e.message || e)); btn.disabled = false; }
   }));
-  };
-  if (prev) prev.addEventListener("click", () => go(-1));
-  if (next) next.addEventListener("click", () => go(1));
 }
 
 const SEAT_STATE_LABEL = {
@@ -153,9 +215,31 @@ function stepperHtml(kind, key, value) {
     <strong style="min-width:2em;text-align:center;">${value}</strong>
     <button class="btn btn-ghost" data-step="${kind}|${escHtml(key)}|1" style="padding:4px 14px;">＋</button></span>`;
 }
-function countSettingsHtml(g, schemaReady) {
-  if (!schemaReady) return `<div style="border-top:1px solid rgba(23,35,61,.1);padding-top:10px;margin-top:4px;">
-    <p class="panel-title" style="font-size:1rem;">人數設定</p>
+function busActivityHtml(b) {
+const busList = b.busMembers || [];
+const busMatched = busList.filter((m) => m.status === "matched").length;
+const busRows = busList.length ? busList.map((m, i) => `
+  <div style="display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.9rem;flex-wrap:wrap;">
+    <span style="flex:1;">${i + 1}. ${escHtml(m.rosterName)}${m.displayName && m.displayName !== m.rosterName ? ` <span style="color:#555;">（${escHtml(m.displayName)}）</span>` : ""}
+      ${statusTagHtml(m.status)}
+</span>
+    ${(m.candidates || []).length ? m.candidates.map((c) =>
+      `<button class="btn btn-ghost" data-bus-confirm="${m.id}|${escHtml(c.userId)}" style="padding:3px 10px;font-size:.8rem;">確認 ${escHtml(c.userMasked)}</button>`).join("") : ""}
+    <button class="btn btn-ghost" data-bus-remove="${m.id}" style="flex:none;padding:1px 7px;font-size:.72rem;line-height:1.3;">✕</button>
+  </div>`).join("") : `<p style="color:#999;font-size:.88rem;margin:6px 0;">尚無乘車名單，可在下方整批匯入預建。</p>`;
+return b.busSchemaReady === false
+  ? `<p style="font-size:.88rem;color:#D8572A;margin-top:12px;">乘車名單資料表尚未建立，請先在 D1 執行 import-bus-roster SQL。</p>`
+  : `<div>
+      <p style="color:#999;font-size:.82rem;margin:6px 0;">顯示以 userId 抓到的名稱為主，括號內為該名稱；同名多人（例如兩位 Jeff）才需要用不同稱呼區分並按確認。</p>
+      ${busRows}
+      <textarea id="busImport-${escHtml(b.activityId)}" rows="4"
+        placeholder="整批匯入：每行一位，格式「稱呼|LINE名稱」，只寫名稱也可以"
+        style="width:100%;box-sizing:border-box;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;margin-top:8px;"></textarea>
+      <button class="btn btn-primary" data-bus-import="${escHtml(b.activityId)}" style="margin-top:6px;">匯入乘車名單</button>
+    </div>`;
+}
+function countSettingsHtml(g, schemaReady, bindHtmlStr) {
+  if (!schemaReady) return `<div>${bindHtmlStr || ""}
     <p style="font-size:.88rem;color:#D8572A;">資料表尚未建立，請先在 D1 執行 import-group-count SQL，之後這裡可設定 bot 數與不搭車名單；未跑前報名維持舊判斷。</p></div>`;
   const acts = (g.boundActivities || []).map((b) => {
     const seat = b.seat || {};
@@ -163,34 +247,12 @@ function countSettingsHtml(g, schemaReady) {
     const noBusRows = (b.noBus || []).length ? b.noBus.map((nb) => `
       <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.9rem;flex-wrap:wrap;">
         <span style="flex:1;">${escHtml(nb.displayName)}
-          <span class="tag">${escHtml(NO_BUS_STATUS_LABEL[nb.status] || nb.status)}</span>
-          ${nb.userMasked ? `<span style="color:#999;font-size:.8rem;">userId ${escHtml(nb.userMasked)}</span>` : ""}</span>
+          ${statusTagHtml(nb.status)}
+</span>
         ${(nb.candidates || []).length > 1 ? nb.candidates.map((c) =>
           `<button class="btn btn-ghost" data-nobus-confirm="${nb.id}|${escHtml(c.userId)}" style="padding:3px 10px;font-size:.8rem;">確認 ${escHtml(c.userMasked)}</button>`).join("") : ""}
-        <button class="btn btn-ghost" data-nobus-remove="${nb.id}" style="padding:3px 10px;font-size:.8rem;">✕</button>
+        <button class="btn btn-ghost" data-nobus-remove="${nb.id}" style="flex:none;padding:1px 7px;font-size:.72rem;line-height:1.3;">✕</button>
       </div>`).join("") : `<p style="color:#999;font-size:.88rem;margin:6px 0;">尚無不搭車名單</p>`;
-    const busList = b.busMembers || [];
-    const busMatched = busList.filter((m) => m.status === "matched").length;
-    const busRows = busList.length ? busList.map((m, i) => `
-      <div style="display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.9rem;flex-wrap:wrap;">
-        <span style="flex:1;">${i + 1}. ${escHtml(m.rosterName)}${m.displayName && m.displayName !== m.rosterName ? ` <span style="color:#555;">（${escHtml(m.displayName)}）</span>` : ""}
-          <span class="tag">${escHtml(NO_BUS_STATUS_LABEL[m.status] || m.status)}</span>
-          ${m.userMasked ? `<span style="color:#999;font-size:.8rem;">userId ${escHtml(m.userMasked)}</span>` : ""}</span>
-        ${(m.candidates || []).length ? m.candidates.map((c) =>
-          `<button class="btn btn-ghost" data-bus-confirm="${m.id}|${escHtml(c.userId)}" style="padding:3px 10px;font-size:.8rem;">確認 ${escHtml(c.userMasked)}</button>`).join("") : ""}
-        <button class="btn btn-ghost" data-bus-remove="${m.id}" style="padding:3px 10px;font-size:.8rem;">✕</button>
-      </div>`).join("") : `<p style="color:#999;font-size:.88rem;margin:6px 0;">尚無乘車名單，可在下方整批匯入預建。</p>`;
-    const busSection = b.busSchemaReady === false
-      ? `<p style="font-size:.88rem;color:#D8572A;margin-top:12px;">乘車名單資料表尚未建立，請先在 D1 執行 import-bus-roster SQL。</p>`
-      : `<details style="margin-top:12px;">
-          <summary style="cursor:pointer;font-weight:700;font-size:.92rem;">🚌 乘車名單（本活動）${busList.length} 人｜已配對 ${busMatched} 人</summary>
-          <p style="color:#999;font-size:.82rem;margin:6px 0;">顯示以 userId 抓到的名稱為主，括號內為該名稱；同名多人（例如兩位 Jeff）才需要用不同稱呼區分並按確認。</p>
-          ${busRows}
-          <textarea id="busImport-${escHtml(b.activityId)}" rows="4"
-            placeholder="整批匯入：每行一位，格式「稱呼|LINE名稱」，只寫名稱也可以"
-            style="width:100%;box-sizing:border-box;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;margin-top:8px;"></textarea>
-          <button class="btn btn-primary" data-bus-import="${escHtml(b.activityId)}" style="margin-top:6px;">匯入乘車名單</button>
-        </details>`;
     const seatRows = seat.estimate == null
       ? `<p style="font-size:.88rem;color:#999;">群組總數未知，搭車推估未套用，報名以網頁已報名判斷。</p>`
       : `<div style="font-size:.92rem;line-height:1.9;">
@@ -216,7 +278,6 @@ function countSettingsHtml(g, schemaReady) {
       ${noBusRows}
       <p style="background:rgba(47,122,114,.12);border-radius:8px;padding:6px 10px;font-size:.88rem;">
         不搭車合計 ＝ 名單 ${(b.noBus || []).length} ＋ 未列名 ${b.unlistedNoBus} ＝ ${seat.noBusTotal ?? (b.noBus || []).length + b.unlistedNoBus} 人</p>
-      ${busSection}
       ${seatRows}
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px;">
         <span class="tag" style="${state === "auto_full" || state === "full" ? "background:#D8572A;color:#fff;" : ""}">${escHtml(SEAT_STATE_LABEL[state] || state)}</span>
@@ -226,8 +287,8 @@ function countSettingsHtml(g, schemaReady) {
       </div>
     </div>`;
   }).join("");
-  return `<div style="border-top:1px solid rgba(23,35,61,.1);padding-top:10px;margin-top:4px;">
-    <p class="panel-title" style="font-size:1rem;">人數設定</p>
+  return `<div>
+    ${bindHtmlStr || ""}
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:.92rem;">
       <span>bot 數 <span style="color:#999;font-size:.8rem;">（群組層級，換活動沿用）</span></span>
       ${stepperHtml("bot", g.groupId, g.botCount ?? 2)}
@@ -236,98 +297,161 @@ function countSettingsHtml(g, schemaReady) {
   </div>`;
 }
 
-function render(data) {
-  const app = document.getElementById("app");
-  const groupsHtml = data.groups.length ? data.groups.map((g, gi) => `
-    <div class="panel">
-      <p class="panel-title" style="display:flex;align-items:center;gap:10px;">
-        ${g.pictureUrl ? `<img src="${escHtml(g.pictureUrl)}" alt="" style="width:36px;height:36px;border-radius:50%;object-fit:cover;flex:none;">` : ""}
-        <span>${escHtml(g.groupName || `群組 ${g.groupMasked}`)}</span>
-        <span class="tag">${g.botPresent ? "bot 在群內" : "bot 已離群"}</span></p>
-      <p style="font-size:.95rem;margin:0 0 6px;">
-        ${g.memberCount != null
-          ? `群組真人 <strong>${g.memberCount}</strong> 人（已扣 ${g.botCount ?? 2} 個 bot）｜已取得 ID <strong>${g.obtainedCount ?? g.seenInGroup}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
-              g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}${
-              g.missingCount != null ? `｜還差 <strong>${g.missingCount}</strong> 人未取得` : ""}`
-          : `群組人數未知${g.summaryError ? `（${escHtml(g.summaryError)}）` : "（bot 離群或查詢失敗）"}｜已取得 ID <strong>${g.obtainedCount ?? g.seenInGroup}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
-              g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}`}
-        ${g.summaryUpdatedAt ? `<span style="color:#999;font-size:.8rem;">｜人數更新 ${escHtml(g.summaryUpdatedAt)}</span>` : ""}
-      </p>
-      <p style="font-size:.85rem;color:#666;margin:0 0 8px;">
-        群組 ${escHtml(g.groupMasked)}｜
-        首次記錄 ${escHtml(g.firstSeenAt)}｜最後活動 ${escHtml(g.lastSeenAt)}
-        ${g.joinedAt ? `｜bot 加入 ${escHtml(g.joinedAt)}` : ""}
-        ${g.leftAt ? `｜bot 離開 ${escHtml(g.leftAt)}` : ""}
-        ${g.boundActivities.length
-          ? `<br>已綁定活動：${g.boundActivities.map((b) =>
-              `${escHtml(b.activityTitle || b.activityId)}
-               <button class="btn btn-ghost" data-unbind-activity="${escHtml(b.activityId)}"
-                 data-unbind-title="${escHtml(b.activityTitle || b.activityId)}">解除綁定</button>`).join("、")}`
-          : "<br>尚未綁定活動"}
-      </p>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 10px;">
-        <select id="bindSel-${gi}" style="flex:1;min-width:180px;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;background:#fff;">
-          <option value="">選擇要綁定的進行中活動…</option>
-          ${(data.activities || [])
-            .filter((a) => !g.boundActivities.some((b) => b.activityId === a.activityId))
-            .map((a) => `<option value="${escHtml(a.activityId)}"
-              data-bound-masked="${escHtml(a.boundGroupMasked || "")}"
-              data-title="${escHtml(a.title || a.activityId)}">${escHtml(a.title || a.activityId)}${
-              a.dateText || a.eventDate ? `（${escHtml(a.dateText || a.eventDate)}）` : ""}${
-              a.boundGroupMasked ? `｜已綁其他群組 ${escHtml(a.boundGroupMasked)}` : ""}</option>`).join("")}
-        </select>
-        <button class="btn btn-primary" data-bind-group="${escHtml(g.groupId)}" data-bind-sel="bindSel-${gi}">綁定活動</button>
+function bindControlsHtml(data, g, gi) {
+  return `<div style="margin:0 0 10px;">
+    ${g.boundActivities.length
+      ? `<p style="font-size:.88rem;margin:0 0 8px;">已綁定活動：${g.boundActivities.map((b) =>
+          `${escHtml(activityLabel(b.activityId, b.activityTitle))}
+           <button class="btn btn-ghost" data-unbind-activity="${escHtml(b.activityId)}"
+             data-unbind-title="${escHtml(b.activityTitle || b.activityId)}" style="padding:2px 10px;font-size:.8rem;">解除綁定</button>`).join("、")}</p>`
+      : `<p style="font-size:.88rem;margin:0 0 8px;color:#D8572A;font-weight:700;">尚未綁定活動</p>`}
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <select id="bindSel-${gi}" style="flex:1;min-width:180px;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;background:#fff;">
+        <option value="">選擇要綁定的進行中活動…</option>
+        ${(data.activities || [])
+          .filter((a) => !g.boundActivities.some((b) => b.activityId === a.activityId))
+          .map((a) => `<option value="${escHtml(a.activityId)}"
+            data-bound-masked="${escHtml(a.boundGroupMasked || "")}"
+            data-title="${escHtml(a.title || a.activityId)}">${escHtml(activityLabel(a.activityId, a.title))}${
+            a.dateText || a.eventDate ? `（${escHtml(a.dateText || a.eventDate)}）` : ""}${
+            a.boundGroupMasked ? `｜已綁其他群組` : ""}</option>`).join("")}
+      </select>
+      <button class="btn btn-primary" data-bind-group="${escHtml(g.groupId)}" data-bind-sel="bindSel-${gi}">綁定活動</button>
+    </div>
+  </div>`;
+}
+function membersHtml(g) {
+  if (!g.members.length) return `<p style="color:#999;font-size:.88rem;">還沒記錄到成員：在群組發一則訊息，或等成員加入/參加調查查核後會出現。</p>`;
+  return g.members.map((m) => `
+    <div style="display:flex;gap:8px;align-items:baseline;padding:7px 0;border-top:1px dashed rgba(23,35,61,.12);">
+      <div style="flex:1;min-width:0;">
+        <strong>${escHtml(m.displayName || "（名稱未查得）")}</strong>
+        ${m.displayName ? "" : `<span style="color:#999;font-size:.8rem;">userId ${escHtml(m.userMasked)}</span>`}
+        <div style="font-size:.8rem;color:#777;">
+          發言 ${m.messageCount} 次｜來源 ${escHtml(m.source || "-")}
+          ${m.leftAt ? `｜已離群 ${escHtml(m.leftAt)}` : ""}
+        </div>
       </div>
-      ${countSettingsHtml(g, data.countSchemaReady)}
-      ${g.members.length ? `<div>${g.members.map((m) => `
-        <div style="display:flex;gap:8px;align-items:baseline;padding:7px 0;border-top:1px solid rgba(23,35,61,.1);">
-          <div style="flex:1;min-width:0;">
-            <strong>${escHtml(m.displayName || "（名稱未查得）")}</strong>
-            <span style="color:#999;font-size:.8rem;">userId ${escHtml(m.userMasked)}</span>
-            <div style="font-size:.8rem;color:#777;">
-              首次 ${escHtml(m.firstSeenAt)}｜最後 ${escHtml(m.lastSeenAt)}｜發言 ${m.messageCount} 次｜來源 ${escHtml(m.source || "-")}
-              ${m.leftAt ? `｜已離群 ${escHtml(m.leftAt)}` : ""}
-            </div>
-          </div>
-        </div>`).join("")}</div>`
-        : `<p style="color:#999;font-size:.88rem;">還沒記錄到成員：在群組發一則訊息，或等成員加入/參加調查查核後會出現。</p>`}
-    </div>`).join("")
-    : `<div class="panel"><p class="panel-title">尚無群組記錄</p>
-       <p style="line-height:1.7;">先在 LINE Developers → Messaging API 開啟
-       <strong>Allow bot to join group chats</strong>，把官方帳號拉進活動群組，
-       再在群組發一則訊息，回來重新整理就會看到群組與發言者 userId 記錄。</p></div>`;
-  const eventsHtml = eventsPageHtml(data);
-  const boundHtml = (data.boundMembers || []).length ? data.boundMembers.map((m) => `
-    <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
-      <span style="flex:1;">${escHtml(m.displayName || "（未留名）")}（${escHtml(m.userMasked)}）
-        ｜${escHtml(m.activityTitle || m.activityId)}
+    </div>`).join("");
+}
+function boundMembersHtml(list, showTitle) {
+  if (!list.length) return `<p style="color:#999;font-size:.88rem;">尚無成員資格記錄（群友查看活動詳情/當日行程會自動查核記錄，管理者分享卡點開也會綁定）</p>`;
+  return list.map((m) => `
+    <div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.88rem;">
+      <span style="flex:1;">${escHtml(m.displayName || "（未留名）")}${m.displayName ? "" : `（${escHtml(m.userMasked)}）`}
+        ${showTitle ? `｜${escHtml(activityLabel(m.activityId, m.activityTitle))}` : ""}
         ｜${m.source === "group" ? "群組查核確認" : m.source === "backup_card" ? "備份卡點擊" : "點卡綁定"} ${escHtml(m.boundAt)}
         ${m.checkedAt ? `｜最後查核 ${escHtml(m.checkedAt)}` : ""}</span>
       <button class="btn btn-ghost" data-remove-member="${escHtml(m.activityId)}|${escHtml(m.userId)}" style="flex:none;padding:3px 12px;font-size:.8rem;line-height:1.4;">移除</button>
-    </div>`).join("") : `<p style="color:#999;">尚無成員資格記錄（群友查看活動詳情/當日行程會自動查核記錄，管理者分享卡點開也會綁定）</p>`;
-  // 管理者分享 token＋最近點擊整合：依 token 分群，預設收合，標題顯示點擊筆數
-  const tokenGroupsHtml = (data.tokenGroups || []).length ? data.tokenGroups.map((g) => `
-    <details style="border-top:1px solid rgba(23,35,61,.1);padding:6px 0;">
+    </div>`).join("");
+}
+function tokenGroupsHtml(list, showTitle) {
+  if (!list.length) return `<p style="color:#999;font-size:.88rem;">尚無管理者分享 token（管理者分享活動/行程/調查卡後會出現，點開後點擊依 token 分群記錄）</p>`;
+  return list.map((g) => `
+    <details class="gl-nested" style="border-top:1px dashed rgba(23,35,61,.15);padding:6px 0;">
       <summary style="cursor:pointer;font-size:.88rem;line-height:1.6;">
-        ${escHtml(purposeLabel(g.purpose))}｜${escHtml(g.activityTitle || g.activityId)}
-        ${g.createdByName ? `｜${escHtml(g.createdByName)} 分享` : ""}${g.createdAt ? ` ${escHtml(g.createdAt)}` : ""}
+        ${escHtml(purposeLabel(g.purpose))}${showTitle ? `｜${escHtml(activityLabel(g.activityId, g.activityTitle))}` : ""}
+        ${g.createdByName ? `｜${escHtml(g.createdByName)} 分享` : ""}
+        ${g.createdAt ? `<br>${escHtml(g.createdAt)}` : ""}
         ｜<strong>點擊 ${g.clickTotal} 筆</strong>
-        ${g.expiresAt ? `｜${escHtml(g.expiresAt)} 失效` : ""}
+        ${expiryHtml(g.expiresAt)}
         ${g.revokedAt ? `｜<strong style="color:#D8572A;">已撤銷 ${escHtml(g.revokedAt)}</strong>` : ""}
       </summary>
       <div style="margin:4px 0 2px 14px;">
         ${g.clicks.length ? g.clicks.map((c) => `
           <div style="display:flex;gap:8px;padding:5px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.86rem;">
-            <span style="flex:1;">${escHtml(c.displayName || "（未留名）")}（${escHtml(c.userMasked)}）
+            <span style="flex:1;">${escHtml(c.displayName || "（未留名）")}${c.displayName ? "" : `（${escHtml(c.userMasked)}）`}
               ｜從${escHtml(CONTEXT_LABEL[c.contextType] || c.contextType)}點開</span>
-            <span style="color:#999;">${escHtml(c.clickedAt)}</span>
+            <span style="color:#999;white-space:nowrap;">${escHtml(c.clickedAt)}</span>
           </div>`).join("")
           : `<p style="color:#999;font-size:.86rem;margin:4px 0;">尚無點擊</p>`}
         ${g.clickTotal > g.clicks.length ? `<p style="color:#999;font-size:.8rem;margin:4px 0;">僅列最近 ${g.clicks.length} 筆</p>` : ""}
         ${g.revokedAt ? "" : `<button class="btn btn-ghost" data-revoke-token="${escHtml(g.token)}" style="margin-top:6px;">撤銷這顆 token</button>`}
       </div>
-    </details>`).join("")
-    : `<p style="color:#999;">尚無管理者分享 token（管理者分享活動/行程/調查卡後會出現，點開後點擊依 token 分群記錄）</p>`;
+    </details>`).join("");
+}
+
+function render(data) {
+  const app = document.getElementById("app");
+  const boundActivityIds = new Set((data.groups || []).flatMap((g) =>
+    (g.boundActivities || []).map((b) => b.activityId)));
+  if (openGroupKey === undefined) {
+    openGroupKey = data.groups.length ? data.groups[0].groupId : null;
+  }
+  const groupsHtml = data.groups.length ? data.groups.map((g, gi) => {
+    const actIds = new Set((g.boundActivities || []).map((b) => b.activityId));
+    const myBound = (data.boundMembers || []).filter((m) => actIds.has(m.activityId));
+    const myTokens = (data.tokenGroups || []).filter((t) => actIds.has(t.activityId));
+    const myEvents = (data.events || []).filter((e) => e.groupMasked === g.groupMasked);
+    const busTotal = (g.boundActivities || []).reduce((n, b) => n + (b.busMembers || []).length, 0);
+    const busMatched = (g.boundActivities || []).reduce((n, b) =>
+      n + (b.busMembers || []).filter((m) => m.status === "matched").length, 0);
+    const obtained = g.obtainedCount ?? g.seenInGroup;
+    const pct = g.memberCount ? Math.min(100, Math.round(obtained / g.memberCount * 100)) : 0;
+    const estimate = (g.boundActivities || []).map((b) => b.seat && b.seat.estimate)
+      .filter((v) => v != null)[0];
+    const isOpen = openGroupKey === g.groupId;
+    return `
+    <div class="panel gl-group ${isOpen ? "open" : ""}" data-group-card="${escHtml(g.groupId)}">
+      <div class="gl-group-head" data-group-toggle="${escHtml(g.groupId)}">
+        <p class="panel-title" style="display:flex;align-items:center;gap:10px;margin-bottom:4px;">
+          ${g.pictureUrl ? `<img src="${escHtml(g.pictureUrl)}" alt="" style="width:36px;height:36px;border-radius:50%;object-fit:cover;flex:none;">` : ""}
+          <span style="flex:1;">${escHtml(g.groupName || "（群組名稱未查得）")}</span>
+          <span class="tag">${g.botPresent ? "bot 在群內" : "bot 已離群"}</span>
+          <span style="color:#999;">${isOpen ? "▴" : "▾"}</span></p>
+        <p style="font-size:.82rem;color:#888;margin:0;">
+          ${g.boundActivities.length
+            ? `綁定：${g.boundActivities.map((b) => escHtml(activityLabel(b.activityId, b.activityTitle))).join("、")}`
+            : `<span style="color:#D8572A;font-weight:700;">尚未綁定活動</span>`}
+          ｜最後活動 ${escHtml(g.lastSeenAt)}</p>
+        <p style="font-size:.95rem;margin:8px 0 0;">
+          ${g.memberCount != null
+            ? `群組真人 <strong>${g.memberCount}</strong> 人（已扣 ${g.botCount ?? 2} 個 bot）｜已取得 ID <strong>${obtained}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
+                g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}${
+                g.missingCount != null ? `｜還差 <strong>${g.missingCount}</strong> 人未取得` : ""}`
+            : `群組人數未知${g.summaryError ? `（${escHtml(g.summaryError)}）` : "（bot 離群或查詢失敗）"}｜已取得 ID <strong>${obtained}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
+                g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}`}
+          ${g.summaryUpdatedAt ? `<span style="color:#999;font-size:.8rem;">｜人數更新 ${escHtml(g.summaryUpdatedAt)}</span>` : ""}
+        </p>
+        ${g.memberCount ? `<div class="gl-bar"><i style="width:${pct}%;"></i></div>` : ""}
+      </div>
+      <div class="gl-group-body">
+        ${g.boundActivities.length ? "" : bindControlsHtml(data, g, gi)}
+        ${sectionHtml(`${g.groupId}|count`, "⚙️ 人數・不搭車・報名狀態",
+          estimate != null ? `推估 ${estimate} 人` : "",
+          countSettingsHtml(g, data.countSchemaReady,
+            g.boundActivities.length ? bindControlsHtml(data, g, gi) : ""))}
+        ${g.boundActivities.length ? sectionHtml(`${g.groupId}|bus`, "🚌 乘車名單",
+          `${busTotal} 人｜已配對 ${busMatched}`,
+          g.boundActivities.map((b) => `
+            ${g.boundActivities.length > 1 ? `<p style="font-weight:800;margin:8px 0 4px;">${escHtml(activityLabel(b.activityId, b.activityTitle))}</p>` : ""}
+            ${busActivityHtml(b)}`).join("")) : ""}
+        ${sectionHtml(`${g.groupId}|members`, "👥 成員名單", `${g.members.length} 人`,
+          membersHtml(g))}
+        ${g.boundActivities.length ? sectionHtml(`${g.groupId}|bound`, "🎫 成員資格記錄",
+          `${myBound.length} 筆`, boundMembersHtml(myBound, g.boundActivities.length > 1)) : ""}
+        ${sectionHtml(`${g.groupId}|events`, "🕘 群組事件", `${myEvents.length} 筆`,
+          `<div id="eventsList-${gi}">${eventsPageHtml(data, gi, g.groupMasked)}</div>`)}
+        ${g.boundActivities.length ? sectionHtml(`${g.groupId}|tokens`, "🔗 分享 token 點擊",
+          `${myTokens.length} 顆`, tokenGroupsHtml(myTokens, g.boundActivities.length > 1)) : ""}
+      </div>
+    </div>`;
+  }).join("")
+    : `<div class="panel"><p class="panel-title">尚無群組記錄</p>
+       <p style="line-height:1.7;">先在 LINE Developers → Messaging API 開啟
+       <strong>Allow bot to join group chats</strong>，把官方帳號拉進活動群組，
+       再在群組發一則訊息，回來重新整理就會看到群組與發言者記錄。</p></div>`;
+  // 未歸群：活動尚未綁任何群組的資格/token，避免改版後消失
+  const orphanBound = (data.boundMembers || []).filter((m) => !boundActivityIds.has(m.activityId));
+  const orphanTokens = (data.tokenGroups || []).filter((t) => !boundActivityIds.has(t.activityId));
+  const orphanHtml = (orphanBound.length || orphanTokens.length) ? `
+    <div class="panel">
+      <p class="panel-title">未歸群（活動尚未綁定群組）</p>
+      ${orphanBound.length ? sectionHtml("orphan|bound", "🎫 成員資格記錄",
+        `${orphanBound.length} 筆`, boundMembersHtml(orphanBound, true)) : ""}
+      ${orphanTokens.length ? sectionHtml("orphan|tokens", "🔗 分享 token 點擊",
+        `${orphanTokens.length} 顆`, tokenGroupsHtml(orphanTokens, true)) : ""}
+    </div>` : "";
   const lineErrors = [...new Set((data.groups || []).map((g) => g.summaryError).filter(Boolean))];
   const backfillFailures = (data.nameBackfill && data.nameBackfill.failures) || [];
   const warnHtml = (!data.lineTokenSet || lineErrors.length || backfillFailures.length) ? `
@@ -344,34 +468,50 @@ function render(data) {
       </p>
     </div>` : "";
   app.innerHTML = `
+    ${GROUP_LOG_CSS}
     ${warnHtml}
-    <div class="panel">
-      <p class="panel-title">操作</p>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+    <div class="panel" style="padding-top:12px;padding-bottom:12px;">
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+        <strong style="flex:1;">群組記錄</strong>
         <button class="btn btn-primary" id="reloadBtn">重新整理</button>
         <button class="btn btn-ghost" id="refreshNamesBtn">補查成員顯示名稱</button>
       </div>
       <p id="opMsg" style="font-size:.85rem;color:#666;margin:8px 0 0;"></p>
-    </div>
-    <div class="panel">
-      <p class="panel-title">🌈 Telegram 通知（彩虹出任務）</p>
-      <p style="font-size:.88rem;line-height:1.7;margin:0 0 8px;">
-        活動報名、新地點建議會通知到已綁定管理者的 Telegram。
-        按「綁定我的 Telegram」會產生一次性隨機碼連結（10 分鐘有效），
-        開啟後在 Telegram 按 Start 即完成綁定，不用再貼 chat_id。</p>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;">
-        <button class="btn btn-primary" id="tgBindBtn">綁定我的 Telegram</button>
-        <button class="btn btn-ghost" id="tgTestBtn">送測試通知</button>
-      </div>
-      <div id="tgMsg" style="font-size:.88rem;margin-top:8px;line-height:1.7;"></div>
-      <div id="tgBindings" style="font-size:.88rem;margin-top:8px;line-height:1.7;">讀取綁定名單中…</div>
+      ${sectionHtml("top|tg", "🌈 Telegram 通知（彩虹出任務）", "", `
+        <p style="font-size:.88rem;line-height:1.7;margin:0 0 8px;">
+          活動報名、新地點建議會通知到已綁定管理者的 Telegram。
+          按「綁定我的 Telegram」會產生一次性隨機碼連結（10 分鐘有效），
+          開啟後在 Telegram 按 Start 即完成綁定，不用再貼 chat_id。</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button class="btn btn-primary" id="tgBindBtn">綁定我的 Telegram</button>
+          <button class="btn btn-ghost" id="tgTestBtn">送測試通知</button>
+        </div>
+        <div id="tgMsg" style="font-size:.88rem;margin-top:8px;line-height:1.7;"></div>
+        <div id="tgBindings" style="font-size:.88rem;margin-top:8px;line-height:1.7;">讀取綁定名單中…</div>`)}
     </div>
     ${groupsHtml}
-    <div class="panel"><p class="panel-title">最近群組事件</p><div id="eventsList">${eventsHtml}</div></div>
-    <div class="panel"><p class="panel-title">成員資格記錄</p>${boundHtml}</div>
-    <div class="panel"><p class="panel-title">管理者分享 token・最近點擊（依 token 分群）</p>${tokenGroupsHtml}</div>`;
+    ${orphanHtml}`;
+  refreshExpiry();
+  if (window.__glExpireTimer) clearInterval(window.__glExpireTimer);
+  window.__glExpireTimer = setInterval(refreshExpiry, 1000);
+  // 群組卡收合：同時只展開一群
+  app.querySelectorAll("[data-group-toggle]").forEach((head) => head.addEventListener("click", () => {
+    const key = head.dataset.groupToggle;
+    openGroupKey = openGroupKey === key ? null : key;
+    app.querySelectorAll("[data-group-card]").forEach((card) => {
+      const open = card.dataset.groupCard === openGroupKey;
+      card.classList.toggle("open", open);
+      const arrow = card.querySelector(".gl-group-head .panel-title span:last-child");
+      if (arrow) arrow.textContent = open ? "▴" : "▾";
+    });
+  }));
+  // 區收合狀態跨重新整理保留
+  app.querySelectorAll("details[data-sec]").forEach((d) => d.addEventListener("toggle", () => {
+    if (d.open) openSections.add(d.dataset.sec); else openSections.delete(d.dataset.sec);
+  }));
   document.getElementById("reloadBtn").addEventListener("click", () => load(true));
   bindEventsPager(data);
+  bindCountHandlers(data);
   app.querySelectorAll("[data-bind-group]").forEach((btn) => btn.addEventListener("click", async () => {
     const sel = document.getElementById(btn.dataset.bindSel);
     const activityId = sel && sel.value;
@@ -379,7 +519,7 @@ function render(data) {
     const opt = sel.options[sel.selectedIndex];
     const title = (opt && opt.dataset.title) || activityId;
     const boundMasked = opt && opt.dataset.boundMasked;
-    if (boundMasked && !confirm(`「${title}」已綁定其他群組（${boundMasked}），確定改綁到這個群組嗎？`)) return;
+    if (boundMasked && !confirm(`「${title}」已綁定其他群組，確定改綁到這個群組嗎？`)) return;
     btn.disabled = true;
     try {
       await bindActivityGroup(activityId, btn.dataset.bindGroup, Boolean(boundMasked));
@@ -444,7 +584,7 @@ function render(data) {
     ev.target.disabled = true;
     try {
       await sendTelegramTest();
-      msg.textContent = "測試通知已送出，請看 Telegram。";
+      msg.textContent = "測試通知已送出，請看 Telegram 與 Discord 管理通知頻道。";
     } catch (e) { msg.textContent = "送出失敗：" + (e.message || e); }
     ev.target.disabled = false;
   });
