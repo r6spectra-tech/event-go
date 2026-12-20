@@ -20,7 +20,10 @@ window.PAGES["anon"] = {
     ".an-comment{background:#f4f1e8;border-radius:10px;padding:8px 10px;margin:6px 0;font-size:.9rem}",
     "select.an-sel,input.an-in,textarea.an-in{padding:9px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff;color:#17233D;color-scheme:light;width:100%;box-sizing:border-box}",
     ".an-lb{position:fixed;inset:0;width:100%;height:100dvh;background:#111;z-index:999;overflow:auto;color:#fff;padding:14px;box-sizing:border-box}",
-    ".an-lb img{width:100%;border-radius:12px;display:block}",
+    /* 圖片獨立縮放（沿用 photos lightbox）：容器鎖 touch-action，雙指/雙擊/拖曳只動圖片，頁面不跟著放大 */
+    ".an-zoom{overflow:hidden;border-radius:12px;touch-action:none;background:#000}",
+    ".an-lb img.main{display:block;width:100%;transform-origin:0 0;will-change:transform;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}",
+    ".an-zoom-hint{font-size:.78rem;color:#bbb;text-align:center;margin:6px 0 0}",
     ".an-lb .btn-ghost{background:#fff;color:#17233D;border-color:#fff}",
     ".an-modal{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:18px}",
     ".an-modal-box{background:#fff;color:#17233D;border-radius:16px;padding:18px;max-width:420px;width:100%;line-height:1.7}",
@@ -239,16 +242,104 @@ window.PAGES["anon"] = {
       });
     }
 
+    /* 圖片獨立 pinch zoom / 雙擊放大 / 拖曳平移（沿用 photos lightbox zoom）：
+       transform 只套在 img 上，容器 touch-action:none 讓手勢不落到頁面捲動/整頁縮放。 */
+    function setupZoom(box, img) {
+      let scale = 1, tx = 0, ty = 0;
+      const pointers = new Map();
+      let pinchDist = 0, pinchScale = 1, panX = 0, panY = 0, moved = false;
+      let lastTap = 0, lastTapX = 0, lastTapY = 0;
+      function clamp() {
+        scale = Math.min(5, Math.max(1, scale));
+        if (scale <= 1) { scale = 1; tx = 0; ty = 0; return; }
+        const w = img.clientWidth, h = img.clientHeight;
+        tx = Math.min(0, Math.max(w - w * scale, tx));
+        ty = Math.min(0, Math.max(h - h * scale, ty));
+      }
+      function apply() {
+        clamp();
+        img.style.transform = `translate(${tx}px,${ty}px) scale(${scale})`;
+      }
+      function zoomAt(cx, cy, next) {
+        next = Math.min(5, Math.max(1, next));
+        const r = box.getBoundingClientRect();
+        const px = cx - r.left, py = cy - r.top;
+        tx = px - (px - tx) * (next / scale);
+        ty = py - (py - ty) * (next / scale);
+        scale = next;
+        apply();
+      }
+      box.addEventListener("pointerdown", (e) => {
+        try { box.setPointerCapture(e.pointerId); } catch (_) {}
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        moved = false;
+        if (pointers.size === 2) {
+          const [a, b] = [...pointers.values()];
+          pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+          pinchScale = scale;
+        } else if (pointers.size === 1) {
+          panX = e.clientX - tx; panY = e.clientY - ty;
+        }
+      });
+      box.addEventListener("pointermove", (e) => {
+        if (!pointers.has(e.pointerId)) return;
+        const prev = pointers.get(e.pointerId);
+        if (Math.abs(e.clientX - prev.x) + Math.abs(e.clientY - prev.y) > 2) moved = true;
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pointers.size === 2) {
+          const [a, b] = [...pointers.values()];
+          const d = Math.hypot(a.x - b.x, a.y - b.y);
+          if (pinchDist > 0) zoomAt((a.x + b.x) / 2, (a.y + b.y) / 2, pinchScale * d / pinchDist);
+        } else if (pointers.size === 1 && scale > 1) {
+          tx = e.clientX - panX; ty = e.clientY - panY;
+          apply();
+        }
+      });
+      const endPointer = (e) => {
+        const wasSingle = pointers.size === 1;
+        pointers.delete(e.pointerId);
+        if (pointers.size === 1) {
+          const [a] = [...pointers.values()];
+          panX = a.x - tx; panY = a.y - ty;
+        }
+        if (wasSingle && !moved && e.type === "pointerup") {
+          const now = Date.now();
+          if (now - lastTap < 320 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 40) {
+            zoomAt(e.clientX, e.clientY, scale > 1 ? 1 : 2.5);
+            lastTap = 0;
+          } else {
+            lastTap = now; lastTapX = e.clientX; lastTapY = e.clientY;
+          }
+        }
+      };
+      box.addEventListener("pointerup", endPointer);
+      box.addEventListener("pointercancel", endPointer);
+      box.addEventListener("dblclick", (e) => { e.preventDefault(); zoomAt(e.clientX, e.clientY, scale > 1 ? 1 : 2.5); });
+      box.addEventListener("wheel", (e) => {
+        if (!e.ctrlKey) return;
+        e.preventDefault();
+        zoomAt(e.clientX, e.clientY, scale * (e.deltaY < 0 ? 1.15 : 0.87));
+      }, { passive: false });
+      // iOS Safari 的 gesturestart 會觸發整頁縮放，擋下只留圖片縮放
+      box.addEventListener("gesturestart", (e) => e.preventDefault());
+      box.addEventListener("touchmove", (e) => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
+    }
+
     function openLightbox(p) {
       const lb = window.document.createElement("div");
       lb.className = "an-lb";
       lb.innerHTML = `<div class="an-row"><button class="btn btn-ghost" id="anLbClose">‹ 關閉</button></div>
         <h3>${escHtml(p.anonName)}</h3>
         ${p.caption ? `<p>${escHtml(p.caption)}</p>` : ""}
-        <img src="${escHtml(p.largeUrl || p.thumbUrl || "")}" alt="">
+        <div class="an-zoom" id="anLbZoom"><img class="main" id="anLbImg" src="${escHtml(p.largeUrl || p.thumbUrl || "")}" alt="" draggable="false"></div>
+        <p class="an-zoom-hint">雙指縮放・雙擊放大／還原・放大後拖曳移動（只放大圖片，頁面不放大）</p>
         <p style="color:#bbb;">❤️ ${p.likeCount}・24 小時後自動清除</p>`;
       root.appendChild(lb);
-      lb.querySelector("#anLbClose").addEventListener("click", () => { lb.remove(); render(); });
+      setupZoom(lb.querySelector("#anLbZoom"), lb.querySelector("#anLbImg"));
+      window.document.body.style.overflow = "hidden"; // lightbox 開啟時鎖住背景捲動
+      lb.querySelector("#anLbClose").addEventListener("click", () => {
+        lb.remove(); window.document.body.style.overflow = ""; render();
+      });
     }
 
     async function compress(file, maxSide, quality) {
