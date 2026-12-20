@@ -594,8 +594,17 @@ function render(data) {
     ev.target.disabled = true; msg.textContent = "Discord 設定中（註冊 /加入活動、為已綁定活動建頻道）…";
     try {
       const r = await discordSetup();
-      msg.innerHTML = `Discord 完成：指令 /${escHtml(r.command)} 已註冊，已綁定活動 ${r.built.filter(b=>b.ok).length}/${r.built.length} 建好頻道。<br>` +
-        `請到 Developer Portal → 一般資訊 → Interactions Endpoint URL 填：<br><strong>${escHtml(r.interactionsUrl)}</strong>`;
+      const d = r.diagnostics || {};
+      const yn = (v) => v === null || v === undefined ? "未知" : (v ? "✅ 有" : "❌ 沒有");
+      const fails = r.built.filter(b => !b.ok).map(b =>
+        `<br>❌ ${escHtml(b.title || b.activityId)}：卡在「${escHtml(b.step || "")}」— ${escHtml(b.error || "")}` +
+        (b.hint ? `<br>　→ ${escHtml(b.hint)}` : "")).join("");
+      msg.innerHTML = `Discord 完成：指令 /${escHtml(r.command)} 已註冊，已綁定活動 ${r.built.filter(b=>b.ok).length}/${r.built.length} 建好頻道。` +
+        `<br>伺服器：${escHtml(d.guildName || "（讀不到）")}｜活動類別：${escHtml(d.activityCategory || "")}｜管理類別：${escHtml(d.managerCategory || "")}` +
+        `<br>bot 權限：管理頻道 ${yn(d.canManageChannels)}、管理身分組 ${yn(d.canManageRoles)}` +
+        (d.error ? `<br>健檢失敗：${escHtml(d.error)}${d.hint ? " → " + escHtml(d.hint) : ""}` : "") +
+        fails +
+        `<br>請到 Developer Portal → 一般資訊 → Interactions Endpoint URL 填：<br><strong>${escHtml(r.interactionsUrl)}</strong>`;
     } catch (e) { msg.textContent = "Discord 設定失敗：" + (e.message || e); }
     ev.target.disabled = false;
   });

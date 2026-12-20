@@ -511,7 +511,12 @@ async function discordApi(env, method, path, body) {
     headers: { authorization: `Bot ${cfg.token}`, "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(`Discord API ${resp.status} ${s(data.message || "").slice(0,120)}`);
+  if (!resp.ok) {
+    const detail = data.errors ? " " + JSON.stringify(data.errors).slice(0, 300) : "";
+    const err = new Error(`Discord API ${resp.status}${data.code ? " code " + data.code : ""} ${s(data.message || resp.statusText || "").slice(0, 160)}${detail}`);
+    err.discordStatus = resp.status; err.discordCode = data.code || null;
+    throw err;
+  }
   return data;
 }
 function discordChannelName(act, suffix) {
@@ -525,16 +530,32 @@ async function discordActivityRow(env, activityId) {
   try { return await env.DB.prepare("SELECT * FROM discord_activity_channels WHERE activity_id=?")
     .bind(activityId).first(); } catch { return null; }
 }
-async function ensureDiscordActivity(env, act) {
+function discordErrorHint(e) {
+  const st = e && e.discordStatus, msg = String(e && e.message || e || "");
+  if (/no such table/i.test(msg)) return "資料表未建立：請先在 D1 Console 執行 import-discord-v1 SQL，再按一次";
+  if (st === 403) return "bot 權限不足：伺服器設定→身分組，確認 bot 身分組有「管理頻道＋管理身分組」且拖到最上方；若邀請時沒勾這兩個權限，需用新權限重新邀請 bot";
+  if (st === 404) return "找不到伺服器或類別：確認 DISCORD_GUILD_ID／DISCORD_ACTIVITY_CATEGORY_ID／DISCORD_MANAGER_CATEGORY_ID 是正確 ID（類別 ID 要複製「類別」本身，不是頻道）";
+  if (st === 400) return "Discord 拒絕參數：多半是類別 ID 指到非類別頻道，或頻道/身分組名稱不合規";
+  if (st === 401) return "DISCORD_BOT_TOKEN 無效：到 Developer Portal 重設權杖後更新 Cloudflare secret";
+  if (st === 429) return "Discord 限流，稍等一分鐘再按";
+  return "";
+}
+async function ensureDiscordActivityDetailed(env, act) {
   const cfg = discordConfig(env);
-  if (!cfg.ready || !act || !act.id) return null;
-  const existing = await discordActivityRow(env, act.id);
-  if (existing) return existing;
+  if (!act || !act.id) return { row: null, step: "檢查活動", error: "活動資料缺失" };
+  if (!cfg.ready) return { row: null, step: "檢查 secrets",
+    error: "secrets 未齊或 ID 非數字（DISCORD_BOT_TOKEN / DISCORD_GUILD_ID / DISCORD_ACTIVITY_CATEGORY_ID）" };
+  let step = "檢查資料表 discord_activity_channels";
   try {
+    const existing = await env.DB.prepare("SELECT * FROM discord_activity_channels WHERE activity_id=?")
+      .bind(act.id).first();
+    if (existing) return { row: existing, step: "已建立", error: "" };
     const num = (s(act.id).match(/(\d+)$/) || [])[1];
     const label = `行程${num ? Number(num) : ""} ${s(act.title) || act.id}`.slice(0, 90);
+    step = "建立活動身分組";
     const role = await discordApi(env, "POST", `/guilds/${cfg.guildId}/roles`,
       { name: label, mentionable: false });
+    step = "建立車長身分組";
     const leaderRole = await discordApi(env, "POST", `/guilds/${cfg.guildId}/roles`,
       { name: `${label} 車長`.slice(0, 100), mentionable: false });
     const VIEW = "1024", ALLOW = String(1024 + 2048 + 32768 + 65536);
@@ -542,24 +563,67 @@ async function ensureDiscordActivity(env, act) {
       { id: cfg.guildId, type: 0, deny: VIEW },
       { id: roleId, type: 0, allow: ALLOW },
     ];
+    step = "建立活動頻道（活動類別下）";
     const channel = await discordApi(env, "POST", `/guilds/${cfg.guildId}/channels`, {
       name: discordChannelName(act), type: 0, parent_id: cfg.activityCategoryId,
       topic: `${label}｜LINE 群組成員專屬`, permission_overwrites: overwrites(role.id) });
+    step = "建立管理頻道（管理類別下）";
     const managerChannel = await discordApi(env, "POST", `/guilds/${cfg.guildId}/channels`, {
       name: discordChannelName(act, "-管理"), type: 0,
       parent_id: /^\d+$/.test(cfg.managerCategoryId) ? cfg.managerCategoryId : cfg.activityCategoryId,
       topic: `${label} 管理/車長`, permission_overwrites: overwrites(leaderRole.id) });
+    step = "寫入資料表";
     await env.DB.prepare(`INSERT INTO discord_activity_channels
       (activity_id,role_id,leader_role_id,channel_id,manager_channel_id,created_at)
       VALUES (?,?,?,?,?,?) ON CONFLICT(activity_id) DO NOTHING`)
       .bind(act.id, String(role.id), String(leaderRole.id), String(channel.id),
         String(managerChannel.id), nowIso()).run();
     console.log("discord activity ready", act.id, channel.id, managerChannel.id);
-    return await discordActivityRow(env, act.id);
+    return { row: await discordActivityRow(env, act.id), step: "完成", error: "" };
   } catch (e) {
-    console.log("discord ensure activity failed", act.id, String(e && e.message || e));
-    return null;
+    const error = String(e && e.message || e);
+    console.log("discord ensure activity failed", act.id, step, error);
+    return { row: null, step, error, hint: discordErrorHint(e) };
   }
+}
+async function ensureDiscordActivity(env, act) {
+  const r = await ensureDiscordActivityDetailed(env, act);
+  return r.row;
+}
+// 建頻道前健檢：類別是否存在且真的是類別(type 4)、bot 是否有管理頻道/管理身分組。
+async function discordDiagnostics(env) {
+  const cfg = discordConfig(env);
+  const out = { guildName: "", activityCategory: "", managerCategory: "",
+    canManageChannels: null, canManageRoles: null, error: "" };
+  try {
+    const [guild, channels, me] = await Promise.all([
+      discordApi(env, "GET", `/guilds/${cfg.guildId}`),
+      discordApi(env, "GET", `/guilds/${cfg.guildId}/channels`),
+      discordApi(env, "GET", "/users/@me"),
+    ]);
+    out.guildName = s(guild.name);
+    const catText = (id) => {
+      if (!/^\d+$/.test(id)) return "未設定";
+      const c = (channels || []).find((x) => String(x.id) === id);
+      if (!c) return "❌ 伺服器裡找不到這個 ID";
+      return c.type === 4 ? `✅ ${c.name}` : `❌ ${c.name} 不是類別（type ${c.type}），要複製類別的 ID`;
+    };
+    out.activityCategory = catText(cfg.activityCategoryId);
+    out.managerCategory = catText(cfg.managerCategoryId);
+    const [member, roles] = await Promise.all([
+      discordApi(env, "GET", `/guilds/${cfg.guildId}/members/${me.id}`),
+      discordApi(env, "GET", `/guilds/${cfg.guildId}/roles`),
+    ]);
+    let perms = 0n;
+    for (const r of roles || []) {
+      if (String(r.id) === cfg.guildId || (member.roles || []).includes(String(r.id)))
+        perms |= BigInt(r.permissions || "0");
+    }
+    const admin = (perms & 0x8n) !== 0n;
+    out.canManageChannels = admin || (perms & 0x10n) !== 0n;
+    out.canManageRoles = admin || (perms & 0x10000000n) !== 0n;
+  } catch (e) { out.error = String(e && e.message || e); out.hint = discordErrorHint(e); }
+  return out;
 }
 let discordVerifyKeyCache = "";
 async function discordVerifyKey(env) {
@@ -3961,15 +4025,18 @@ export default {
         if (!cfg.ready) throw new ApiError(503, "Discord secrets 未齊（DISCORD_BOT_TOKEN / DISCORD_GUILD_ID / DISCORD_ACTIVITY_CATEGORY_ID）");
         try {
           const cmd = await registerDiscordCommand(env);
+          const diagnostics = await discordDiagnostics(env);
           const { results } = await env.DB.prepare(
             `SELECT a.* FROM activity_group_bindings b JOIN activities a ON a.id=b.activity_id`).all();
           const built = [];
           for (const act of results) {
-            const dc = await ensureDiscordActivity(env, act).catch(() => null);
-            built.push({ activityId: act.id, ok: Boolean(dc),
-              channelId: dc ? dc.channel_id : null, managerChannelId: dc ? dc.manager_channel_id : null });
+            const r = await ensureDiscordActivityDetailed(env, act);
+            built.push({ activityId: act.id, title: s(act.title), ok: Boolean(r.row),
+              step: r.step, error: r.error || "", hint: r.hint || "",
+              channelId: r.row ? r.row.channel_id : null,
+              managerChannelId: r.row ? r.row.manager_channel_id : null });
           }
-          return json({ ok: true, command: cmd.name, built,
+          return json({ ok: true, command: cmd.name, built, diagnostics,
             interactionsUrl: `${url.origin}/api/discord/interactions` });
         } catch (e) { throw new ApiError(502, "Discord 設定失敗：" + String(e && e.message || e).slice(0, 200)); }
       }
