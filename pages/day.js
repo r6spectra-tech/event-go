@@ -556,6 +556,7 @@ window.PAGES["day"] = {
         <div id="pcLinks">${pollLinkFieldsHtml()}</div>
         <label>綁定每日行程地點</label>
         <div id="pcBind">${pollBindingFieldsHtml()}</div>
+        <div id="pcImport" style="margin-top:12px;">${pollImportFieldsHtml()}</div>
         <button type="button" class="btn btn-teal btn-block" id="pcSubmit" style="margin-top:14px;">發起調查</button>
         <button type="button" class="btn btn-ghost btn-block" id="pcCancel" style="margin-top:8px;">取消</button>
         <p class="join-note" id="pcMsg"></p>
@@ -569,6 +570,7 @@ window.PAGES["day"] = {
       titleInput.value = `${stripCategoryTag(preset.placeName)} 想去的人 +1`;
       const getLinks = wirePollLinkFields($("pcLinks"), []);
       const getBinding = wirePollBindingFields($("pcBind"), activity, preset);
+      const getGroups = wirePollImportFields($("pcImport"), null, (t) => { titleInput.value = t; });
       $("pcSubmit").addEventListener("click", async (e) => {
         const title = titleInput.value.trim();
         const msg = $("pcMsg");
@@ -579,7 +581,7 @@ window.PAGES["day"] = {
         msg.textContent = "發起中…";
         try {
           const res = await createPoll(activityId, title, getLinks(),
-            profile && profile.displayName, binding);
+            profile && profile.displayName, binding, getGroups());
           closePollCreateModal();
           goPage("poll", { pollId: res.pollId, activityId });
         } catch (err) {

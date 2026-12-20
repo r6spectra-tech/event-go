@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261220-117";
+const ASSETS_VERSION = "20261220-118";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1038,13 +1038,14 @@ function pollLinks(poll) {
   if (poll && Array.isArray(poll.linkUrls)) return poll.linkUrls.filter(Boolean);
   return poll && poll.linkUrl ? [poll.linkUrl] : [];
 }
-async function createPoll(activityId, title, linkUrls, displayName, binding) {
+async function createPoll(activityId, title, linkUrls, displayName, binding, groups) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/polls`,
-    { method: "POST", auth: true, body: { title, linkUrls, displayName, binding: binding || null } });
+    { method: "POST", auth: true, body: { title, linkUrls, displayName, binding: binding || null, groups: groups || null } });
 }
-async function updatePoll(pollId, title, linkUrls, binding) {
+async function updatePoll(pollId, title, linkUrls, binding, groups) {
   const body = { title, linkUrls };
   if (binding !== undefined) body.binding = binding;
+  if (groups !== undefined) body.groups = groups;
   return cfApi(`/api/polls/${encodeURIComponent(pollId)}`,
     { method: "PATCH", auth: true, body });
 }
@@ -1177,10 +1178,107 @@ function wirePollLinkFields(container, initialLinks) {
 async function fetchPoll(pollId) {
   return cfApi(`/api/polls/${encodeURIComponent(pollId)}`, { auth: true });
 }
-async function joinPoll(pollId, qty, noteNames, displayName) {
+async function joinPoll(pollId, qty, noteNames, displayName, choices) {
   // 群組成員標記由後端以 LINE API 查核綁定群組，前端不送 groupId
   return cfApi(`/api/polls/${encodeURIComponent(pollId)}/join`,
-    { method: "POST", auth: true, body: { qty, noteNames, displayName } });
+    { method: "POST", auth: true, body: { qty, noteNames, displayName, choices: choices || null } });
+}
+// 選項調查 JSON 匯入：給其他 AI 辨識菜單圖片用的描述詞（可複製）＋火鍋範例預填
+const POLL_JSON_PROMPT = [
+  "請辨識這張圖片（菜單／口味表／飲料單），整理成調查選項，只輸出 JSON，不要任何說明文字、不要 markdown code block。",
+  "格式：",
+  '{"title":"調查名稱","groups":[{"name":"分類名稱","options":["選項1","選項2"]}]}',
+  "規則：",
+  "1. title：依圖片內容取一個調查名稱，例如「火鍋口味調查」。",
+  "2. groups：圖片中的每個分類一個 group，例如湯頭、肉片、甜度、冰量；沒有分類時用一個 group，name 寫「口味」或「飲料」。",
+  "3. options：該分類下所有可選項目，照圖片文字原樣，不要自己新增、不要合併；價格、電話、地址、廣告文案不要放進來。",
+  "4. 同一分類選項不要重複；看不清楚的字用最接近的常見寫法。",
+].join("\n");
+const POLL_JSON_EXAMPLE = JSON.stringify({
+  title: "火鍋口味調查",
+  groups: [
+    { name: "火鍋湯頭", options: ["牛奶起司", "昆布高湯", "胡椒雞", "素食"] },
+    { name: "肉片選擇", options: ["牛肉", "豬肉"] },
+    { name: "方案", options: ["火鍋 350（附白飯）", "火鍋 360（附王子麵）", "火鍋＋泡湯 500（白飯或王子麵）"] },
+  ],
+}, null, 2);
+// 解析匯入 JSON（容忍 code block 包裹）；回傳 {title, groups}，格式錯 throw 中文訊息
+function parsePollImportJson(text) {
+  let raw = String(text || "").trim();
+  raw = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  if (!raw) throw new Error("請先貼上 JSON");
+  let data;
+  try { data = JSON.parse(raw); } catch (e) { throw new Error("JSON 格式不正確，請檢查逗號與引號"); }
+  if (!data || typeof data !== "object" || !Array.isArray(data.groups) || !data.groups.length) {
+    throw new Error("JSON 需要 groups 陣列（每個分類含 name 與 options）");
+  }
+  if (data.groups.length > 8) throw new Error("分類最多 8 個");
+  const seen = new Set();
+  const groups = data.groups.map((g) => {
+    const name = String((g && (g.name || g.title)) || "").trim().slice(0, 30);
+    if (!name) throw new Error("每個分類都要有 name");
+    if (seen.has(name)) throw new Error(`分類「${name}」重複`);
+    seen.add(name);
+    const options = [...new Set((Array.isArray(g.options) ? g.options : [])
+      .map((o) => String(o && typeof o === "object" ? (o.name || o.label || o.title || "") : o).trim().slice(0, 50))
+      .filter(Boolean))];
+    if (options.length < 2) throw new Error(`分類「${name}」至少要 2 個選項`);
+    if (options.length > 30) throw new Error(`分類「${name}」選項最多 30 個`);
+    return { name, options };
+  });
+  return { title: String(data.title || "").trim().slice(0, 100), groups };
+}
+// 匯入區欄位組（發起/修改共用）：描述詞複製＋JSON 貼上（預填火鍋範例）＋套用/移除。
+// 只有按「套用 JSON」才生效，不套用就是一般 +1 調查。onApply(title) 讓外層填標題。
+function pollImportFieldsHtml() {
+  return `<details class="poll-import" style="border:1.5px solid var(--line);border-radius:12px;padding:10px 12px;background:#fff;">
+    <summary style="cursor:pointer;font-weight:800;">📥 匯入選項 JSON（口味／飲料調查）</summary>
+    <p class="join-note" style="margin:8px 0;">把菜單圖片交給其他 AI 辨識：複製下面描述詞，連同圖片貼給 AI，把它回的 JSON 貼回來套用。下方已預填火鍋範例，可直接套用試試。</p>
+    <label style="display:block;font-size:.85rem;font-weight:700;margin:0 0 6px;">給其他 AI 的描述詞</label>
+    <textarea class="poll-import-prompt" readonly rows="6" style="width:100%;box-sizing:border-box;padding:10px;border:1.5px solid #ccc;border-radius:10px;font-size:.85rem;background:#fafafa;">${escHtml(POLL_JSON_PROMPT)}</textarea>
+    <button type="button" class="btn btn-ghost poll-import-copy" style="margin-top:8px;">📋 複製描述詞</button>
+    <label style="display:block;font-size:.85rem;font-weight:700;margin:12px 0 6px;">貼上 AI 回的 JSON</label>
+    <textarea class="poll-import-json" rows="9" spellcheck="false" style="width:100%;box-sizing:border-box;padding:10px;border:1.5px solid #ccc;border-radius:10px;font-size:.85rem;font-family:monospace;">${escHtml(POLL_JSON_EXAMPLE)}</textarea>
+    <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-teal poll-import-apply" style="flex:1;">套用 JSON</button>
+      <button type="button" class="btn btn-ghost poll-import-clear" style="display:none;">移除選項</button>
+    </div>
+    <p class="join-note poll-import-msg" style="margin:8px 0 0;"></p>
+    <div class="poll-import-preview"></div>
+  </details>`;
+}
+function wirePollImportFields(container, initialGroups, onApply) {
+  let applied = initialGroups && initialGroups.length ? initialGroups : null;
+  const jsonEl = container.querySelector(".poll-import-json");
+  const msgEl = container.querySelector(".poll-import-msg");
+  const previewEl = container.querySelector(".poll-import-preview");
+  const clearBtn = container.querySelector(".poll-import-clear");
+  if (applied) jsonEl.value = JSON.stringify({ title: "", groups: applied }, null, 2);
+  function paint() {
+    clearBtn.style.display = applied ? "" : "none";
+    previewEl.innerHTML = applied
+      ? applied.map((g) => `<p style="margin:8px 0 0;line-height:1.6;"><b>${escHtml(g.name)}</b>：${g.options.map(escHtml).join("／")}</p>`).join("")
+        + `<p class="join-note" style="margin:6px 0 0;">已套用 ${applied.length} 個分類，參加者每類選一項。</p>`
+      : "";
+  }
+  paint();
+  container.querySelector(".poll-import-copy").addEventListener("click", async (e) => {
+    const promptEl = container.querySelector(".poll-import-prompt");
+    try { await navigator.clipboard.writeText(promptEl.value); e.target.textContent = "✓ 已複製描述詞"; }
+    catch (err) { promptEl.select(); document.execCommand && document.execCommand("copy"); e.target.textContent = "✓ 已複製描述詞"; }
+    setTimeout(() => { e.target.textContent = "📋 複製描述詞"; }, 2000);
+  });
+  container.querySelector(".poll-import-apply").addEventListener("click", () => {
+    try {
+      const parsed = parsePollImportJson(jsonEl.value);
+      applied = parsed.groups;
+      msgEl.textContent = "";
+      paint();
+      if (parsed.title && onApply) onApply(parsed.title);
+    } catch (e) { msgEl.textContent = e.message || String(e); }
+  });
+  clearBtn.addEventListener("click", () => { applied = null; msgEl.textContent = ""; paint(); });
+  return () => applied;
 }
 async function cancelPollEntry(pollId) {
   return cfApi(`/api/polls/${encodeURIComponent(pollId)}/cancel`, { method: "POST", auth: true, body: {} });

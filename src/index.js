@@ -977,6 +977,46 @@ function normalizePollLinks(body) {
   }
   return links;
 }
+// 口味/選項調查：groups=[{name,options[]}] 存 polls.options_json，
+// 參加者選擇存 poll_entries.choices_json（{分類:選項}）；欄位由 import-poll-options SQL 建立
+const POLL_OPTIONS_503 = "選項調查功能尚未啟用（欄位未建立，請先執行 import-poll-options SQL）";
+function pollOptionsSchemaMissing(err) {
+  return /(no such column|has no column named)[^\n]*(options_json|choices_json)/.test(String(err && err.message || err));
+}
+function normalizePollGroups(raw) {
+  if (raw == null) return null;
+  if (!Array.isArray(raw)) throw new ApiError(400, "選項格式不正確：groups 需為陣列");
+  if (!raw.length) return null;
+  if (raw.length > 8) throw new ApiError(400, "選項分類最多 8 個");
+  const seenNames = new Set();
+  return raw.map((g) => {
+    const name = s(g && (g.name || g.title)).trim().slice(0, 30);
+    if (!name) throw new ApiError(400, "每個選項分類都要有名稱（name）");
+    if (seenNames.has(name)) throw new ApiError(400, `選項分類「${name}」重複`);
+    seenNames.add(name);
+    const rawOpts = Array.isArray(g.options) ? g.options : [];
+    const options = [...new Set(rawOpts.map((o) =>
+      s(o && typeof o === "object" ? (o.name || o.label || o.title) : o).trim().slice(0, 50)).filter(Boolean))];
+    if (options.length < 2) throw new ApiError(400, `分類「${name}」至少要 2 個選項`);
+    if (options.length > 30) throw new ApiError(400, `分類「${name}」選項最多 30 個`);
+    return { name, options };
+  });
+}
+function parsePollGroups(raw) {
+  if (!raw) return null;
+  try { return normalizePollGroups(JSON.parse(raw)); } catch { return null; }
+}
+function normalizePollChoices(groups, raw) {
+  if (!groups) return null;
+  const src = raw && typeof raw === "object" ? raw : {};
+  const out = {};
+  for (const g of groups) {
+    const v = s(src[g.name]).trim();
+    if (!g.options.includes(v)) throw new ApiError(400, `請選擇「${g.name}」`);
+    out[g.name] = v;
+  }
+  return out;
+}
 function pollToObj(r, extra = {}) {
   const linkUrls = parsePollLinks(r.link_url);
   return {
@@ -988,6 +1028,7 @@ function pollToObj(r, extra = {}) {
     dayNumber: r.day_number == null ? null : Number(r.day_number),
     placeName: s(r.place_name),
     suggestionId: r.suggestion_id == null ? null : Number(r.suggestion_id),
+    optionGroups: parsePollGroups(r.options_json),
     endedAt: formatTaipei(r.ended_at), endedTotal: r.ended_total == null ? null : Number(r.ended_total),
     bookedAt: formatTaipei(r.booked_at), bookedTotal: r.booked_total == null ? null : Number(r.booked_total),
     ...extra,
@@ -2873,6 +2914,7 @@ export default {
             id: Number(e.id), seq: active ? ++seq : null,
             displayName: s(e.display_name), qty: Number(e.qty) || 1,
             noteNames: s(e.note_names), status: e.status,
+            choices: (() => { try { return e.choices_json ? JSON.parse(e.choices_json) : null; } catch { return null; } })(),
             isMine: e.user_id === user.userId,
             groupCheck: e.group_check || (Number(e.in_group) === 1 ? "member" : null),
             inGroup: (e.group_check || (Number(e.in_group) === 1 ? "member" : null)) === "member",
@@ -2886,9 +2928,16 @@ export default {
           };
         });
         const totals = await pollTotals(env, pollId);
+        const pollGroups = parsePollGroups(poll.options_json);
+        const optionStats = pollGroups ? pollGroups.map((g) => ({
+          name: g.name,
+          options: g.options.map((o) => ({ name: o, count: entryObjs
+            .filter((e) => e.status === "active" && e.choices && e.choices[g.name] === o)
+            .reduce((sum, e) => sum + e.qty, 0) })),
+        })) : null;
         const mine = entryObjs.filter((e) => e.isMine && e.status === "active").pop() || null;
         return json({
-          poll: pollToObj(poll, { ...totals, myQty: mine ? mine.qty : null, isCreator: user.userId === poll.created_by, isManager: await isManagerUser(env, user.userId) }),
+          poll: pollToObj(poll, { ...totals, optionStats, myChoices: mine ? mine.choices : null, myQty: mine ? mine.qty : null, isCreator: user.userId === poll.created_by, isManager: await isManagerUser(env, user.userId) }),
           activity: act ? { id: act.id, title: s(act.title), date: s(act.date_text), cover: s(act.cover_image) } : null,
           entries: entryObjs,
           events: events.map((e) => ({
@@ -2905,6 +2954,7 @@ export default {
         const qty = Number(body.qty);
         if (!Number.isInteger(qty) || qty < 1 || qty > 4) throw new ApiError(400, "人數請選 +1 到 +4");
         const noteNames = qty >= 2 ? s(body.noteNames).trim().slice(0, 100) : "";
+        const choices = normalizePollChoices(parsePollGroups(poll.options_json), body.choices);
         // 真查核：活動綁定群組後打 LINE API 查 userId 是否在群組；
         // 未綁回 null、API 失敗 unknown，都不擋參加
         const groupCheck = await checkActivityGroupMembership(env, poll.activity_id, user.userId)
@@ -2924,16 +2974,33 @@ export default {
           } catch { /* in_group 未建就略過 */ }
         };
         if (existing) {
-          await env.DB.prepare(
-            "UPDATE poll_entries SET qty=?,note_names=?,display_name=?,updated_at=? WHERE id=?"
-          ).bind(qty, noteNames, displayName, nowIso(), existing.id).run();
+          try {
+            await env.DB.prepare(choices
+              ? "UPDATE poll_entries SET qty=?,note_names=?,display_name=?,choices_json=?,updated_at=? WHERE id=?"
+              : "UPDATE poll_entries SET qty=?,note_names=?,display_name=?,updated_at=? WHERE id=?")
+              .bind(...(choices ? [qty, noteNames, displayName, JSON.stringify(choices), nowIso(), existing.id]
+                                 : [qty, noteNames, displayName, nowIso(), existing.id])).run();
+          } catch (err) {
+            if (pollOptionsSchemaMissing(err)) throw new ApiError(503, POLL_OPTIONS_503);
+            throw err;
+          }
           await writeCheck(existing.id);
           return json({ ok: true, updated: true, entryId: Number(existing.id), qty,
             groupCheck, inGroup: groupCheck === "member" });
         }
-        const ins = await env.DB.prepare(
-          "INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,status,created_at,updated_at) VALUES (?,?,?,?,?,'active',?,?)"
-        ).bind(pollId, user.userId, displayName, qty, noteNames, nowIso(), nowIso()).run();
+        let ins;
+        try {
+          ins = choices
+            ? await env.DB.prepare(
+                "INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,choices_json,status,created_at,updated_at) VALUES (?,?,?,?,?,?,'active',?,?)"
+              ).bind(pollId, user.userId, displayName, qty, noteNames, JSON.stringify(choices), nowIso(), nowIso()).run()
+            : await env.DB.prepare(
+                "INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,status,created_at,updated_at) VALUES (?,?,?,?,?,'active',?,?)"
+              ).bind(pollId, user.userId, displayName, qty, noteNames, nowIso(), nowIso()).run();
+        } catch (err) {
+          if (pollOptionsSchemaMissing(err)) throw new ApiError(503, POLL_OPTIONS_503);
+          throw err;
+        }
         await writeCheck(ins.meta.last_row_id);
         return json({ ok: true, updated: false, entryId: Number(ins.meta.last_row_id), qty,
           groupCheck, inGroup: groupCheck === "member" });
@@ -3351,21 +3418,23 @@ export default {
         const linkUrls = normalizePollLinks(body);
         const binding = await normalizePollBinding(env, id, body.binding);
         await assertPollPlaceFree(env, id, binding, 0);
+        const groups = normalizePollGroups(body.groups);
+        const cols = ["activity_id", "title", "link_url", "status", "created_by", "created_by_name", "created_at"];
+        const vals = [id, title, JSON.stringify(linkUrls), "open", user.userId, displayName, nowIso()];
+        if (binding) { cols.push("day_number", "place_name", "suggestion_id");
+          vals.push(binding.dayNumber, binding.placeName, binding.suggestionId); }
+        if (groups) { cols.push("options_json"); vals.push(JSON.stringify(groups)); }
         let ins;
         try {
-          ins = binding
-            ? await pollQuery(() => env.DB.prepare(
-                "INSERT INTO polls (activity_id,title,link_url,status,created_by,created_by_name,created_at,day_number,place_name,suggestion_id) VALUES (?,?,?,'open',?,?,?,?,?,?)"
-              ).bind(id, title, JSON.stringify(linkUrls), user.userId, displayName, nowIso(),
-                binding.dayNumber, binding.placeName, binding.suggestionId).run())
-            : await pollQuery(() => env.DB.prepare(
-                "INSERT INTO polls (activity_id,title,link_url,status,created_by,created_by_name,created_at) VALUES (?,?,?,'open',?,?,?)"
-              ).bind(id, title, JSON.stringify(linkUrls), user.userId, displayName, nowIso()).run());
+          ins = await pollQuery(() => env.DB.prepare(
+            `INSERT INTO polls (${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`
+          ).bind(...vals).run());
         } catch (err) {
+          if (pollOptionsSchemaMissing(err)) throw new ApiError(503, POLL_OPTIONS_503);
           if (pollPlaceSchemaMissing(err)) throw new ApiError(503, POLL_PLACE_503);
           throw err;
         }
-        return json({ ok: true, pollId: Number(ins.meta.last_row_id), binding });
+        return json({ ok: true, pollId: Number(ins.meta.last_row_id), binding, groups });
       }
       if (pollId && method === "PATCH" && seg.length === 3) {
         const poll = await getPollRow(env, pollId);
@@ -3376,29 +3445,38 @@ export default {
         const title = s(body.title).trim().slice(0, 100);
         if (!title) throw new ApiError(400, "請輸入調查標題");
         const linkUrls = normalizePollLinks(body);
-        // body 沒帶 binding = 綁定不動；帶 null = 解除綁定；帶物件 = 改綁
+        const sets = ["title=?", "link_url=?"];
+        const vals = [title, JSON.stringify(linkUrls)];
+        let binding;
         if (Object.prototype.hasOwnProperty.call(body, "binding")) {
-          const binding = await normalizePollBinding(env, poll.activity_id, body.binding);
+          binding = await normalizePollBinding(env, poll.activity_id, body.binding);
           if (poll.status === "open") await assertPollPlaceFree(env, poll.activity_id, binding, pollId);
-          try {
-            await pollQuery(() => env.DB.prepare(
-              "UPDATE polls SET title=?,link_url=?,day_number=?,place_name=?,suggestion_id=? WHERE id=?"
-            ).bind(title, JSON.stringify(linkUrls),
-              binding ? binding.dayNumber : null, binding ? binding.placeName : null,
-              binding ? binding.suggestionId : null, pollId).run());
-          } catch (err) {
-            if (pollPlaceSchemaMissing(err)) {
-              if (binding) throw new ApiError(503, POLL_PLACE_503);
-              // 未跑 SQL 本來就沒有綁定，解除綁定退回原更新即可
-              await pollQuery(() => env.DB.prepare("UPDATE polls SET title=?,link_url=? WHERE id=?")
-                .bind(title, JSON.stringify(linkUrls), pollId).run());
-            } else throw err;
-          }
-          return json({ ok: true, pollId, title, linkUrls, binding });
+          sets.push("day_number=?", "place_name=?", "suggestion_id=?");
+          vals.push(binding ? binding.dayNumber : null, binding ? binding.placeName : null,
+            binding ? binding.suggestionId : null);
         }
-        await pollQuery(() => env.DB.prepare("UPDATE polls SET title=?,link_url=? WHERE id=?")
-          .bind(title, JSON.stringify(linkUrls), pollId).run());
-        return json({ ok: true, pollId, title, linkUrls });
+        let groups;
+        if (Object.prototype.hasOwnProperty.call(body, "groups")) {
+          groups = normalizePollGroups(body.groups);
+          sets.push("options_json=?");
+          vals.push(groups ? JSON.stringify(groups) : null);
+        }
+        try {
+          await pollQuery(() => env.DB.prepare(`UPDATE polls SET ${sets.join(",")} WHERE id=?`)
+            .bind(...vals, pollId).run());
+        } catch (err) {
+          if (pollOptionsSchemaMissing(err)) throw new ApiError(503, POLL_OPTIONS_503);
+          if (pollPlaceSchemaMissing(err)) {
+            if (binding) throw new ApiError(503, POLL_PLACE_503);
+            // 未跑 SQL 本來就沒有綁定，解除綁定退回不含綁定欄位的更新
+            const keep = sets.map((x, i) => [x, vals[i]])
+              .filter(([x]) => !/day_number|place_name|suggestion_id/.test(x));
+            await pollQuery(() => env.DB.prepare(
+              `UPDATE polls SET ${keep.map(([x]) => x).join(",")} WHERE id=?`)
+              .bind(...keep.map(([, v]) => v), pollId).run());
+          } else throw err;
+        }
+        return json({ ok: true, pollId, title, linkUrls, binding, groups });
       }
       if (pollId && method === "PATCH" && seg[3] === "status") {
         const poll = await getPollRow(env, pollId);

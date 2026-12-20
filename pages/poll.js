@@ -54,6 +54,13 @@ window.PAGES["poll"] = {
     ".poll-app-row{display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line)}",
     ".poll-app-row .poll-app-name{flex:1;min-width:0;line-height:1.4}",
     ".poll-app-row button{flex:0 0 auto}",
+    ".poll-opt-group{margin:12px 0}",
+    ".poll-opt-name{font-weight:800;margin:0 0 8px}",
+    ".poll-opt-chips{display:flex;flex-wrap:wrap;gap:8px}",
+    ".poll-opt-chip{border:1.5px solid var(--ink);background:#fff;border-radius:999px;padding:8px 14px;font-weight:700;cursor:pointer;font-size:.95rem}",
+    ".poll-opt-chip.on{background:var(--teal);border-color:var(--teal);color:#fff}",
+    ".poll-opt-chip .cnt{opacity:.75;font-weight:600;margin-left:4px}",
+    ".poll-choices{color:var(--teal);font-size:.85rem;font-weight:700}",
   ].join(""),
   html: `<div class="poll-wrap" id="pollContent"><div class="loading">讀取調查中…</div></div>
 <div class="poll-joinbar" id="pollJoinBar" style="display:none;">
@@ -77,6 +84,7 @@ window.PAGES["poll"] = {
     let profile = null;
     let data = null;
     let selectedQty = 1;
+    let selectedChoices = {};
     let groupBinding = null;  // 後端回的綁定狀態/身分/已記錄群組清單（bot webhook 記錄）
     let leaderApps = null;    // 管理者看的待審車長申請
     let bindHandled = false;
@@ -98,6 +106,8 @@ window.PAGES["poll"] = {
         ? `<span class="poll-seq poll-seq-none">–</span>`
         : `<span class="poll-seq${e.afterEnd ? " poll-seq-after" : ""}">${e.seq}</span>`;
       const note = e.noteNames ? `<span class="poll-note">（${escHtml(e.noteNames)}）</span>` : "";
+      const choices = e.choices && data.poll.optionGroups
+        ? `<div class="poll-choices">${data.poll.optionGroups.map((g) => `${escHtml(g.name)}：${escHtml(e.choices[g.name] || "—")}`).join("・")}</div>` : "";
       const creator = e.isCreator ? `<span class="poll-creator-badge">發起人</span>` : "";
       const inGroup = groupCheckBadgeHtml(e.groupCheck || (e.inGroup ? "member" : null), e.memberSource);
       const rejoin = e.rejoinedFrom
@@ -108,7 +118,7 @@ window.PAGES["poll"] = {
         ? `<button type="button" class="poll-cancel-btn" id="pollCancelBtn">取消</button>` : "";
       return `<div class="poll-row${cancelled ? " poll-row-cancelled" : ""}">
         ${seqHtml}
-        <div class="poll-name">${shortNameHtml(e.displayName || "（未留名）")}${creator}${inGroup}${note} <span class="poll-qty">+${e.qty}</span>${rejoin}</div>
+        <div class="poll-name">${shortNameHtml(e.displayName || "（未留名）")}${creator}${inGroup}${note} <span class="poll-qty">+${e.qty}</span>${choices}${rejoin}</div>
         ${cancelBadge}${cancelBtn}
       </div>`;
     }
@@ -212,6 +222,7 @@ window.PAGES["poll"] = {
           <div id="pollEditLinks">${pollLinkFieldsHtml()}</div>
           <label style="display:block;font-size:.85rem;font-weight:700;margin:12px 0 6px;">綁定每日行程地點</label>
           <div id="pollEditBind">${pollBindingFieldsHtml()}</div>
+          <div id="pollEditImport" style="margin-top:12px;">${pollImportFieldsHtml()}</div>
           <style>#pollEditBind select{box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff}</style>
           <div style="display:flex;gap:10px;margin-top:14px;">
             <button type="button" class="btn btn-teal" id="pollEditSave" style="flex:1;">儲存修改</button>
@@ -222,6 +233,17 @@ window.PAGES["poll"] = {
         ${canManage ? `<div class="poll-status-switch" id="pollStatusSwitch">
           ${[["open", "調查中"], ["ended", "結束調查"], ["booked", "已訂位"]].map(([v, label]) =>
             `<button type="button" data-status="${v}" class="${poll.status === v ? "on" : ""}">${label}</button>`).join("")}
+        </div>` : ""}
+        ${poll.optionGroups && poll.optionGroups.length ? `<div class="poll-list" style="padding:14px;">
+          <p style="font-weight:800;margin:0;">🍲 選項統計（依人數）・點選你的選擇</p>
+          ${poll.optionGroups.map((g) => {
+            const stat = (poll.optionStats || []).find((x) => x.name === g.name);
+            return `<div class="poll-opt-group"><p class="poll-opt-name">${escHtml(g.name)}</p>
+              <div class="poll-opt-chips">${g.options.map((o) => {
+                const c = stat ? (stat.options.find((x) => x.name === o) || {}).count || 0 : 0;
+                return `<button type="button" class="poll-opt-chip${selectedChoices[g.name] === o ? " on" : ""}" data-opt-group="${escHtml(g.name)}" data-opt-value="${escHtml(o)}">${escHtml(o)}<span class="cnt">${c}</span></button>`;
+              }).join("")}</div></div>`;
+          }).join("")}
         </div>` : ""}
         <div class="poll-list">
           ${timeline.length ? timeline.map((t) => t.html).join("") : `<p class="join-note">還沒有人參加，來當第一個 +1 的人！</p>`}
@@ -251,6 +273,11 @@ window.PAGES["poll"] = {
         applyDismissed = true;
         render();
       });
+      document.querySelectorAll("[data-opt-group]").forEach((btn) =>
+        btn.addEventListener("click", () => {
+          selectedChoices[btn.dataset.optGroup] = btn.dataset.optValue;
+          render();
+        }));
       document.querySelectorAll("[data-app-decide]").forEach((btn) =>
         btn.addEventListener("click", () =>
           onDecideLeader(btn.dataset.appUser, btn.dataset.appDecide, btn.dataset.appName)));
@@ -264,6 +291,8 @@ window.PAGES["poll"] = {
         form.style.display = "block";
         document.getElementById("pollEditTitle").value = poll.title;
         const getLinks = wirePollLinkFields(document.getElementById("pollEditLinks"), links);
+        const getGroups = wirePollImportFields(document.getElementById("pollEditImport"),
+          poll.optionGroups || null, (t) => { document.getElementById("pollEditTitle").value = t; });
         const initialBinding = poll.dayNumber
           ? { dayNumber: poll.dayNumber, placeName: poll.placeName || "", suggestionId: poll.suggestionId || null } : null;
         let getBinding = () => initialBinding;
@@ -279,7 +308,7 @@ window.PAGES["poll"] = {
           if (binding && !binding.placeName) { msg.textContent = "請等地點清單載入後選擇要綁定的地點"; return; }
           ev.target.disabled = true;
           try {
-            await updatePoll(pollId, title, getLinks(), binding);
+            await updatePoll(pollId, title, getLinks(), binding, getGroups());
             await reload();
           } catch (e) {
             msg.textContent = "修改失敗：" + (e.message || e);
@@ -300,6 +329,7 @@ window.PAGES["poll"] = {
       const mine = data.entries.filter((e) => e.isMine && e.status === "active").pop();
       if (mine && !paintJoinBar.touched) {
         selectedQty = mine.qty;
+        if (mine.choices) selectedChoices = { ...mine.choices };
         document.getElementById("pollNoteInput").value = mine.noteNames || "";
       }
       document.querySelectorAll("#pollQtyRow .qty").forEach((btn) =>
@@ -436,10 +466,14 @@ window.PAGES["poll"] = {
       const msg = document.getElementById("pollJoinMsg");
       btn.disabled = true;
       msg.textContent = "";
+      const groups = data.poll.optionGroups || [];
+      for (const g of groups) {
+        if (!selectedChoices[g.name]) { msg.textContent = `請先選擇「${g.name}」`; btn.disabled = false; return; }
+      }
       try {
         await joinPoll(pollId, selectedQty,
           document.getElementById("pollNoteInput").value.trim(),
-          profile && profile.displayName);
+          profile && profile.displayName, groups.length ? selectedChoices : null);
         paintJoinBar.touched = false;
         await reload();
       } catch (e) {
