@@ -532,7 +532,12 @@ function discordChannelName(act, suffix) {
   return discordSanitizeChannelName(
     `行程${num ? Number(num) : ""}-${s(act.title) || act.id}${suffix || ""}`, `activity-${act.id}`);
 }
-// 車長身分組/管理頻道命名：「活動11車長群 活動名」
+// 身分組命名：「行程11成員」／「行程11車長」
+function discordRoleName(act, kind) {
+  const num = (s(act.id).match(/(\d+)$/) || [])[1];
+  return `行程${num ? Number(num) : ""}${kind}`.slice(0, 100);
+}
+// 管理頻道命名：「活動11車長群 活動名」
 function discordLeaderLabel(act) {
   const num = (s(act.id).match(/(\d+)$/) || [])[1];
   return `活動${num ? Number(num) : ""}車長群 ${s(act.title) || act.id}`.slice(0, 100);
@@ -575,19 +580,25 @@ async function discordGetChannelRepairingBotAccess(env, channelId) {
     return await discordApi(env, "GET", `/channels/${channelId}`);
   }
 }
-// 既有活動同步車長群改名（身分組＋管理頻道名稱/topic）；已正確則不 PATCH。
+// 既有活動同步改名（成員/車長身分組＋管理頻道名稱/topic）；已正確則不 PATCH。
 // 同步修復活動/管理私人頻道 bot 檢視權（舊頻道建時沒給 bot overwrite）。
 async function syncDiscordLeaderNames(env, cfg, act, row) {
   const last = discordRenameCheckedAt.get(act.id) || 0;
   if (Date.now() - last < 10 * 60 * 1000) return;
   const leaderLabel = discordLeaderLabel(act);
   const leaderChannelName = discordLeaderChannelName(act);
-  if (row.leader_role_id) {
+  if (row.role_id || row.leader_role_id) {
     const roles = await discordApi(env, "GET", `/guilds/${cfg.guildId}/roles`);
-    const role = (roles || []).find((r) => String(r.id) === String(row.leader_role_id));
-    if (role && role.name !== leaderLabel)
-      await discordApi(env, "PATCH", `/guilds/${cfg.guildId}/roles/${row.leader_role_id}`,
-        { name: leaderLabel });
+    for (const [roleId, want] of [
+      [row.role_id, discordRoleName(act, "成員")],
+      [row.leader_role_id, discordRoleName(act, "車長")],
+    ]) {
+      if (!roleId) continue;
+      const role = (roles || []).find((r) => String(r.id) === String(roleId));
+      if (role && role.name !== want)
+        await discordApi(env, "PATCH", `/guilds/${cfg.guildId}/roles/${roleId}`,
+          { name: want });
+    }
   }
   const botId = await discordBotUserId(env).catch(() => "");
   if (row.channel_id) {
@@ -638,10 +649,10 @@ async function ensureDiscordActivityDetailed(env, act) {
     const existing = await env.DB.prepare("SELECT * FROM discord_activity_channels WHERE activity_id=?")
       .bind(act.id).first();
     if (existing) {
-      step = "同步車長群改名";
+      step = "同步身分組改名";
       try {
         await syncDiscordLeaderNames(env, cfg, act, existing);
-        return { row: existing, step: "已建立（車長群名稱已同步）", error: "" };
+        return { row: existing, step: "已建立（身分組名稱已同步）", error: "" };
       } catch (e) {
         const error = String(e && e.message || e);
         console.log("discord leader rename failed", act.id, error);
@@ -652,10 +663,10 @@ async function ensureDiscordActivityDetailed(env, act) {
     const label = `行程${num ? Number(num) : ""} ${s(act.title) || act.id}`.slice(0, 90);
     step = "建立活動身分組";
     const role = await discordApi(env, "POST", `/guilds/${cfg.guildId}/roles`,
-      { name: label, mentionable: false });
+      { name: discordRoleName(act, "成員"), mentionable: false });
     step = "建立車長身分組";
     const leaderRole = await discordApi(env, "POST", `/guilds/${cfg.guildId}/roles`,
-      { name: discordLeaderLabel(act), mentionable: false });
+      { name: discordRoleName(act, "車長"), mentionable: false });
     const botId = await discordBotUserId(env).catch(() => "");
     const overwrites = (roleId) => discordPrivateOverwrites(cfg, roleId, botId);
     step = "建立活動頻道（活動類別下）";
