@@ -526,6 +526,139 @@ function photosFlexBubble(env, r) {
   if (cover) bubble.hero = { type: "image", url: cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" };
   return bubble;
 }
+
+// 通用入口卡：標題/活動/說明/按鈕（指令共用，不寫人數避免過時）
+function entryFlexBubble(env, o) {
+  const sub = o.act ? [s(o.act.area), s(o.act.date_text)].filter(Boolean).join("｜") : "";
+  const bubble = {
+    type: "bubble",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "text", text: o.title, weight: "bold", size: "lg", wrap: true },
+      o.act ? { type: "text", text: (s(o.act.title) || "旅行活動").slice(0, 100), size: "md", weight: "bold", wrap: true } : null,
+      sub ? { type: "text", text: sub.slice(0, 100), size: "sm", color: "#8a8a8a", wrap: true } : null,
+      o.desc ? { type: "text", text: o.desc, size: "sm", wrap: true } : null,
+    ].filter(Boolean) },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: (o.buttons || []).map((b) => ({
+      type: "button", style: b.style || "primary", color: b.color || "#17233D", height: "sm",
+      action: { type: "uri", label: b.label.slice(0, 20), uri: b.uri } })) },
+  };
+  const cover = o.act && flexCoverUrl(o.act.cover_image);
+  if (cover && o.hero !== false) bubble.hero = { type: "image", url: cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" };
+  return bubble;
+}
+function notOpenFlexBubble(title, desc, act, env) {
+  return entryFlexBubble(env, { title, act, desc, hero: false,
+    buttons: act ? [{ label: "查看活動", uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) }] : [] });
+}
+// /行程：今天是活動第幾天（未開始=1，已結束=最後一天）
+function currentDayNumber(act) {
+  const days = Math.max(1, Number(act.days) || 1);
+  const start = s(act.event_date).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return 1;
+  const diff = Math.round((Date.parse(todayTaipei()) - Date.parse(start)) / 86400000) + 1;
+  return Math.min(days, Math.max(1, diff));
+}
+function dayEntryBubble(env, act) {
+  const day = currentDayNumber(act);
+  return entryFlexBubble(env, { title: `🗓️ 第 ${day} 天行程`, act,
+    desc: "查看當日行程、地點與群友建議，也可以提供個人的地點。",
+    buttons: [{ label: "查看當日行程", uri: liffUrl(env, `page=day&id=${encodeURIComponent(act.id)}&day=${day}`) }] });
+}
+function songEntryBubble(env, act) {
+  return entryFlexBubble(env, { title: "🎤 車上點歌", act,
+    desc: "輸入音圓編號就能點歌，進去先選車次。",
+    buttons: [{ label: "我要點歌", uri: liffUrl(env, `page=song&activityId=${encodeURIComponent(act.id)}`) }] });
+}
+function pollEntryBubble(env, poll, actTitle) {
+  return entryFlexBubble(env, { title: "🗳️ " + (s(poll.title) || "調查").slice(0, 60),
+    desc: [actTitle ? `活動：${actTitle}` : "", "點進去 +1、選口味或飲料，名單即時更新。"].filter(Boolean).join("\n"),
+    buttons: [{ label: "參加調查", uri: liffUrl(env,
+      `page=poll&pollId=${encodeURIComponent(poll.id)}&activityId=${encodeURIComponent(poll.activity_id)}`) }] });
+}
+function checkinEntryBubble(env, act, round) {
+  const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+  return entryFlexBubble(env, { title: `🚌 上車報到（第 ${round} 次）`, act,
+    desc: "集合時點進去按報到，車長看得到誰還沒到；來不及可回報晚到。",
+    buttons: [{ label: "立即報到", uri: `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=checkin&round=${round}` }] });
+}
+// /小飛機：備份說明三頁卡（同 backup 頁分享卡文案）
+function backupFlexCarousel(env, act) {
+  const base = liffUrl(env, `page=backup&id=${encodeURIComponent(act.id)}`);
+  const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
+  const viewBtn = { type: "button", style: "primary", color: "#2F7A72", height: "sm",
+    action: { type: "uri", label: "查看小飛機", uri: base + "&action=view" } };
+  const page = (title, lines, footerBtns) => ({ type: "bubble",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      txt(title, { weight: "bold", size: "lg" }),
+      txt(s(act.title) || "活動照片", { size: "sm", color: "#888888" }), ...lines ] },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: footerBtns } });
+  return { type: "carousel", contents: [
+    page("✈️ 照片自動備份到小飛機", [
+      txt("我將請機器人將活動群組內的照片壓縮約 300KB，自動備份到小飛機（Telegram）上。如果你不同意你貼的照片被自動備份，請點下面的「不同意」按鈕。", { size: "md" }),
+      txt("註：未表態視為同意，可隨時變更。", { size: "sm", color: "#888888" }),
+      txt("往右滑看更多 →", { size: "sm", color: "#2F7A72" }),
+    ], [
+      { type: "button", style: "primary", color: "#D8572A", height: "sm",
+        action: { type: "uri", label: "不同意", uri: base + "&action=optout" } },
+      viewBtn,
+    ]),
+    page("📷 也可以自己傳照片", [
+      txt("你也可以自己傳送你覺得可以的照片到小飛機，自己挑、自己傳。", { size: "md" }),
+      txt("自己傳的畫質會更好；機器人自動備份的照片會經過壓縮，畫質不如自己傳的原圖。", { size: "md" }),
+      txt("同意自動備份的人也一樣：重要的照片，歡迎自己再傳一次原圖。", { size: "sm", color: "#888888" }),
+    ], [viewBtn]),
+    page("✈️ 為什麼選擇小飛機？", [
+      txt("・照片不會過期：LINE 群組照片放久了就打不開，小飛機相簿一直都在。", { size: "md" }),
+      txt("・依活動分話題：每個活動一個話題，相簿滿 10 張自動成冊，好翻好找。", { size: "md" }),
+      txt("・下載不壓畫質：自己傳的原圖，存回手機還是原圖。", { size: "md" }),
+      txt("・免費又不限量：不用擔心雲端空間不夠，整團照片都放得下。", { size: "md" }),
+      txt("・影片也能傳：單支最大 2GB，長影片也放得下，不會像 LINE 過期。", { size: "md" }),
+    ], [viewBtn]),
+  ] };
+}
+const COMMAND_LIST = [
+  ["阿清旅遊", "進行中活動列表"],
+  ["/行程", "當日行程與群友建議"],
+  ["/調查", "進行中的調查（口味/飲料）"],
+  ["/點歌", "車上點歌"],
+  ["/報到", "上車報到"],
+  ["/活動相簿", "活動照片牆"],
+  ["/匿名照片", "匿名照片牆（/匿名板同義）"],
+  ["/小飛機", "照片備份說明與查看"],
+  ["/我的活動", "我參加/候補/分享/看過的活動"],
+  ["/指令", "本說明"],
+];
+function commandListBubble(env) {
+  return entryFlexBubble(env, { title: "🤖 可用指令", hero: false,
+    desc: COMMAND_LIST.map(([c, d]) => `${c}：${d}`).join("\n") +
+      "\n\n在活動群組輸入會直接開該活動；一對一輸入會列進行中活動讓你選。",
+    buttons: [{ label: "查看我的活動", uri: liffUrl(env, "page=me") }] });
+}
+async function latestCheckinRound(env, activityId) {
+  try {
+    const r = await env.DB.prepare(
+      "SELECT MAX(round_number) m FROM checkin_rounds WHERE activity_id=?").bind(activityId).first();
+    return r && r.m ? Number(r.m) : null;
+  } catch { return null; }
+}
+async function openPolls(env, activityId) {
+  try {
+    const q = activityId
+      ? env.DB.prepare(`SELECT p.*, a.title AS act_title FROM polls p JOIN activities a ON a.id=p.activity_id
+          WHERE p.status='open' AND p.activity_id=? ORDER BY p.created_at DESC LIMIT 10`).bind(activityId)
+      : env.DB.prepare(`SELECT p.*, a.title AS act_title FROM polls p JOIN activities a ON a.id=p.activity_id
+          WHERE p.status='open' AND (a.event_date IS NULL OR a.event_date='' OR substr(a.event_date,1,10) >= ?)
+          ORDER BY p.created_at DESC LIMIT 10`).bind(todayTaipei());
+    const { results } = await q.all();
+    return results || [];
+  } catch { return []; }
+}
+// 新指令共用回覆：Flex 失敗 fallback 純文字，reply 免費
+async function replyFlexOrText(env, replyToken, altText, contents, fallbackText) {
+  const sent = await replyLine(env, replyToken, [{ type: "flex", altText, contents }]);
+  if (!sent.ok && !sent.skipped) await replyLine(env, replyToken, [{ type: "text", text: fallbackText }]);
+}
+
 // 指令共用：群組已綁定的活動（最近綁定的優先）；未綁/一對一回 null
 async function boundActivityForGroup(env, gid) {
   if (!gid) return null;
@@ -908,6 +1041,80 @@ async function handleLineWebhook(request, env, ctx) {
       // /活動相簿、/匿名照片（/匿名板同義）：綁定群組回該活動入口卡；
       // 一對一/未綁群組回進行中活動輪播（匿名只列已開啟的），點卡進對應頁。
       const cmd = s(ev.message.text).trim();
+
+      // 新指令：/指令 /行程 /調查 /點歌 /我的活動 /小飛機 /報到（可不加斜線）
+      // 綁定群組回該活動；一對一/未綁群組回進行中活動輪播/入口卡。
+      const cmdName = cmd.replace(/^\//, "");
+      if (["指令","說明","行程","調查","點歌","我的活動","小飛機","報到"].includes(cmdName)) {
+        const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
+        if (cmdName === "指令" || cmdName === "說明") {
+          await replyFlexOrText(env, ev.replyToken, "可用指令", commandListBubble(env),
+            "可用指令\n" + COMMAND_LIST.map(([c, d]) => `${c}：${d}`).join("\n"));
+        } else if (cmdName === "我的活動") {
+          await replyFlexOrText(env, ev.replyToken, "我的活動",
+            entryFlexBubble(env, { title: "👤 我的活動", hero: false,
+              desc: "已參加、候補中、分享紀錄與觀看紀錄都在這裡。",
+              buttons: [{ label: "查看我的活動", uri: liffUrl(env, "page=me") }] }),
+            "我的活動\n" + liffUrl(env, "page=me"));
+        } else if (cmdName === "調查") {
+          const polls = await openPolls(env, boundAct && boundAct.id);
+          if (!polls.length) {
+            await replyFlexOrText(env, ev.replyToken, "目前沒有進行中的調查",
+              notOpenFlexBubble("🗳️ 調查", "目前沒有進行中的調查，發起後再輸入「/調查」即可參加。", boundAct, env),
+              "🗳️ 目前沒有進行中的調查。");
+          } else {
+            const bubbles = polls.map((p) => pollEntryBubble(env, p, s(p.act_title)));
+            await replyFlexOrText(env, ev.replyToken, "進行中的調查",
+              bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles },
+              "進行中的調查\n" + polls.map((p) => `${s(p.title)}\n${liffUrl(env, `page=poll&pollId=${p.id}&activityId=${encodeURIComponent(p.activity_id)}`)}`).join("\n"));
+          }
+        } else if (cmdName === "小飛機" && boundAct) {
+          await replyFlexOrText(env, ev.replyToken, "照片自動備份到小飛機",
+            backupFlexCarousel(env, boundAct),
+            "照片自動備份到小飛機\n" + liffUrl(env, `page=backup&id=${encodeURIComponent(boundAct.id)}`));
+        } else {
+          // 行程/點歌/報到/小飛機（一對一）：活動入口輪播
+          const acts = boundAct ? [boundAct] : await ongoingActivities(env, 5);
+          const bubbles = [], lines = [];
+          for (const a of acts) {
+            if (cmdName === "行程") {
+              bubbles.push(dayEntryBubble(env, a));
+              lines.push(`${s(a.title)}\n${liffUrl(env, `page=day&id=${encodeURIComponent(a.id)}&day=${currentDayNumber(a)}`)}`);
+            } else if (cmdName === "點歌") {
+              bubbles.push(songEntryBubble(env, a));
+              lines.push(`${s(a.title)}\n${liffUrl(env, `page=song&activityId=${encodeURIComponent(a.id)}`)}`);
+            } else if (cmdName === "小飛機") {
+              bubbles.push(entryFlexBubble(env, { title: "✈️ 照片備份到小飛機", act: a,
+                desc: "群組照片自動備份到小飛機（Telegram），不同意或查看請點進去。",
+                buttons: [
+                  { label: "不同意", color: "#D8572A", uri: liffUrl(env, `page=backup&id=${encodeURIComponent(a.id)}&action=optout`) },
+                  { label: "查看小飛機", color: "#2F7A72", uri: liffUrl(env, `page=backup&id=${encodeURIComponent(a.id)}&action=view`) },
+                ] }));
+              lines.push(`${s(a.title)}\n${liffUrl(env, `page=backup&id=${encodeURIComponent(a.id)}`)}`);
+            } else if (cmdName === "報到") {
+              const round = await latestCheckinRound(env, a.id);
+              if (round) {
+                bubbles.push(checkinEntryBubble(env, a, round));
+                const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+                lines.push(`${s(a.title)}\nhttps://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(a.id)}&view=checkin&round=${round}`);
+              }
+            }
+          }
+          const label = { "行程": "當日行程", "點歌": "車上點歌", "小飛機": "照片備份到小飛機", "報到": "上車報到" }[cmdName];
+          if (!bubbles.length) {
+            const desc = cmdName === "報到"
+              ? "目前沒有進行中的報到調查，車長建立後再輸入「/報到」即可報到。"
+              : "目前沒有進行中的活動，敬請期待下一團！";
+            await replyFlexOrText(env, ev.replyToken, label,
+              notOpenFlexBubble(label, desc, boundAct, env), desc);
+          } else {
+            await replyFlexOrText(env, ev.replyToken, label,
+              bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles },
+              label + "\n" + lines.join("\n"));
+          }
+        }
+        continue;
+      }
       const isPhotosCmd = ["/活動相簿","活動相簿"].includes(cmd);
       const isAnonCmd = ["/匿名照片","匿名照片","/匿名板","匿名板"].includes(cmd);
       if (isPhotosCmd || isAnonCmd) {
