@@ -25,13 +25,17 @@ window.PAGES["photos"] = {
     ".ph-chip.on{background:#17233D;color:#fff}",
     ".ph-note{background:#fff7e0;color:#17233D;border:1px solid #E7C77A;border-radius:12px;padding:12px;margin:10px 0;font-size:.9rem}",
     /* lightbox 全屏不透明黑底，背景頁完全不透出；內部按鈕改白底深字確保對比 */
-    ".ph-lb{position:fixed;inset:0;width:100%;height:100dvh;background:#111;z-index:999;overflow:auto;color:#fff;padding:14px;box-sizing:border-box;color-scheme:light}",
+    ".ph-lb{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;background:#000;z-index:999;overflow:auto;color:#fff;padding:0;box-sizing:border-box;color-scheme:light}",
+    ".ph-lb-close{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px);left:10px;z-index:3;background:rgba(0,0,0,.55)!important;color:#fff!important;border:1px solid rgba(255,255,255,.65)!important;border-radius:999px;padding:8px 14px}",
+    ".ph-lb-title{position:absolute;top:calc(env(safe-area-inset-top,0px) + 10px);right:10px;z-index:2;max-width:62vw;background:rgba(0,0,0,.55);color:#fff;border-radius:999px;padding:8px 12px;font-size:.85rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}",
+    ".ph-lb-hint{position:absolute;left:0;right:0;bottom:calc(env(safe-area-inset-bottom,0px) + 10px);z-index:2;margin:0;text-align:center;color:#eee;text-shadow:0 1px 4px #000;pointer-events:none}",
+    ".ph-lb-panel{padding:14px;background:#111;color:#fff}",
     ".ph-lb h3{color:#fff}",
     ".ph-lb .btn-ghost{background:#fff;color:#17233D;border-color:#fff}",
     ".ph-lb .ph-chip{background:#fff;color:#17233D;border-color:#fff}",
     /* 圖片獨立縮放：容器鎖 touch-action，雙指/雙擊/拖曳只動圖片，頁面不跟著放大 */
-    ".ph-zoom{overflow:hidden;border-radius:12px;touch-action:none;background:#000}",
-    ".ph-lb img.main{display:block;width:100%;transform-origin:0 0;will-change:transform;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}",
+    ".ph-zoom{position:relative;width:100vw;height:100vh;height:100dvh;overflow:hidden;border-radius:0;touch-action:pan-y;background:#000}",
+    ".ph-lb img.main{position:absolute;left:50%;top:50%;display:block;width:auto;height:auto;max-width:100%;max-height:100%;transform:translate(-50%,-50%);transform-origin:0 0;will-change:transform;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}",
     ".ph-zoom-hint{font-size:.78rem;color:#bbb;text-align:center;margin:6px 0 0}",
     ".ph-row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.ph-row .btn{flex:1}",
     ".ph-comment{background:rgba(255,255,255,.16);color:#fff;border-radius:10px;padding:8px 10px;margin:6px 0;font-size:.9rem}",
@@ -323,19 +327,38 @@ window.PAGES["photos"] = {
        容器 touch-action:none 讓手勢不落到頁面捲動/整頁縮放。 */
     function setupZoom(box, img) {
       let scale = 1, tx = 0, ty = 0;
+      let baseW = 0, baseH = 0, baseX = 0, baseY = 0;
       const pointers = new Map();
       let pinchDist = 0, pinchScale = 1, panX = 0, panY = 0, moved = false;
       let lastTap = 0, lastTapX = 0, lastTapY = 0;
+      /* 全螢幕舞台：圖片先以 contain 撐滿手機寬或高（不裁切、不受網頁容器 padding 限制），
+         之後 pinch/雙擊才在這個全螢幕黑底舞台內自由縮放。 */
+      function fit() {
+        if (!box.isConnected) return;
+        const bw = box.clientWidth, bh = box.clientHeight;
+        if (!bw || !bh || !img.naturalWidth || !img.naturalHeight) return;
+        const s = Math.min(bw / img.naturalWidth, bh / img.naturalHeight);
+        baseW = img.naturalWidth * s; baseH = img.naturalHeight * s;
+        baseX = (bw - baseW) / 2; baseY = (bh - baseH) / 2;
+        img.style.left = "0px"; img.style.top = "0px";
+        img.style.maxWidth = "none"; img.style.maxHeight = "none";
+        img.style.width = baseW + "px"; img.style.height = baseH + "px";
+        if (scale <= 1) { tx = baseX; ty = baseY; }
+        apply();
+      }
       function clamp() {
         scale = Math.min(5, Math.max(1, scale));
-        if (scale <= 1) { scale = 1; tx = 0; ty = 0; return; }
-        const w = img.clientWidth, h = img.clientHeight;
-        tx = Math.min(0, Math.max(w - w * scale, tx));
-        ty = Math.min(0, Math.max(h - h * scale, ty));
+        if (scale <= 1) { scale = 1; tx = baseX; ty = baseY; return; }
+        const bw = box.clientWidth, bh = box.clientHeight;
+        const w = baseW * scale, h = baseH * scale;
+        tx = w <= bw ? (bw - w) / 2 : Math.min(0, Math.max(bw - w, tx));
+        ty = h <= bh ? (bh - h) / 2 : Math.min(0, Math.max(bh - h, ty));
       }
       function apply() {
         clamp();
         img.style.transform = `translate(${tx}px,${ty}px) scale(${scale})`;
+        // 未放大時允許上下滑（photos 往下滑看功能區）；放大後鎖定手勢拖曳圖片
+        box.style.touchAction = scale > 1 ? "none" : "pan-y";
       }
       function zoomAt(cx, cy, next) {
         next = Math.min(5, Math.max(1, next));
@@ -400,6 +423,10 @@ window.PAGES["photos"] = {
       // iOS Safari 的 gesturestart 會觸發整頁縮放，擋下只留圖片縮放
       box.addEventListener("gesturestart", (e) => e.preventDefault());
       box.addEventListener("touchmove", (e) => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
+      img.addEventListener("load", fit);
+      if (img.complete) fit();
+      const view = box.ownerDocument && box.ownerDocument.defaultView;
+      if (view) view.addEventListener("resize", fit);
     }
 
     function openLightbox(p) {
@@ -419,10 +446,11 @@ window.PAGES["photos"] = {
       lb.className = "ph-lb";
       const myComment = data.me ? p.comments.find((c) => c.userId === data.me.userId) : null;
       lb.innerHTML = `
-        <div class="ph-nav"><button class="btn btn-ghost" id="lbClose">✕ 關閉</button>
-        <span>${escHtml(p.placeName || "")}・${escHtml(p.uploaderName || "群友")} 提供</span></div>
         <div class="ph-zoom" id="lbZoom"><img class="main" id="lbImg" src="${p.largeUrl}" alt="" draggable="false"></div>
-        <p class="ph-zoom-hint">雙指縮放・雙擊放大／還原・放大後拖曳移動（只放大圖片，頁面不放大）</p>
+        <button class="btn ph-lb-close" id="lbClose">✕ 關閉</button>
+        <div class="ph-lb-title">${escHtml(p.placeName || "")}・${escHtml(p.uploaderName || "群友")} 提供</div>
+        <p class="ph-zoom-hint ph-lb-hint">雙指自由縮放・雙擊放大／還原・放大後拖曳移動・往下滑看功能</p>
+        <div class="ph-lb-panel">
         <div class="ph-row">
           <button class="btn ${p.myLike ? "btn-primary" : "btn-ghost"}" id="lbLike">♥ ${p.likeCount}</button>
           <button class="btn btn-ghost" id="lbDownload">⬇ 下載</button>
@@ -451,7 +479,7 @@ window.PAGES["photos"] = {
           <button class="btn btn-ghost" id="lbMask">${p.masked ? "解除遮罩" : "上遮罩"}</button>
           <button class="btn btn-ghost" id="lbDelete" style="color:#ff9a8a;">刪除照片</button>` : ""}
           <button class="btn btn-ghost" id="lbReport">檢舉</button>
-        </div>`;
+        </div></div>`;
       root.appendChild(lb);
       setupZoom(lb.querySelector("#lbZoom"), lb.querySelector("#lbImg"));
       window.document.body.style.overflow = "hidden"; // lightbox 開啟時鎖住背景捲動，避免背景頁跟著滑

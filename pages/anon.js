@@ -19,10 +19,13 @@ window.PAGES["anon"] = {
     ".an-row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0;align-items:center}.an-row .btn{flex:1}",
     ".an-comment{background:#f4f1e8;border-radius:10px;padding:8px 10px;margin:6px 0;font-size:.9rem}",
     "select.an-sel,input.an-in,textarea.an-in{padding:9px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff;color:#17233D;color-scheme:light;width:100%;box-sizing:border-box}",
-    ".an-lb{position:fixed;inset:0;width:100%;height:100dvh;background:#111;z-index:999;overflow:auto;color:#fff;padding:14px;box-sizing:border-box}",
+    ".an-lb{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;background:#000;z-index:999;overflow:hidden;color:#fff;padding:0;box-sizing:border-box}",
+    ".an-lb-close{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px);left:10px;z-index:3;background:rgba(0,0,0,.55)!important;color:#fff!important;border:1px solid rgba(255,255,255,.65)!important;border-radius:999px;padding:8px 14px}",
+    ".an-lb-meta{position:absolute;left:0;right:0;bottom:0;z-index:2;padding:34px 14px calc(env(safe-area-inset-bottom,0px) + 12px);background:linear-gradient(transparent,rgba(0,0,0,.78));pointer-events:none;text-align:center}",
+    ".an-lb-meta h3{margin:0 0 4px;color:#fff}.an-lb-meta p{margin:4px 0}",
     /* 圖片獨立縮放（沿用 photos lightbox）：容器鎖 touch-action，雙指/雙擊/拖曳只動圖片，頁面不跟著放大 */
-    ".an-zoom{overflow:hidden;border-radius:12px;touch-action:none;background:#000}",
-    ".an-lb img.main{display:block;width:100%;transform-origin:0 0;will-change:transform;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}",
+    ".an-zoom{position:relative;width:100vw;height:100vh;height:100dvh;overflow:hidden;border-radius:0;touch-action:none;background:#000}",
+    ".an-lb img.main{position:absolute;left:50%;top:50%;display:block;width:auto;height:auto;max-width:100%;max-height:100%;transform:translate(-50%,-50%);transform-origin:0 0;will-change:transform;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}",
     ".an-zoom-hint{font-size:.78rem;color:#bbb;text-align:center;margin:6px 0 0}",
     ".an-lb .btn-ghost{background:#fff;color:#17233D;border-color:#fff}",
     ".an-modal{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:18px}",
@@ -246,19 +249,38 @@ window.PAGES["anon"] = {
        transform 只套在 img 上，容器 touch-action:none 讓手勢不落到頁面捲動/整頁縮放。 */
     function setupZoom(box, img) {
       let scale = 1, tx = 0, ty = 0;
+      let baseW = 0, baseH = 0, baseX = 0, baseY = 0;
       const pointers = new Map();
       let pinchDist = 0, pinchScale = 1, panX = 0, panY = 0, moved = false;
       let lastTap = 0, lastTapX = 0, lastTapY = 0;
+      /* 全螢幕舞台：圖片先以 contain 撐滿手機寬或高（不裁切、不受網頁容器 padding 限制），
+         之後 pinch/雙擊才在這個全螢幕黑底舞台內自由縮放。 */
+      function fit() {
+        if (!box.isConnected) return;
+        const bw = box.clientWidth, bh = box.clientHeight;
+        if (!bw || !bh || !img.naturalWidth || !img.naturalHeight) return;
+        const s = Math.min(bw / img.naturalWidth, bh / img.naturalHeight);
+        baseW = img.naturalWidth * s; baseH = img.naturalHeight * s;
+        baseX = (bw - baseW) / 2; baseY = (bh - baseH) / 2;
+        img.style.left = "0px"; img.style.top = "0px";
+        img.style.maxWidth = "none"; img.style.maxHeight = "none";
+        img.style.width = baseW + "px"; img.style.height = baseH + "px";
+        if (scale <= 1) { tx = baseX; ty = baseY; }
+        apply();
+      }
       function clamp() {
         scale = Math.min(5, Math.max(1, scale));
-        if (scale <= 1) { scale = 1; tx = 0; ty = 0; return; }
-        const w = img.clientWidth, h = img.clientHeight;
-        tx = Math.min(0, Math.max(w - w * scale, tx));
-        ty = Math.min(0, Math.max(h - h * scale, ty));
+        if (scale <= 1) { scale = 1; tx = baseX; ty = baseY; return; }
+        const bw = box.clientWidth, bh = box.clientHeight;
+        const w = baseW * scale, h = baseH * scale;
+        tx = w <= bw ? (bw - w) / 2 : Math.min(0, Math.max(bw - w, tx));
+        ty = h <= bh ? (bh - h) / 2 : Math.min(0, Math.max(bh - h, ty));
       }
       function apply() {
         clamp();
         img.style.transform = `translate(${tx}px,${ty}px) scale(${scale})`;
+        // 未放大時允許上下滑（photos 往下滑看功能區）；放大後鎖定手勢拖曳圖片
+        box.style.touchAction = scale > 1 ? "none" : "pan-y";
       }
       function zoomAt(cx, cy, next) {
         next = Math.min(5, Math.max(1, next));
@@ -323,17 +345,24 @@ window.PAGES["anon"] = {
       // iOS Safari 的 gesturestart 會觸發整頁縮放，擋下只留圖片縮放
       box.addEventListener("gesturestart", (e) => e.preventDefault());
       box.addEventListener("touchmove", (e) => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
+      img.addEventListener("load", fit);
+      if (img.complete) fit();
+      const view = box.ownerDocument && box.ownerDocument.defaultView;
+      if (view) view.addEventListener("resize", fit);
     }
 
     function openLightbox(p) {
       const lb = window.document.createElement("div");
       lb.className = "an-lb";
-      lb.innerHTML = `<div class="an-row"><button class="btn btn-ghost" id="anLbClose">‹ 關閉</button></div>
-        <h3>${escHtml(p.anonName)}</h3>
-        ${p.caption ? `<p>${escHtml(p.caption)}</p>` : ""}
+      lb.innerHTML = `
         <div class="an-zoom" id="anLbZoom"><img class="main" id="anLbImg" src="${escHtml(p.largeUrl || p.thumbUrl || "")}" alt="" draggable="false"></div>
-        <p class="an-zoom-hint">雙指縮放・雙擊放大／還原・放大後拖曳移動（只放大圖片，頁面不放大）</p>
-        <p style="color:#bbb;">❤️ ${p.likeCount}・24 小時後自動清除</p>`;
+        <button class="btn an-lb-close" id="anLbClose">✕ 關閉</button>
+        <div class="an-lb-meta">
+          <h3>${escHtml(p.anonName)}</h3>
+          ${p.caption ? `<p>${escHtml(p.caption)}</p>` : ""}
+          <p style="color:#ddd;">❤️ ${p.likeCount}・24 小時後自動清除</p>
+          <p class="an-zoom-hint">雙指自由縮放・雙擊放大／還原・放大後拖曳移動</p>
+        </div>`;
       root.appendChild(lb);
       setupZoom(lb.querySelector("#anLbZoom"), lb.querySelector("#anLbImg"));
       window.document.body.style.overflow = "hidden"; // lightbox 開啟時鎖住背景捲動
