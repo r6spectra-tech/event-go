@@ -834,14 +834,21 @@ async function ongoingActivities(env, limit) {
 async function replyLine(env, replyToken, messages) {
   if (!env.LINE_CHANNEL_ACCESS_TOKEN || !replyToken) return { ok: false, skipped: true };
   const base = env.LINE_API_BASE_URL || "https://api.line.me"; // 本地測試 mock 用，正式不設
-  const resp = await fetch(`${base}/v2/bot/message/reply`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${lineAccessToken(env)}` },
-    body: JSON.stringify({ replyToken, messages }),
-  });
-  const detail = resp.ok ? "" : (await resp.text().catch(() => "")).slice(0, 300);
-  console.log("line reply", resp.status, detail);
-  return { ok: resp.ok, status: resp.status, detail };
+  try {
+    const resp = await fetch(`${base}/v2/bot/message/reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${lineAccessToken(env)}` },
+      body: JSON.stringify({ replyToken, messages }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const detail = resp.ok ? "" : (await resp.text().catch(() => "")).slice(0, 300);
+    console.log("line reply", resp.status, detail);
+    return { ok: resp.ok, status: resp.status, detail };
+  } catch (e) {
+    // 網路錯誤/逾時不可往外丟，否則 replyFlexOrText 的純文字 fallback 永遠跑不到、指令變無聲
+    console.log("line reply failed", String(e && e.message || e));
+    return { ok: false, status: 0, detail: String(e && e.message || e) };
+  }
 }
 
 
@@ -1180,8 +1187,11 @@ async function handleLineWebhook(request, env, ctx) {
   for (const ev of payload.events || []) {
     try {
       // bot 進群/發言者/成員進出記錄（不記訊息內容）；表未建或失敗不影響指令與 200
-      await logGroupWebhookEvent(env, ev).catch((e) =>
+      const logP = logGroupWebhookEvent(env, ev).catch((e) =>
         console.error("group log failed", String(e && e.message || e)));
+      // 文字指令先回覆再記錄：replyToken 約 1 分鐘失效，記錄的 DB/LINE 查詢不可擋在回覆前面
+      if (ev.type === "message" && ev.message?.type === "text" && ctx && ctx.waitUntil) ctx.waitUntil(logP);
+      else await logP;
       // 綁定群組圖片 → 背景抓圖轉 Telegram，不拖慢 webhook 回應
       if (ev.type === "message" && ev.message?.type === "image") {
         const p = forwardGroupImageToTelegram(env, ev)
@@ -1192,7 +1202,8 @@ async function handleLineWebhook(request, env, ctx) {
       if (ev.type !== "message" || ev.message?.type !== "text") continue;
       // /活動相簿、/匿名照片（/匿名板同義）：綁定群組回該活動入口卡；
       // 一對一/未綁群組回進行中活動輪播（匿名只列已開啟的），點卡進對應頁。
-      const cmd = s(ev.message.text).trim();
+      const cmd = s(ev.message.text).replace(/[\u200B-\u200D\uFEFF]/g, "")
+        .replace(/／/g, "/").replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).trim();
 
       // 新指令：/指令 /行程 /調查 /點歌 /我的活動 /小飛機 /報到（必須加斜線；阿清旅遊除外）
       // /行程 /調查 /點歌限定綁定活動，未綁定回未綁定 Flex；
@@ -1201,19 +1212,28 @@ async function handleLineWebhook(request, env, ctx) {
       // /行程（併入原 /當日行程）：預設今天；/行程2、/行程 2 看第 N 天多頁 Flex。
       const dayCmd = cmd.match(/^\/(?:行程|當日行程)(?:\s*第?\s*(\d{1,2})\s*天?)?$/);
       if (dayCmd) {
-        const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
-        if (!boundAct) {
-          await replyUnboundGroup(env, ev.replyToken, "行程");
-        } else {
-          const totalDays = activityDayCount(boundAct);
-          const day = dayCmd[1] ? Number(dayCmd[1]) : currentDayNumber(boundAct);
-          if (!day || (totalDays > 0 && day > totalDays)) {
-            await replyLine(env, ev.replyToken, [{ type: "text", text: `無第${day}天行程` }]);
+        let boundAct = null;
+        try {
+          boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
+          if (!boundAct) {
+            await replyUnboundGroup(env, ev.replyToken, "行程");
           } else {
-            await replyFlexOrText(env, ev.replyToken, `第 ${day} 天行程`,
-              await buildDayFlexCarousel(env, boundAct, day),
-              `第 ${day} 天行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}&day=${day}`)}`);
+            const totalDays = activityDayCount(boundAct);
+            const day = dayCmd[1] ? Number(dayCmd[1]) : currentDayNumber(boundAct);
+            if (!day || (totalDays > 0 && day > totalDays)) {
+              await replyLine(env, ev.replyToken, [{ type: "text", text: `無第${day}天行程` }]);
+            } else {
+              await replyFlexOrText(env, ev.replyToken, `第 ${day} 天行程`,
+                await buildDayFlexCarousel(env, boundAct, day),
+                `第 ${day} 天行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}&day=${day}`)}`);
+            }
           }
+        } catch (e) {
+          // 任何錯誤都不可無聲：綁定中給行程連結，未綁/未知給未綁定提示文字
+          console.error("day command failed", String(e && e.message || e));
+          await replyLine(env, ev.replyToken, [{ type: "text", text: boundAct
+            ? `行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}`)}`
+            : "⚠️ 此群組尚未綁定，「/行程」指令無法使用。請管理員點「綁定群組」按鈕，將此群組綁定到活動後再試。" }]);
         }
         continue;
       }
