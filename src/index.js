@@ -541,7 +541,42 @@ function discordLeaderChannelName(act) {
   return discordSanitizeChannelName(discordLeaderLabel(act), `activity-${act.id}-leaders`);
 }
 const discordRenameCheckedAt = new Map();
+let discordBotUserIdCache = "";
+async function discordBotUserId(env) {
+  if (discordBotUserIdCache) return discordBotUserIdCache;
+  const me = await discordApi(env, "GET", "/users/@me");
+  discordBotUserIdCache = String(me.id || "");
+  return discordBotUserIdCache;
+}
+// 私人頻道 @everyone 拒絕檢視時，bot 自己的身分組若無 overwrite 檢視權也會被擋
+// （管理頻道權限不繞過檢視；只有系統管理員繞過），GET/PATCH 頻道回 403 Missing Access。
+// 故建頻道與修復既有頻道都給 bot 本人（type 1）檢視＋管理頻道 overwrite。
+const DISCORD_VIEW = 1024, DISCORD_MANAGE_CHANNELS = 16;
+const DISCORD_MEMBER_ALLOW = String(1024 + 2048 + 32768 + 65536);
+const DISCORD_BOT_ALLOW = String(DISCORD_VIEW + DISCORD_MANAGE_CHANNELS + 2048 + 32768 + 65536);
+function discordPrivateOverwrites(cfg, roleId, botId) {
+  const list = [
+    { id: cfg.guildId, type: 0, deny: String(DISCORD_VIEW) },
+    { id: roleId, type: 0, allow: DISCORD_MEMBER_ALLOW },
+  ];
+  if (botId) list.push({ id: botId, type: 1, allow: DISCORD_BOT_ALLOW });
+  return list;
+}
+// 修復既有私人頻道 bot 無檢視權：先補 bot overwrite，再讀頻道。
+async function discordGetChannelRepairingBotAccess(env, channelId) {
+  try {
+    return await discordApi(env, "GET", `/channels/${channelId}`);
+  } catch (e) {
+    if (!e || e.discordStatus !== 403) throw e;
+    const botId = await discordBotUserId(env);
+    // 只補 bot 本人 overwrite，不整包 PATCH overwrites，避免洗掉 @everyone 拒絕檢視而變公開。
+    await discordApi(env, "PUT", `/channels/${channelId}/permissions/${botId}`,
+      { type: 1, allow: DISCORD_BOT_ALLOW, deny: "0" });
+    return await discordApi(env, "GET", `/channels/${channelId}`);
+  }
+}
 // 既有活動同步車長群改名（身分組＋管理頻道名稱/topic）；已正確則不 PATCH。
+// 同步修復活動/管理私人頻道 bot 檢視權（舊頻道建時沒給 bot overwrite）。
 async function syncDiscordLeaderNames(env, cfg, act, row) {
   const last = discordRenameCheckedAt.get(act.id) || 0;
   if (Date.now() - last < 10 * 60 * 1000) return;
@@ -554,11 +589,27 @@ async function syncDiscordLeaderNames(env, cfg, act, row) {
       await discordApi(env, "PATCH", `/guilds/${cfg.guildId}/roles/${row.leader_role_id}`,
         { name: leaderLabel });
   }
+  const botId = await discordBotUserId(env).catch(() => "");
+  if (row.channel_id) {
+    const channel = await discordGetChannelRepairingBotAccess(env, row.channel_id);
+    const hasBot = (channel.permission_overwrites || [])
+      .some((o) => String(o.id) === botId && (BigInt(o.allow || "0") & BigInt(DISCORD_VIEW)) !== 0n);
+    if (botId && !hasBot)
+      await discordApi(env, "PUT", `/channels/${row.channel_id}/permissions/${botId}`,
+        { type: 1, allow: DISCORD_BOT_ALLOW, deny: "0" });
+  }
   if (row.manager_channel_id) {
-    const channel = await discordApi(env, "GET", `/channels/${row.manager_channel_id}`);
+    const channel = await discordGetChannelRepairingBotAccess(env, row.manager_channel_id);
+    const hasBot = (channel.permission_overwrites || [])
+      .some((o) => String(o.id) === botId && (BigInt(o.allow || "0") & BigInt(DISCORD_VIEW)) !== 0n);
     if (channel && (channel.name !== leaderChannelName || s(channel.topic) !== leaderLabel))
       await discordApi(env, "PATCH", `/channels/${row.manager_channel_id}`,
-        { name: leaderChannelName, topic: leaderLabel });
+        { name: leaderChannelName, topic: leaderLabel,
+          ...(botId && !hasBot
+            ? { permission_overwrites: discordPrivateOverwrites(cfg, row.leader_role_id, botId) } : {}) });
+    else if (botId && !hasBot)
+      await discordApi(env, "PUT", `/channels/${row.manager_channel_id}/permissions/${botId}`,
+        { type: 1, allow: DISCORD_BOT_ALLOW, deny: "0" });
   }
   discordRenameCheckedAt.set(act.id, Date.now());
 }
@@ -569,6 +620,7 @@ async function discordActivityRow(env, activityId) {
 function discordErrorHint(e) {
   const st = e && e.discordStatus, msg = String(e && e.message || e || "");
   if (/no such table/i.test(msg)) return "資料表未建立：請先在 D1 Console 執行 import-discord-v1 SQL，再按一次";
+  if (st === 403 && e.discordCode === 50001) return "bot 看不到該私人頻道（Missing Access）：新版會自動補 bot 檢視權再改名；若仍失敗，請在該頻道權限手動加入 bot 並允許檢視頻道，或給 bot 身分組「系統管理員」，再按一次";
   if (st === 403) return "bot 權限不足：伺服器設定→身分組，確認 bot 身分組有「管理頻道＋管理身分組」且拖到最上方；若邀請時沒勾這兩個權限，需用新權限重新邀請 bot";
   if (st === 404) return "找不到伺服器或類別：確認 DISCORD_GUILD_ID／DISCORD_ACTIVITY_CATEGORY_ID／DISCORD_MANAGER_CATEGORY_ID 是正確 ID（類別 ID 要複製「類別」本身，不是頻道）";
   if (st === 400) return "Discord 拒絕參數：多半是類別 ID 指到非類別頻道，或頻道/身分組名稱不合規";
@@ -604,11 +656,8 @@ async function ensureDiscordActivityDetailed(env, act) {
     step = "建立車長身分組";
     const leaderRole = await discordApi(env, "POST", `/guilds/${cfg.guildId}/roles`,
       { name: discordLeaderLabel(act), mentionable: false });
-    const VIEW = "1024", ALLOW = String(1024 + 2048 + 32768 + 65536);
-    const overwrites = (roleId) => [
-      { id: cfg.guildId, type: 0, deny: VIEW },
-      { id: roleId, type: 0, allow: ALLOW },
-    ];
+    const botId = await discordBotUserId(env).catch(() => "");
+    const overwrites = (roleId) => discordPrivateOverwrites(cfg, roleId, botId);
     step = "建立活動頻道（活動類別下）";
     const channel = await discordApi(env, "POST", `/guilds/${cfg.guildId}/channels`, {
       name: discordChannelName(act), type: 0, parent_id: cfg.activityCategoryId,
