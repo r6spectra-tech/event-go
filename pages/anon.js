@@ -444,12 +444,10 @@ window.PAGES["anon"] = {
       try { localStorage.setItem("anonLastCaption", picked); } catch (e) {}
       return picked;
     }
-    function nextWatermarkCorner() {
-      let last = -1; try { const v = localStorage.getItem("anonLastCorner"); if (v !== null) last = Number(v); } catch (e) {}
-      const pool = [0, 1, 2, 3].filter((c) => c !== last);
-      const corner = pool[randInt(pool.length)];
-      try { localStorage.setItem("anonLastCorner", String(corner)); } catch (e) {}
-      return corner;
+    function nextWatermarkCorners() {
+      const pool = [0, 1, 2, 3];
+      for (let i = pool.length - 1; i > 0; i--) { const j = randInt(i + 1); const tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp; }
+      return pool.slice(0, 3);
     }
 
     /* 浮水印：隨機四個角之一，文字「#編號 標題 by 匿名者 YYYY/MM/DD HH:MM」，不印活動名
@@ -471,48 +469,39 @@ window.PAGES["anon"] = {
         return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16);
       });
     }
-    function watermarkText(caption, code) {
-      const t = new Date(Date.now() + 8 * 3600 * 1000); // 台北日期
-      const date = `${t.getUTCFullYear()}/${String(t.getUTCMonth() + 1).padStart(2, "0")}/${String(t.getUTCDate()).padStart(2, "0")}`;
-      const time = `${String(t.getUTCHours()).padStart(2, "0")}:${String(t.getUTCMinutes()).padStart(2, "0")}`;
+    function watermarkParts(caption, code) {
+      const t = new Date(Date.now() + 8 * 3600 * 1000);
+      const date = t.getUTCFullYear() + "/" + String(t.getUTCMonth() + 1).padStart(2, "0") + "/" + String(t.getUTCDate()).padStart(2, "0");
+      const time = String(t.getUTCHours()).padStart(2, "0") + ":" + String(t.getUTCMinutes()).padStart(2, "0");
       const name = (data && data.myName) || "匿名者";
       const title = String(caption || "").trim().replace(/\s+/g, " ");
-      const base = title ? `${title} by ${name} ${date} ${time}` : `by ${name} ${date} ${time}`;
-      return code ? `#${code} ${base}` : base;
+      return ["#" + code, title ? title + " by " + name : "by " + name, date + " " + time];
     }
 
-    function drawWatermark(ctx, w, h, text, corner) {
-      if (!text) return;
-      const fontSize = Math.max(13, Math.min(34, Math.round(Math.min(w, h) * 0.045)));
-      ctx.font = `600 ${fontSize}px sans-serif`;
-      const pad = Math.round(fontSize * 0.55);
-      const margin = Math.round(fontSize * 0.7);
-      const maxTextW = w - margin * 2 - pad * 2;
-      let shown = text;
-      const codeMatch = shown.match(/^(#[A-Z2-9]{6})\s/);
-      const codePrefix = codeMatch ? codeMatch[1] + " " : "";
-      let rest = codePrefix ? shown.slice(codePrefix.length) : shown;
-      const origRest = rest;
-      while (rest.length > 4 && ctx.measureText(codePrefix + rest + "…").width > maxTextW) {
-        rest = rest.slice(0, -1).trimEnd();
-      }
-      shown = codePrefix + rest + (rest === origRest ? "" : "…");
-      const boxW = Math.ceil(ctx.measureText(shown).width) + pad * 2;
-      const boxH = fontSize + pad * 2;
-      const x = corner % 2 === 0 ? margin : w - margin - boxW;      // 0左上 1右上 2左下 3右下
-      const y = corner < 2 ? margin : h - margin - boxH;
-      ctx.fillStyle = "rgba(0,0,0,0.45)";
-      const r = Math.min(10, boxH / 2);
-      ctx.beginPath();
-      ctx.moveTo(x + r, y);
-      ctx.arcTo(x + boxW, y, x + boxW, y + boxH, r);
-      ctx.arcTo(x + boxW, y + boxH, x, y + boxH, r);
-      ctx.arcTo(x, y + boxH, x, y, r);
-      ctx.arcTo(x, y, x + boxW, y, r);
-      ctx.closePath(); ctx.fill();
-      ctx.fillStyle = "rgba(255,255,255,0.95)";
-      ctx.textBaseline = "middle";
-      ctx.fillText(shown, x + pad, y + boxH / 2 + 1);
+    function drawWatermark(ctx, w, h, parts, corners) {
+      const boxH = Math.max(50, Math.min(100, Math.round(Math.min(w, h) * 0.12)));
+      const fontSize = Math.round(boxH * 0.42);
+      ctx.font = "600 " + fontSize + "px sans-serif";
+      const pad = Math.round(boxH * 0.28);
+      const margin = Math.round(boxH * 0.35);
+      parts.forEach(function (text, idx) {
+        const corner = corners[idx];
+        const maxTextW = w - margin * 2 - pad * 2;
+        let shown = text;
+        while (shown.length > 4 && ctx.measureText(shown + "…").width > maxTextW) shown = shown.slice(0, -1).trimEnd();
+        if (shown !== text) shown += "…";
+        const boxW = Math.ceil(ctx.measureText(shown).width) + pad * 2;
+        const x = corner % 2 === 0 ? margin : w - margin - boxW;
+        const y = corner < 2 ? margin : h - margin - boxH;
+        ctx.fillStyle = "rgba(0,0,0,0.45)";
+        const r = Math.min(14, boxH / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + r, y); ctx.arcTo(x + boxW, y, x + boxW, y + boxH, r);
+        ctx.arcTo(x + boxW, y + boxH, x, y + boxH, r); ctx.arcTo(x, y + boxH, x, y, r);
+        ctx.arcTo(x, y, x + boxW, y, r); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = "rgba(255,255,255,0.95)"; ctx.textBaseline = "middle";
+        ctx.fillText(shown, x + pad, y + boxH / 2 + 1);
+      });
     }
 
     async function compress(file, maxSide, quality, watermark) {
@@ -522,7 +511,7 @@ window.PAGES["anon"] = {
       canvas.width = Math.round(bmp.width * scale); canvas.height = Math.round(bmp.height * scale);
       const ctx = canvas.getContext("2d");
       ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-      if (watermark) drawWatermark(ctx, canvas.width, canvas.height, watermark.text, watermark.corner);
+      if (watermark) drawWatermark(ctx, canvas.width, canvas.height, watermark.parts, watermark.corners);
       return new Promise((res) => canvas.toBlob(res, "image/jpeg", quality));
     }
 
@@ -567,7 +556,7 @@ window.PAGES["anon"] = {
             // 角落每張上傳隨機抽一次，縮圖與大圖同角。
             const postId = newPostId();
             const code = anonPostCode(postId);
-            const watermark = { text: watermarkText(caption, code), corner: nextWatermarkCorner() };
+            const watermark = { parts: watermarkParts(caption, code), corners: nextWatermarkCorners() };
             thumb = await compress(file, 400, 0.7, watermark);
             const large = await compress(file, 1600, 0.8, watermark);
             const form = new FormData();
