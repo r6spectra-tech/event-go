@@ -412,12 +412,54 @@ window.PAGES["anon"] = {
       });
     }
 
-    async function compress(file, maxSide, quality) {
+    /* 浮水印：隨機四個角之一，文字「標題 by 匿名者 YYYY/MM/DD」，不印活動名
+       （怕爭議照片扯到活動）。縮圖與大圖用同一個角，壓縮時直接印進 canvas，
+       截圖外流也帶著匿名名。 */
+    function watermarkText(caption) {
+      const t = new Date(Date.now() + 8 * 3600 * 1000); // 台北日期
+      const date = `${t.getUTCFullYear()}/${String(t.getUTCMonth() + 1).padStart(2, "0")}/${String(t.getUTCDate()).padStart(2, "0")}`;
+      const name = (data && data.myName) || "匿名者";
+      const title = String(caption || "").trim().replace(/\s+/g, " ");
+      return title ? `${title} by ${name} ${date}` : `by ${name} ${date}`;
+    }
+
+    function drawWatermark(ctx, w, h, text, corner) {
+      if (!text) return;
+      const fontSize = Math.max(13, Math.min(34, Math.round(Math.min(w, h) * 0.045)));
+      ctx.font = `600 ${fontSize}px sans-serif`;
+      const pad = Math.round(fontSize * 0.55);
+      const margin = Math.round(fontSize * 0.7);
+      const maxTextW = w - margin * 2 - pad * 2;
+      let shown = text;
+      while (shown.length > 4 && ctx.measureText(shown).width > maxTextW) {
+        shown = shown.slice(0, -2).trimEnd() + "…";
+      }
+      const boxW = Math.ceil(ctx.measureText(shown).width) + pad * 2;
+      const boxH = fontSize + pad * 2;
+      const x = corner % 2 === 0 ? margin : w - margin - boxW;      // 0左上 1右上 2左下 3右下
+      const y = corner < 2 ? margin : h - margin - boxH;
+      ctx.fillStyle = "rgba(0,0,0,0.45)";
+      const r = Math.min(10, boxH / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + boxW, y, x + boxW, y + boxH, r);
+      ctx.arcTo(x + boxW, y + boxH, x, y + boxH, r);
+      ctx.arcTo(x, y + boxH, x, y, r);
+      ctx.arcTo(x, y, x + boxW, y, r);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "rgba(255,255,255,0.95)";
+      ctx.textBaseline = "middle";
+      ctx.fillText(shown, x + pad, y + boxH / 2 + 1);
+    }
+
+    async function compress(file, maxSide, quality, watermark) {
       const bmp = await createImageBitmap(file);
       const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
       const canvas = window.document.createElement("canvas");
       canvas.width = Math.round(bmp.width * scale); canvas.height = Math.round(bmp.height * scale);
-      canvas.getContext("2d").drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      if (watermark) drawWatermark(ctx, canvas.width, canvas.height, watermark.text, watermark.corner);
       return new Promise((res) => canvas.toBlob(res, "image/jpeg", quality));
     }
 
@@ -436,7 +478,7 @@ window.PAGES["anon"] = {
           <img src="${previewUrl}" style="width:100%;border-radius:12px;">
           <p style="margin:10px 0 4px;">說明文字（不遮罩，會送 AI 審核，最多 100 字）</p>
           <textarea class="an-in" id="anCaption" maxlength="100" rows="2" placeholder="想說什麼…"></textarea>
-          <p style="font-size:.88rem;">照片全遮罩、24 小時後自動清除。請勿散布色情、暴力、政治、詐騙等不當內容，照片與文字都會送 AI 審核。</p>
+          <p style="font-size:.88rem;">照片全遮罩、24 小時後自動清除，並會印上「標題 by 你的匿名名 日期」浮水印。請勿散布色情、暴力、政治、詐騙等不當內容，照片與文字都會送 AI 審核。</p>
           <label style="display:flex;gap:8px;align-items:flex-start;">
             <input type="checkbox" id="anDecl" style="width:20px;height:20px;">
             <span>我已閱讀並同意以上宣告</span></label>
@@ -451,12 +493,16 @@ window.PAGES["anon"] = {
           okBtn.disabled = true;
           modal.querySelector("#anUpMsg").textContent = "壓縮上傳中，請勿關閉頁面…";
           try {
-            if (!thumb) thumb = await compress(file, 400, 0.7);
-            const large = await compress(file, 1600, 0.8);
+            const caption = modal.querySelector("#anCaption").value.trim();
+            // 浮水印含標題，標題確定後才壓：縮圖不用預覽那張，重新壓並印字；
+            // 角落每張上傳隨機抽一次，縮圖與大圖同角。
+            const watermark = { text: watermarkText(caption), corner: Math.floor(Math.random() * 4) };
+            thumb = await compress(file, 400, 0.7, watermark);
+            const large = await compress(file, 1600, 0.8, watermark);
             const form = new FormData();
             form.append("thumb", thumb, "thumb.jpg");
             form.append("large", large, "large.jpg");
-            form.append("caption", modal.querySelector("#anCaption").value.trim());
+            form.append("caption", caption);
             const id = await getIdToken();
             const res = await fetch(`/api/activities/${encodeURIComponent(activityId)}/anon/upload`, {
               method: "POST",
