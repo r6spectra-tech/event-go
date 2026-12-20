@@ -188,7 +188,34 @@ window.PAGES["detail"] = {
         ev.target.disabled = true; msg.textContent = "產生代碼中…";
         try {
           const r = await fetchDiscordCode(a.id);
-          msg.innerHTML = `一次性代碼（24 小時有效）：<strong style="font-size:1.25rem;letter-spacing:2px;">${escHtml(r.code)}</strong><br>${escHtml(r.instruction)} ${escHtml(r.code)}`;
+          const command = `/加入活動 代碼 ${r.code}`;
+          msg.innerHTML = `一次性代碼（24 小時有效）：<strong style="font-size:1.25rem;letter-spacing:2px;">${escHtml(r.code)}</strong><br>${escHtml(r.instruction)} ${escHtml(r.code)}`
+            + `<button type="button" class="btn btn-teal btn-block" id="discordCopyBtn" style="margin-top:10px;">📋 一鍵複製 ${escHtml(command)}</button>`;
+          const copyBtn = msg.querySelector("#discordCopyBtn");
+          copyBtn.addEventListener("click", async () => {
+            const original = copyBtn.textContent;
+            try {
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(command);
+              } else {
+                const ta = window.document.createElement("textarea");
+                ta.value = command;
+                ta.style.position = "fixed";
+                ta.style.opacity = "0";
+                window.document.body.appendChild(ta);
+                ta.select();
+                const ok = window.document.execCommand && window.document.execCommand("copy");
+                ta.remove();
+                if (!ok) throw new Error("copy failed");
+              }
+              copyBtn.textContent = "已複製 ✓";
+            } catch (e) {
+              prompt("請手動複製：", command);
+              copyBtn.textContent = original;
+              return;
+            }
+            setTimeout(() => { copyBtn.textContent = original; }, 2000);
+          });
         } catch (e) { msg.textContent = e.message || String(e); }
         ev.target.disabled = false;
       });
