@@ -925,10 +925,17 @@ async function handleLineWebhook(request, env, ctx) {
           acts = enabled;
         }
         if (!acts.length) {
-          await replyLine(env, ev.replyToken, [{ type: "text",
-            text: isAnonCmd
-              ? (boundAct ? "本活動匿名照片牆尚未開啟。" : "目前沒有已開啟匿名照片牆的進行中活動。")
-              : "目前沒有進行中的活動，敬請期待下一團！" }]);
+          if (isAnonCmd) {
+            // 未開啟也回 Flex 卡（不純文字）：綁定活動顯示該活動；未綁/一對一顯示目前未開啟
+            const sent = await replyLine(env, ev.replyToken, [
+              { type: "flex", altText: "匿名照片牆目前未開啟",
+                contents: anonNotOpenFlexBubble(env, boundAct) }]);
+            if (!sent.ok && !sent.skipped) await replyLine(env, ev.replyToken,
+              [{ type: "text", text: "🕶️ 匿名照片牆目前未開啟。" }]);
+          } else {
+            await replyLine(env, ev.replyToken, [{ type: "text",
+              text: "目前沒有進行中的活動，敬請期待下一團！" }]);
+          }
         } else {
           const contents = acts.length === 1 ? bubbleOf(env, acts[0])
             : { type: "carousel", contents: acts.map((a) => bubbleOf(env, a)) };
@@ -2456,6 +2463,24 @@ function anonFlexBubble(env,act){
     {type:"button",style:"primary",color:"#17233D",height:"sm",
      action:{type:"uri",label:"進入匿名照片牆",uri:liffUrl(env,`page=anon&id=${encodeURIComponent(act.id)}`)}},
   ]}};
+}
+function anonNotOpenFlexBubble(env,act){
+  const contents=[
+    {type:"text",text:"🕶️ 匿名照片牆",weight:"bold",size:"lg",wrap:true},
+  ];
+  if(act) contents.push({type:"text",text:s(act.title)||"活動",size:"sm",color:"#888888",wrap:true});
+  contents.push(
+    {type:"text",text:"目前未開啟",weight:"bold",size:"xl",color:"#B3261E",wrap:true},
+    {type:"text",text:act
+      ? "本活動匿名照片牆目前未開啟，管理者開啟後再輸入「/匿名照片」即可進入。"
+      : "目前沒有已開啟匿名照片牆的進行中活動，開啟後再輸入「/匿名照片」即可進入。",
+     size:"md",wrap:true});
+  const bubble={type:"bubble",body:{type:"box",layout:"vertical",spacing:"sm",contents}};
+  if(act) bubble.footer={type:"box",layout:"vertical",contents:[
+    {type:"button",style:"primary",color:"#17233D",height:"sm",
+     action:{type:"uri",label:"查看活動",uri:liffUrl(env,`page=detail&id=${encodeURIComponent(act.id)}`)}},
+  ]};
+  return bubble;
 }
 
 // ---------- 路由 ----------
