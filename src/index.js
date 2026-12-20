@@ -2205,6 +2205,74 @@ async function ensureAnonName(env, activityId, userId, theme){
     .bind(activityId,userId,dayKey).first();
   return row?row.anon_name:name;
 }
+// 隨機標題句池（後端分配）：同活動同一天所有人不重覆。
+// 每主題前段×後段組合產生 64 句（10 主題共 640 句），分配時查當日已用
+// （已發貼文標題＋預留紀錄）排除；句池用完自動加尾號，保證不重覆。
+const ANON_CAPTION_PARTS = {
+  animal: [["今天的我","悄悄探頭的我","躲在角落的我","毛茸茸的我","好奇心滿滿的我","悠閒散步的我","豎起耳朵的我","搖著尾巴的我"],
+           ["像隻好奇的小動物","正在觀察大家","心情好得想轉圈","找到一個舒服的角落","想跟大家打招呼","把快樂藏在尾巴裡","聽見了有趣的聲音","準備好出發探險了"]],
+  fruit: [["甜甜的今天","酸酸甜甜的今天","清爽的今天","多汁的今天","香香的今天","冰涼的今天","新鮮的今天","繽紛的今天"],
+          ["來顆水果剛剛好","心情像果汁一樣滿","值得慢慢品嚐","把回憶裝進果籃裡","陽光曬得剛剛好","一口咬下全是快樂","適合分享給大家","甜到心裡去了"]],
+  weather: [["今天的天空","微風吹過的午後","抬頭看見的雲","陽光正好的時刻","晚霞染紅的天邊","晨霧散去的清晨","海風拂面的瞬間","星空下的夜晚"],
+            ["好像藏著一個故事","讓人忍不住停下腳步","溫柔得不像話","把心情都照亮了","適合許一個小願望","慢慢散步剛剛好","把煩惱都吹散了","值得被好好記住"]],
+  plant: [["慢慢長大的我","向著陽光的我","葉子輕搖的午後","花開的季節裡","綠意盎然的今天","靜靜綻放的時刻","微風裡的花香","扎根大地的我"],
+          ["也是一種浪漫","心情跟著靜下來","記得要微笑","把春天帶在身上","充滿了生命力","適合深呼吸","悄悄變得更好了","等一場溫柔的雨"]],
+  food: [["看到好吃的我","香氣四溢的時刻","肚子餓的時候","這一口的幸福","熱騰騰的美味","甜點上桌的瞬間","排隊也值得的味道","宵夜時間的我"],
+         ["忍不住想分享","快樂就是這麼簡單","值得被記住","讓人眼睛發亮","幸福感直接拉滿","什麼都變好吃了","先吃再說","是今天最棒的決定"]],
+  space: [["星星不說話的夜晚","今晚的月亮","銀河邊的我","流星劃過的瞬間","宇宙裡的小星球","抬頭看星星的我","月光下的影子","星座連成的圖案"],
+          ["但我有話想說","特別圓也特別亮","把心事寄給遠方","記得許個願","正在閃閃發光","找到了自己的方向","安靜又溫柔","好像在說一個秘密"]],
+  japan: [["櫻花落下的速度","來杯抹茶的午後","溫泉熱氣裡的我","花火綻放的瞬間","招財貓揮手的今天","京都小巷的轉角","浴衣配上夏日祭典","糰子配茶的時光"],
+          ["剛剛好","慢慢過今天","療癒人心","美得讓人屏息","會有好運降臨","藏著小驚喜","是夏天的味道","幸福感滿滿"]],
+  america: [["公路旅行上的我","自由的風吹過","勇敢出發的今天","大峽谷的風景前","陽光海灘的午後","黃石公園的清晨","加州陽光下的我","牛仔帽戴上的瞬間"],
+            ["心在路上","吹向遠方","不留遺憾","一生難忘","好心情藏不住","空氣都是自由的","笑得特別燦爛","故事才正要開始"]],
+  cultivation: [["道友請留步","今日修煉的我","劍光一閃的瞬間","閉關多日的我","此地靈氣充沛","天道酬勤的路上","御劍飛行的夢裡","丹爐旁的我"],
+                ["此地風景獨好","略有小成","心境一片清明","今日正式出關","適合靜心打坐","慢慢來比較快","逍遙又自在","火候剛剛好"]],
+  anime: [["今天也要守護笑容的我","冒險即將開始","魔法少女的日常","夥伴們集合的時刻","這一幕的我","變身前的倒數","公會大廳的角落","治癒師上線的今天"],
+          ["準備好了嗎","像動畫一樣美好","出發吧","充滿了力量","是主角的待遇","心跳加速中","任務接取完成","大家都要好好的"]],
+};
+function anonCaptionPool(theme){
+  const parts=ANON_CAPTION_PARTS[theme]||ANON_CAPTION_PARTS.animal;
+  const pool=[];
+  for(const a of parts[0]) for(const b of parts[1]) pool.push(a+"，"+b);
+  return pool;
+}
+async function allocateAnonCaption(env,activityId,userId,theme){
+  const dayKey=todayTaipei();
+  const dayStart=new Date(Date.parse(dayKey+"T00:00:00+08:00")).toISOString();
+  const used=new Set();
+  try{
+    const rows=(await env.DB.prepare(
+      "SELECT caption FROM anon_posts WHERE activity_id=? AND created_at>=?").bind(activityId,dayStart).all()).results;
+    for(const r of rows) if(r.caption) used.add(String(r.caption).trim());
+  }catch(e){}
+  let reserveReady=true;
+  try{
+    await env.DB.prepare("DELETE FROM anon_caption_reservations WHERE day_key<?").bind(dayKey).run();
+    const rows=(await env.DB.prepare(
+      "SELECT caption FROM anon_caption_reservations WHERE activity_id=? AND day_key=?").bind(activityId,dayKey).all()).results;
+    for(const r of rows) used.add(String(r.caption).trim());
+  }catch(e){ reserveReady=false; } // 表未建：退回只查已發貼文（跑 import-anon-caption SQL 後含預留）
+  const pool=anonCaptionPool(theme);
+  // crypto 洗牌，避免所有人同一天都先拿到句池前段
+  for(let i=pool.length-1;i>0;i--){
+    const a=new Uint32Array(1); crypto.getRandomValues(a);
+    const j=a[0]%(i+1); const tmp=pool[i]; pool[i]=pool[j]; pool[j]=tmp;
+  }
+  for(let round=0;round<100;round++){
+    for(const base of pool){
+      const caption=round===0?base:base+"・"+(round+1); // 句池用完加尾號，仍保證不重覆
+      if(used.has(caption)) continue;
+      if(!reserveReady) return caption;
+      try{
+        await env.DB.prepare(
+          "INSERT INTO anon_caption_reservations (activity_id,day_key,caption,user_id,created_at) VALUES (?,?,?,?,?)")
+          .bind(activityId,dayKey,caption,userId,nowIso()).run();
+        return caption;
+      }catch(e){ used.add(caption); } // 同時有人預留同一句，換下一句
+    }
+  }
+  throw new ApiError(409,"今日隨機標題已用完，請自己輸入標題");
+}
 async function anonAgeVerified(env, activityId, userId){
   try{ return Boolean(await env.DB.prepare(
     "SELECT 1 AS x FROM age_confirmations WHERE user_id=? AND activity_id=?").bind(userId,activityId).first()); }
@@ -3525,6 +3593,13 @@ export default {
             isManager: isMgr, ageVerified, activityTitle: s(act.title),
             myName: settings.enabled ? await ensureAnonName(env, id, user.userId, settings.theme) : null,
             posts });
+        }
+        if (method === "POST" && seg[4] === "random-caption") {
+          if (!settings.enabled) throw new ApiError(403, "本活動匿名照片牆尚未開啟");
+          if (!(await canAccessAnon(env, id, user)))
+            throw new ApiError(403, "僅本活動成員可使用匿名照片牆");
+          const caption = await allocateAnonCaption(env, id, user.userId, settings.theme);
+          return json({ ok: true, caption });
         }
         if (method === "POST" && seg[4] === "age-verify") {
           if (!settings.enabled && !isMgr) throw new ApiError(403, "本活動匿名照片牆尚未開啟");
