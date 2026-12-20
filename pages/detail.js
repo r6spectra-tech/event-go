@@ -151,6 +151,12 @@ window.PAGES["detail"] = {
         <div id="pollSection"></div>
 
         <div id="photoSection"></div>
+        <div class="footer-card" style="margin-top:14px;">
+          <strong>Discord 活動頻道</strong>
+          <p class="join-note" style="margin:6px 0;">群組成員取得一次性代碼後，加入 Discord 伺服器輸入 /加入活動 代碼，即開放本活動頻道（車長另開管理頻道）。</p>
+          <button type="button" class="btn btn-ghost btn-block" id="discordCodeBtn">取得 Discord 一次性代碼</button>
+          <div id="discordCodeMsg" style="font-size:.92rem;margin-top:8px;line-height:1.7;"></div>
+        </div>
 
         <div class="footer-card">
           <div class="organizer-row">
@@ -177,6 +183,15 @@ window.PAGES["detail"] = {
       document.querySelectorAll("[data-open-day]").forEach(btn =>
         btn.addEventListener("click", ()=> goPage("day", { id: a.id, day: btn.dataset.openDay })));
       document.getElementById("openRsvpBtn").addEventListener("click", ()=> openRsvpModal(a));
+      document.getElementById("discordCodeBtn").addEventListener("click", async (ev) => {
+        const msg = document.getElementById("discordCodeMsg");
+        ev.target.disabled = true; msg.textContent = "產生代碼中…";
+        try {
+          const r = await fetchDiscordCode(a.id);
+          msg.innerHTML = `一次性代碼（24 小時有效）：<strong style="font-size:1.25rem;letter-spacing:2px;">${escHtml(r.code)}</strong><br>${escHtml(r.instruction)} ${escHtml(r.code)}`;
+        } catch (e) { msg.textContent = e.message || String(e); }
+        ev.target.disabled = false;
+      });
       loadPolls(a);
       loadPhotos(a);
     }
@@ -238,6 +253,7 @@ window.PAGES["detail"] = {
             <span class="poll-title">🗳️ ${escHtml(poll.title)}</span>
             <span class="poll-badge poll-badge-${poll.status}">${pollStatusLabel(poll.status)}</span>
           </div>
+          ${poll.optionGroups && poll.optionGroups.length ? `<p class="poll-meta">🍲 ${poll.optionGroups.map(g => escHtml(g.name)).join("／")}（每類選一項）</p>` : ""}
           <p class="poll-meta">${pollPlaceLabel(poll) ? `📍 ${escHtml(pollPlaceLabel(poll))}・` : ""}共 ${poll.total} 人（${poll.groups} 組）${poll.myQty ? `・我已 +${poll.myQty}` : ""}${poll.createdByName ? `・發起人：${escHtml(poll.createdByName)}` : ""}</p>
           ${linkChips ? `<div class="chip-row">${linkChips}</div>` : ""}
           <div class="poll-actions">
@@ -278,6 +294,7 @@ window.PAGES["detail"] = {
             <div id="pollLinkFields">${pollLinkFieldsHtml()}</div>
             <label>綁定每日行程地點（選填）</label>
             <div id="pollBindFields">${pollBindingFieldsHtml()}</div>
+            <div id="pollImportFields" style="margin-top:12px;">${pollImportFieldsHtml()}</div>
             <button type="button" class="btn btn-teal btn-block" id="pollCreateSubmit" style="margin-top:14px;">發起調查</button>
             <p class="join-note" id="pollCreateMsg"></p>
           </div>
@@ -296,6 +313,8 @@ window.PAGES["detail"] = {
       titleInput.value = ""; msgEl.textContent = "";
       const getLinks = wirePollLinkFields(document.getElementById("pollLinkFields"), []);
       const getBinding = wirePollBindingFields(document.getElementById("pollBindFields"), a, null);
+      const getGroups = wirePollImportFields(document.getElementById("pollImportFields"), null,
+        (t) => { titleInput.value = t; });
       modal.style.display = "flex";
       submitBtn.onclick = async ()=>{
         const title = titleInput.value.trim();
@@ -305,7 +324,7 @@ window.PAGES["detail"] = {
         submitBtn.disabled = true;
         submitBtn.textContent = "發起中…";
         try{
-          const res = await createPoll(a.id, title, getLinks(), profile && profile.displayName, binding);
+          const res = await createPoll(a.id, title, getLinks(), profile && profile.displayName, binding, getGroups());
           modal.style.display = "none";
           goPage("poll", { pollId: res.pollId, activityId: a.id });
         }catch(e){

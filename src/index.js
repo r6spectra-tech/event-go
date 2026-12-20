@@ -490,6 +490,150 @@ function notifyTelegram(ctx, env, text, buttonText, buttonUrl) {
 }
 const SUGGESTION_CATEGORY_LABEL = { place: "📍 地點", spot: "🌿 景點", food: "🍽️ 餐廳/小吃", stay: "🏨 住宿" };
 
+
+// ---------- Discord 活動頻道（綁 LINE 群組自動建頻道/身分組，一次性代碼綁 LINE/DC）----------
+// env secrets：DISCORD_BOT_TOKEN、DISCORD_GUILD_ID、DISCORD_ACTIVITY_CATEGORY_ID、
+// DISCORD_MANAGER_CATEGORY_ID（後者可缺，缺則管理頻道建在活動類別）。
+// bot 需管理頻道/管理身分組，且 bot 身分組須拖到活動身分組上方，否則發不了身分組。
+// 表未建（import-discord-v1 SQL 未跑）或 secrets 未齊：靜默略過，不擋綁定主流程。
+const DISCORD_503 = "Discord 功能尚未啟用（資料表未建立，請先執行 import-discord-v1 SQL，並確認 Cloudflare secrets）";
+function discordConfig(env) {
+  const cfg = { token: s(env.DISCORD_BOT_TOKEN).trim(), guildId: s(env.DISCORD_GUILD_ID).trim(),
+    activityCategoryId: s(env.DISCORD_ACTIVITY_CATEGORY_ID).trim(),
+    managerCategoryId: s(env.DISCORD_MANAGER_CATEGORY_ID).trim() };
+  cfg.ready = Boolean(cfg.token && /^\d+$/.test(cfg.guildId) && /^\d+$/.test(cfg.activityCategoryId));
+  return cfg;
+}
+function discordApiBase(env) { return env.DISCORD_API_BASE_URL || "https://discord.com/api/v10"; }
+async function discordApi(env, method, path, body) {
+  const cfg = discordConfig(env);
+  const resp = await fetch(`${discordApiBase(env)}${path}`, { method,
+    headers: { authorization: `Bot ${cfg.token}`, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000) });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(`Discord API ${resp.status} ${s(data.message || "").slice(0,120)}`);
+  return data;
+}
+function discordChannelName(act, suffix) {
+  const num = (s(act.id).match(/(\d+)$/) || [])[1];
+  const base = `行程${num ? Number(num) : ""}-${s(act.title) || act.id}${suffix || ""}`
+    .toLowerCase().replace(/[\s_]+/g, "-").replace(/[^\p{L}\p{N}-]/gu, "").replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  return (base || `activity-${act.id}`).slice(0, 90);
+}
+async function discordActivityRow(env, activityId) {
+  try { return await env.DB.prepare("SELECT * FROM discord_activity_channels WHERE activity_id=?")
+    .bind(activityId).first(); } catch { return null; }
+}
+async function ensureDiscordActivity(env, act) {
+  const cfg = discordConfig(env);
+  if (!cfg.ready || !act || !act.id) return null;
+  const existing = await discordActivityRow(env, act.id);
+  if (existing) return existing;
+  try {
+    const num = (s(act.id).match(/(\d+)$/) || [])[1];
+    const label = `行程${num ? Number(num) : ""} ${s(act.title) || act.id}`.slice(0, 90);
+    const role = await discordApi(env, "POST", `/guilds/${cfg.guildId}/roles`,
+      { name: label, mentionable: false });
+    const leaderRole = await discordApi(env, "POST", `/guilds/${cfg.guildId}/roles`,
+      { name: `${label} 車長`.slice(0, 100), mentionable: false });
+    const VIEW = "1024", ALLOW = String(1024 + 2048 + 32768 + 65536);
+    const overwrites = (roleId) => [
+      { id: cfg.guildId, type: 0, deny: VIEW },
+      { id: roleId, type: 0, allow: ALLOW },
+    ];
+    const channel = await discordApi(env, "POST", `/guilds/${cfg.guildId}/channels`, {
+      name: discordChannelName(act), type: 0, parent_id: cfg.activityCategoryId,
+      topic: `${label}｜LINE 群組成員專屬`, permission_overwrites: overwrites(role.id) });
+    const managerChannel = await discordApi(env, "POST", `/guilds/${cfg.guildId}/channels`, {
+      name: discordChannelName(act, "-管理"), type: 0,
+      parent_id: /^\d+$/.test(cfg.managerCategoryId) ? cfg.managerCategoryId : cfg.activityCategoryId,
+      topic: `${label} 管理/車長`, permission_overwrites: overwrites(leaderRole.id) });
+    await env.DB.prepare(`INSERT INTO discord_activity_channels
+      (activity_id,role_id,leader_role_id,channel_id,manager_channel_id,created_at)
+      VALUES (?,?,?,?,?,?) ON CONFLICT(activity_id) DO NOTHING`)
+      .bind(act.id, String(role.id), String(leaderRole.id), String(channel.id),
+        String(managerChannel.id), nowIso()).run();
+    console.log("discord activity ready", act.id, channel.id, managerChannel.id);
+    return await discordActivityRow(env, act.id);
+  } catch (e) {
+    console.log("discord ensure activity failed", act.id, String(e && e.message || e));
+    return null;
+  }
+}
+let discordVerifyKeyCache = "";
+async function discordVerifyKey(env) {
+  if (s(env.DISCORD_PUBLIC_KEY).trim()) return s(env.DISCORD_PUBLIC_KEY).trim();
+  if (discordVerifyKeyCache) return discordVerifyKeyCache;
+  const app = await discordApi(env, "GET", "/oauth2/applications/@me");
+  discordVerifyKeyCache = s(app.verify_key);
+  return discordVerifyKeyCache;
+}
+function hexBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+async function handleDiscordInteractions(request, env) {
+  const cfg = discordConfig(env);
+  if (!cfg.token) return json({ error: "not configured" }, 503);
+  const sig = request.headers.get("x-signature-ed25519") || "";
+  const ts = request.headers.get("x-signature-timestamp") || "";
+  const raw = await request.text();
+  try {
+    const key = await crypto.subtle.importKey("raw", hexBytes(await discordVerifyKey(env)),
+      { name: "Ed25519" }, false, ["verify"]);
+    const ok = await crypto.subtle.verify("Ed25519", key, hexBytes(sig),
+      new TextEncoder().encode(ts + raw));
+    if (!ok) return json({ error: "bad signature" }, 401);
+  } catch (e) { return json({ error: "verify failed" }, 401); }
+  const body = JSON.parse(raw || "{}");
+  if (body.type === 1) return json({ type: 1 });
+  const reply = (content) => json({ type: 4, data: { content, flags: 64 } });
+  if (body.type !== 2 || s(body.data && body.data.name) !== "加入活動") return reply("未知指令。");
+  const opt = ((body.data.options || []).find((o) => o.name === "代碼") || {}).value;
+  const code = s(opt).trim().toUpperCase();
+  const dcUser = (body.member && body.member.user) || body.user || {};
+  if (!code || !dcUser.id) return reply("請輸入一次性代碼（在 LINE 活動頁取得）。");
+  try {
+    const row = await env.DB.prepare(
+      "SELECT * FROM discord_bind_codes WHERE code=? AND used_at IS NULL AND expires_at>?")
+      .bind(code, nowIso()).first();
+    if (!row) return reply("代碼無效、已使用或已過期，請回 LINE 活動頁重新取得。");
+    const act = await getActivityRow(env, row.activity_id);
+    const dc = act && await ensureDiscordActivity(env, act);
+    if (!dc) return reply("活動頻道尚未建立，請聯繫管理者。");
+    const roles = await groupRoles(env, row.activity_id, row.line_user_id);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE discord_bind_codes SET used_at=?,discord_user_id=? WHERE code=?")
+        .bind(nowIso(), String(dcUser.id), code),
+      env.DB.prepare(`INSERT INTO discord_bindings (line_user_id,discord_user_id,discord_name,bound_at)
+        VALUES (?,?,?,?) ON CONFLICT(line_user_id) DO UPDATE SET
+        discord_user_id=excluded.discord_user_id,discord_name=excluded.discord_name,bound_at=excluded.bound_at`)
+        .bind(row.line_user_id, String(dcUser.id), s(dcUser.username), nowIso()),
+    ]);
+    await discordApi(env, "PUT",
+      `/guilds/${cfg.guildId}/members/${dcUser.id}/roles/${dc.role_id}`);
+    let extra = "";
+    if (roles.canManage) {
+      await discordApi(env, "PUT",
+        `/guilds/${cfg.guildId}/members/${dcUser.id}/roles/${dc.leader_role_id}`);
+      extra = "，並已取得車長身分組（管理頻道可見）";
+    }
+    return reply(`🌈 綁定成功${row.display_name ? "（" + row.display_name + "）" : ""}，活動頻道已開放${extra}。`);
+  } catch (e) {
+    console.log("discord join failed", String(e && e.message || e));
+    return reply("綁定失敗，請聯繫管理者（bot 身分組需在活動身分組上方）。");
+  }
+}
+async function registerDiscordCommand(env) {
+  const app = await discordApi(env, "GET", "/oauth2/applications/@me");
+  const cfg = discordConfig(env);
+  return discordApi(env, "POST", `/applications/${app.id}/guilds/${cfg.guildId}/commands`, {
+    name: "加入活動", description: "輸入 LINE 活動頁的一次性代碼，綁定並開放活動頻道",
+    options: [{ name: "代碼", description: "一次性代碼", type: 3, required: true }] });
+}
+
 // ---------- LINE webhook：文字指令「阿清旅遊」 ----------
 // 使用者在官方帳號聊天室輸入「阿清旅遊」→ reply 進行中活動 Flex 輪播（最多 5 個，
 // 分享給好友上限 5）。需在 Cloudflare runtime secrets 設 LINE_CHANNEL_SECRET，
@@ -3014,6 +3158,9 @@ export default {
       if (path === "/api/line/webhook" && method === "POST") {
         return handleLineWebhook(request, env, ctx);
       }
+      if (path === "/api/discord/interactions" && method === "POST") {
+        return handleDiscordInteractions(request, env);
+      }
       if (path === "/api/telegram/webhook" && method === "POST") {
         return handleTelegramWebhook(request, env);
       }
@@ -3648,8 +3795,10 @@ export default {
         if (!known) throw new ApiError(400, "這個群組還沒有記錄，請先把官方帳號拉進群組並在群組發一則訊息");
         if (bound && bound.group_id === groupId) {
           const tgTopic = await ensureActivityTgTopic(env, act).catch(() => null);
+          const discord = await ensureDiscordActivity(env, act).catch(() => null);
           return json({ ok: true, ...boundInfo, already: true,
             tgTopic: tgTopic ? { name: tgTopic.topic_name, threadId: tgTopic.thread_id } : null,
+            discord: discord ? { channelId: discord.channel_id, managerChannelId: discord.manager_channel_id } : null,
             ...roles, myApplicationStatus });
         }
         if (bound && body.confirmReplace !== true) {
@@ -3662,11 +3811,13 @@ export default {
              bound_by=excluded.bound_by,bound_at=excluded.bound_at`
         ).bind(id, groupId, user.userId, nowIso()).run();
         await clearActivityMemberChecks(env, id);
-        // 綁定新活動群組 → TG 自動建該活動話題（年份+標題），相簿分流到該話題
+        // 綁定新活動群組 → TG 自動建話題；Discord 自動建活動/管理頻道+身分組
         const tgTopic = await ensureActivityTgTopic(env, act).catch(() => null);
+        const discord = await ensureDiscordActivity(env, act).catch(() => null);
         return json({ ok: true, bound: true, state: "bound",
           boundGroupMasked: maskTailId(groupId), replaced: Boolean(bound),
           tgTopic: tgTopic ? { name: tgTopic.topic_name, threadId: tgTopic.thread_id } : null,
+          discord: discord ? { channelId: discord.channel_id, managerChannelId: discord.manager_channel_id } : null,
           ...roles, myApplicationStatus });
       }
       // ===== 分享 token：發行（分享前）／點擊記錄（點開時）／撤銷 =====
@@ -3769,6 +3920,58 @@ export default {
         const roles = await groupRoles(env, id, user.userId);
         const myApplicationStatus = await myLeaderApplicationStatus(env, id, user.userId);
         return json({ ok: true, ...roles, myApplicationStatus });
+      }
+
+      if (method === "POST" && id && seg[3] === "discord-code" && seg.length === 4) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const roles = await groupRoles(env, id, user.userId);
+        const membership = roles.canManage ? { isMember: true }
+          : await activityMembership(env, id, user.userId);
+        const registered = await env.DB.prepare(
+          "SELECT 1 AS x FROM registrations WHERE activity_id=? AND user_id=? LIMIT 1")
+          .bind(id, user.userId).first().catch(() => null);
+        if (!roles.canManage && !membership.isMember && !registered) {
+          throw new ApiError(403, "只有本活動群組成員/已報名者可以取得 Discord 代碼");
+        }
+        const dc = await ensureDiscordActivity(env, act).catch(() => null);
+        if (!dc) throw new ApiError(503, DISCORD_503);
+        const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+        const bytes = crypto.getRandomValues(new Uint8Array(8));
+        const code = [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
+        const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+        try {
+          await env.DB.batch([
+            env.DB.prepare("UPDATE discord_bind_codes SET used_at=? WHERE activity_id=? AND line_user_id=? AND used_at IS NULL")
+              .bind(nowIso(), id, user.userId),
+            env.DB.prepare(`INSERT INTO discord_bind_codes
+              (code,activity_id,line_user_id,display_name,expires_at,created_at) VALUES (?,?,?,?,?,?)`)
+              .bind(code, id, user.userId, displayName, expiresAt, nowIso()),
+          ]);
+        } catch (err) {
+          if (/no such table/.test(String(err && err.message || err))) throw new ApiError(503, DISCORD_503);
+          throw err;
+        }
+        return json({ ok: true, code, expiresAt: formatTaipei(expiresAt),
+          instruction: "加入 Discord 伺服器後，在任一頻道輸入 /加入活動 代碼" });
+      }
+      if (method === "POST" && path === "/api/admin/discord-setup") {
+        if (!(await isManagerUser(env, user.userId))) throw new ApiError(403, "只有管理者可以設定 Discord");
+        const cfg = discordConfig(env);
+        if (!cfg.ready) throw new ApiError(503, "Discord secrets 未齊（DISCORD_BOT_TOKEN / DISCORD_GUILD_ID / DISCORD_ACTIVITY_CATEGORY_ID）");
+        try {
+          const cmd = await registerDiscordCommand(env);
+          const { results } = await env.DB.prepare(
+            `SELECT a.* FROM activity_group_bindings b JOIN activities a ON a.id=b.activity_id`).all();
+          const built = [];
+          for (const act of results) {
+            const dc = await ensureDiscordActivity(env, act).catch(() => null);
+            built.push({ activityId: act.id, ok: Boolean(dc),
+              channelId: dc ? dc.channel_id : null, managerChannelId: dc ? dc.manager_channel_id : null });
+          }
+          return json({ ok: true, command: cmd.name, built,
+            interactionsUrl: `${url.origin}/api/discord/interactions` });
+        } catch (e) { throw new ApiError(502, "Discord 設定失敗：" + String(e && e.message || e).slice(0, 200)); }
       }
       if (method === "POST" && id && seg[3] === "leader-application" && seg.length === 4) {
         const act = await getActivityRow(env, id);

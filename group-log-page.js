@@ -485,6 +485,7 @@ function render(data) {
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
           <button class="btn btn-primary" id="tgBindBtn">綁定我的 Telegram</button>
           <button class="btn btn-ghost" id="tgTestBtn">送測試通知</button>
+          <button class="btn btn-ghost" id="discordSetupBtn">Discord 建頻道/註冊指令</button>
         </div>
         <div id="tgMsg" style="font-size:.88rem;margin-top:8px;line-height:1.7;"></div>
         <div id="tgBindings" style="font-size:.88rem;margin-top:8px;line-height:1.7;">讀取綁定名單中…</div>`)}
@@ -586,6 +587,16 @@ function render(data) {
       await sendTelegramTest();
       msg.textContent = "測試通知已送出，請看 Telegram 與 Discord 管理通知頻道。";
     } catch (e) { msg.textContent = "送出失敗：" + (e.message || e); }
+    ev.target.disabled = false;
+  });
+  document.getElementById("discordSetupBtn").addEventListener("click", async (ev) => {
+    const msg = document.getElementById("tgMsg");
+    ev.target.disabled = true; msg.textContent = "Discord 設定中（註冊 /加入活動、為已綁定活動建頻道）…";
+    try {
+      const r = await discordSetup();
+      msg.innerHTML = `Discord 完成：指令 /${escHtml(r.command)} 已註冊，已綁定活動 ${r.built.filter(b=>b.ok).length}/${r.built.length} 建好頻道。<br>` +
+        `請到 Developer Portal → 一般資訊 → Interactions Endpoint URL 填：<br><strong>${escHtml(r.interactionsUrl)}</strong>`;
+    } catch (e) { msg.textContent = "Discord 設定失敗：" + (e.message || e); }
     ev.target.disabled = false;
   });
   document.getElementById("refreshNamesBtn").addEventListener("click", async (ev) => {

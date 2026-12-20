@@ -43,6 +43,8 @@
   //   TELEGRAM_BOT_TOKEN（secret，彩虹出任務 rainbow_mission_bot 通知用）
   //   TELEGRAM_CHAT_ID（變數，收通知的個人 chat_id；群組記錄頁可取得）
   //   DISCORD_WEBHOOK_MANAGER（secret，Discord 管理通知頻道 webhook 網址；同步 TG 管理通知）
+  //   DISCORD_BOT_TOKEN / DISCORD_GUILD_ID / DISCORD_ACTIVITY_CATEGORY_ID /
+  //   DISCORD_MANAGER_CATEGORY_ID（secrets，Discord 活動/管理頻道自動建立用）
   // 照片讀取直連（選填，未設自動降級）：
   //   R2_PUBLIC_BASE_URL（變數，公開照片直連網域，如 https://pub-xxxx.r2.dev 或自訂網域；
   //     需在 R2 bucket 設定開啟公開存取；未設時公開照片走 Worker 邊緣快取）

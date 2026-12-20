@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261220-135";
+const ASSETS_VERSION = "20261220-136";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -957,6 +957,12 @@ async function refreshGroupLogNames() {
 // Telegram 通知設定（彩虹出任務）：查設定狀態/最近聊天 chat_id、送測試通知
 async function fetchTelegramStatus() {
   return cfApi("/api/admin/telegram", { auth: true });
+}
+async function fetchDiscordCode(activityId) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/discord-code`, { method: "POST", auth: true, body: {} });
+}
+async function discordSetup() {
+  return cfApi("/api/admin/discord-setup", { method: "POST", auth: true, body: {} });
 }
 async function sendTelegramTest() {
   return cfApi("/api/admin/telegram/test", { method: "POST", auth: true, body: {} });
