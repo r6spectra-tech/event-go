@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261220-127";
+const ASSETS_VERSION = "20261220-128";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1019,6 +1019,9 @@ async function confirmBusMember(id, userId) {
     { method: "POST", auth: true, body: { userId } });
 }
 // 車長申請：非管理成員點「管理」可申請；管理者審核待審清單
+async function fetchCheckinGate(activityId) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/checkin-gate`, { auth: true });
+}
 async function applyLeader(activityId, displayName) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/leader-application`,
     { method: "POST", auth: true, body: { displayName } });

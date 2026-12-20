@@ -682,8 +682,8 @@ function pollEntryBubble(env, poll, actTitle) {
 function checkinEntryBubble(env, act, round) {
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
   return entryFlexBubble(env, { title: `🚌 上車報到（第 ${round} 次）`, act,
-    desc: "集合時點進去按報到，車長看得到誰還沒到；來不及可回報晚到。",
-    buttons: [{ label: "立即報到", uri: `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=checkin&round=${round}` }] });
+    desc: "本按鈕僅限管理者跟車長點擊；一般乘客請用車長分享的報到卡報到。",
+    buttons: [{ label: "立即報到", uri: `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=checkin&round=${round}&gate=leader` }] });
 }
 // /小飛機：備份說明三頁卡（同 backup 頁分享卡文案）
 function backupFlexCarousel(env, act) {
@@ -1253,7 +1253,7 @@ async function handleLineWebhook(request, env, ctx) {
               if (round) {
                 bubbles.push(checkinEntryBubble(env, a, round));
                 const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
-                lines.push(`${s(a.title)}\nhttps://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(a.id)}&view=checkin&round=${round}`);
+                lines.push(`${s(a.title)}\nhttps://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(a.id)}&view=checkin&round=${round}&gate=leader`);
               }
             }
           }
@@ -3680,6 +3680,13 @@ export default {
           throw err;
         }
         return json({ ok: true, removed: true });
+      }
+      if (method === "GET" && id && seg[3] === "checkin-gate" && seg.length === 4) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const roles = await groupRoles(env, id, user.userId);
+        const myApplicationStatus = await myLeaderApplicationStatus(env, id, user.userId);
+        return json({ ok: true, ...roles, myApplicationStatus });
       }
       if (method === "POST" && id && seg[3] === "leader-application" && seg.length === 4) {
         const act = await getActivityRow(env, id);
