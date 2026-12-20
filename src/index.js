@@ -721,7 +721,7 @@ function backupFlexCarousel(env, act) {
   ] };
 }
 const COMMAND_GENERAL = [
-  ["阿清旅遊", "進行中活動列表；後加編號看單一活動（如 阿清旅遊11）"],
+  ["阿清旅遊", "進行中活動；加編號看單一活動（阿清旅遊11）；加年月看該月活動（阿清旅遊 2026/2）"],
   ["/報到", "上車報到"],
   ["/活動相簿", "活動照片牆"],
   ["/匿名照片", "匿名照片牆（/匿名板同義）"],
@@ -1311,11 +1311,29 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      const tourCmd = cmd.match(/^阿清旅遊\s*(\d{1,4})?$/);
+      const tourCmd = cmd.match(/^阿清旅遊\s*(?:(\d{4})\/(\d{1,2})|(\d{1,4}))?$/);
       if (!tourCmd) continue;
-      let results;
+      let results, tourTitle = "阿清旅遊・進行中活動";
       if (tourCmd[1]) {
-        const num = tourCmd[1].replace(/^0+(?=\d)/, "");
+        const year = tourCmd[1], month = Number(tourCmd[2]);
+        if (month < 1 || month > 12) {
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: "月份不正確，請輸入如「阿清旅遊 2026/2」。" }]);
+          continue;
+        }
+        const ym = `${year}-${String(month).padStart(2, "0")}`;
+        tourTitle = `阿清旅遊・${year}/${month} 活動`;
+        const { results: monthActs } = await env.DB.prepare(
+          `${ACTIVITY_SELECT} WHERE substr(a.event_date,1,7)=? ORDER BY a.event_date, a.id LIMIT 12`
+        ).bind(ym).all();
+        results = monthActs || [];
+        if (!results.length) {
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: `${year}/${month} 目前沒有活動。輸入「阿清旅遊」可看進行中活動。` }]);
+          continue;
+        }
+      } else if (tourCmd[3]) {
+        const num = tourCmd[3].replace(/^0+(?=\d)/, "");
         const wantedId = "trip" + num.padStart(3, "0");
         const one = await getActivityRow(env, wantedId).catch(() => null);
         if (!one) {
@@ -1340,7 +1358,7 @@ async function handleLineWebhook(request, env, ctx) {
           }).catch(() => null);
         }
         const sent = await replyLine(env, ev.replyToken, [
-          { type: "flex", altText: "阿清旅遊・進行中活動",
+          { type: "flex", altText: tourTitle,
             contents: results.length === 1 ? activityFlexBubble(env, results[0], tokens[results[0].id]) : { type: "carousel", contents: results.map((r) => activityFlexBubble(env, r, tokens[r.id])) } },
         ]);
         if (!sent.ok && !sent.skipped) {
@@ -1349,7 +1367,7 @@ async function handleLineWebhook(request, env, ctx) {
             const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
             return `${i + 1}. ${s(r.title)}\nhttps://liff.line.me/${liffId}/index.html?page=detail&id=${encodeURIComponent(r.id)}${tokens[r.id] ? `&st=${encodeURIComponent(tokens[r.id])}` : ""}`;
           });
-          await replyLine(env, ev.replyToken, [{ type: "text", text: "阿清旅遊・進行中活動\n" + lines.join("\n") }]);
+          await replyLine(env, ev.replyToken, [{ type: "text", text: tourTitle + "\n" + lines.join("\n") }]);
         }
       }
     } catch (err) {
