@@ -495,7 +495,22 @@ function activityFlexBubble(env, r, token) {
     },
   };
   const cover = flexCoverUrl(r.cover_image);
-  if (cover) bubble.hero = { type: "image", url: cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" };
+  // 左上標籤「行程11」：編號取活動 id 尾數（trip011→11），方便對照「阿清旅遊11」指令
+  const numMatch = s(r.id).match(/(\d+)$/);
+  const tripLabel = numMatch ? `行程${parseInt(numMatch[1], 10)}` : "";
+  if (cover && tripLabel) {
+    bubble.hero = { type: "box", layout: "vertical", contents: [
+      { type: "image", url: cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" },
+      { type: "box", layout: "vertical", position: "absolute", offsetTop: "12px", offsetStart: "12px", flex: 0,
+        width: `${48 + String(parseInt(numMatch[1], 10)).length * 9}px`, alignItems: "center",
+        backgroundColor: "#17233D", cornerRadius: "md", paddingAll: "6px",
+        contents: [{ type: "text", text: tripLabel, size: "sm", weight: "bold", color: "#FFFFFF" }] },
+    ] };
+  } else if (cover) {
+    bubble.hero = { type: "image", url: cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" };
+  } else if (tripLabel) {
+    bubble.body.contents.unshift({ type: "text", text: tripLabel, size: "sm", weight: "bold", color: "#2F7A72" });
+  }
   return bubble;
 }
 
