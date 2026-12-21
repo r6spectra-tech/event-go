@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-152";
+const ASSETS_VERSION = "20261222-153";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1938,8 +1938,18 @@ function hotSingers(popular) {
 async function fetchSongInfoOverrides(activityId, bus) {
   try {
     const r = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-info?bus=${encodeURIComponent(bus)}`, { auth: true });
-    return { items: (r && r.items) || [], catalog: (r && r.catalog) || [], missing: (r && r.missing) || [] };
+    return { items: (r && r.items) || [], catalog: (r && r.catalog) || [], missing: (r && r.missing) || [],
+      playback: (r && r.playback) || { paused: false, songId: "" }, claps: (r && r.claps) || [] };
   } catch (e) { return null; }
+}
+// 三頁版狀態（存 Cloudflare）：action=pause 暫停/播放、clap 鼓掌批次、duration 計時秒數
+async function saveSongState(activityId, bus, body) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-state`, { method: "POST", auth: true, body: Object.assign({ bus }, body) });
+}
+function songDurationText(sec) {
+  sec = Math.round(Number(sec)) || 0;
+  if (!sec) return "";
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
 }
 async function saveSongInfo(activityId, bus, item) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-info`, { method: "POST", auth: true, body: Object.assign({ bus }, item) });
@@ -1952,7 +1962,7 @@ async function lookupSongAi(activityId, no) {
 async function recordSongMissing(activityId, no, missing) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-missing`, { method: "POST", auth: true, body: { no, missing: missing !== false } });
 }
-const SONG_STATUS_LABEL = { pending: "排隊中", queued: "已輸入", playing: "正在唱", done: "唱完了", missing: "沒這首歌", cancelled: "已取消", cleared: "已清空" };
+const SONG_STATUS_LABEL = { pending: "等輸入機台", queued: "已上機等唱", playing: "正在唱", done: "已唱完", missing: "無此歌曲", cancelled: "已取消", cleared: "已清空" };
 const SONG_CLEAR_MINUTES_PER_SONG = 5; // 遙控器交出後：排隊首數 × 5 分鐘沒人接手就清空
 
 function gvizUrl(tab, tq) {

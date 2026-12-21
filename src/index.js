@@ -81,6 +81,58 @@ async function requireManager(env, user) {
   if (!row || row.status !== "approved") throw new ApiError(403, "此帳號沒有管理權限");
 }
 
+// ---------- 點歌三頁版（暫停/鼓掌/計時存 Cloudflare，不動 GAS 狀態白名單）----------
+// 公開表 ID 與前端 CONFIG.PUBLIC_SHEET_ID 相同（本來就公開在前端），用來驗證遙控器持有者。
+const SONG_PUBLIC_SHEET_ID = "1QNhl-mPQOad6ZXZXysIs5QZO2H8qzKX8-QOo9bIL5Qo";
+async function ensureSongStateTables(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_catalog_overrides (
+    no TEXT PRIMARY KEY, title TEXT DEFAULT '', singer TEXT DEFAULT '',
+    updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL)`).run();
+  try { await env.DB.prepare("ALTER TABLE song_catalog_overrides ADD COLUMN duration_sec INTEGER").run(); } catch {}
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_playback_state (
+    activity_id TEXT NOT NULL, bus TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0,
+    song_id TEXT DEFAULT '', updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL,
+    PRIMARY KEY(activity_id, bus))`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_claps (
+    activity_id TEXT NOT NULL, bus TEXT NOT NULL, song_id TEXT NOT NULL, no TEXT DEFAULT '',
+    total INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY(activity_id, bus, song_id))`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_clap_users (
+    activity_id TEXT NOT NULL, bus TEXT NOT NULL, song_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    nick TEXT DEFAULT '', count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY(activity_id, bus, song_id, user_id))`).run();
+}
+// 讀公開表 song-dj，取得這台車目前遙控器持有者的 user code（h+雜湊前16碼）；讀不到回 null
+async function fetchSongDjCode(activityId, bus) {
+  try {
+    const url = `https://docs.google.com/spreadsheets/d/${SONG_PUBLIC_SHEET_ID}/gviz/tq?tqx=out:json&headers=1&sheet=${encodeURIComponent("song-dj")}&_t=${Date.now()}`;
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) return null;
+    const text = await res.text();
+    const data = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
+    if (data.status === "error" || !data.table) return null;
+    const cols = data.table.cols.map((c) => String(c.label || "").trim());
+    const keyCol = cols.indexOf("key"), jsonCol = cols.indexOf("json");
+    if (keyCol < 0 || jsonCol < 0) return null;
+    for (const r of data.table.rows || []) {
+      const k = r.c && r.c[keyCol] && r.c[keyCol].v;
+      if (String(k) !== `${activityId}:${bus}`) continue;
+      const j = r.c && r.c[jsonCol] && r.c[jsonCol].v;
+      const val = typeof j === "string" ? JSON.parse(j) : j;
+      return val && val.u ? String(val.u) : null;
+    }
+    return null;
+  } catch { return null; }
+}
+// 暫停/計時記錄只有拿遙控器的人或管理者能操作（前端也只給他們看按鈕，後端再驗一次）
+async function requireSongController(env, user, activityId, bus) {
+  const mgr = await env.DB.prepare("SELECT status FROM managers WHERE user_id=?").bind(user.userId).first().catch(() => null);
+  if (mgr && mgr.status === "approved") return;
+  const [djCode, myCode] = await Promise.all([fetchSongDjCode(activityId, bus), checkinUserCode(user.userId)]);
+  if (djCode && myCode && djCode === myCode) return;
+  throw new ApiError(403, "只有拿遙控器的人或管理者可以操作");
+}
+
 // ---------- 活動物件（形狀貼近 GAS rowObjToActivity） ----------
 function activityToPublic(r) {
   let itineraryDays = [];
@@ -3631,9 +3683,7 @@ export default {
           activity_id TEXT NOT NULL, bus TEXT NOT NULL, song_id TEXT NOT NULL, no TEXT DEFAULT '',
           title TEXT DEFAULT '', singer TEXT DEFAULT '', updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL,
           PRIMARY KEY(activity_id, bus, song_id))`).run();
-        await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_catalog_overrides (
-          no TEXT PRIMARY KEY, title TEXT DEFAULT '', singer TEXT DEFAULT '',
-          updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL)`).run();
+        await ensureSongStateTables(env);
         // 無此歌曲：遙控器的人查完標「沒這首歌」就記下曲號，下次有人輸入直接提示
         await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_missing (
           no TEXT PRIMARY KEY, updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL)`).run();
@@ -3644,26 +3694,60 @@ export default {
             "SELECT song_id,no,title,singer,updated_at FROM song_info_overrides WHERE activity_id=? AND bus=? ORDER BY updated_at"
           ).bind(id, busQ).all();
           const cat = await env.DB.prepare(
-            "SELECT no,title,singer,updated_at FROM song_catalog_overrides ORDER BY updated_at LIMIT 2000"
+            "SELECT no,title,singer,duration_sec,updated_at FROM song_catalog_overrides ORDER BY updated_at LIMIT 2000"
           ).all();
           const miss = await env.DB.prepare(
             "SELECT no,updated_at FROM song_missing ORDER BY updated_at LIMIT 2000"
           ).all();
+          // 三頁版：暫停狀態＋掌聲（存 Cloudflare）；有登入順便回我鼓掌幾次
+          const viewer = await tryAuthenticate(request, env);
+          const pb = await env.DB.prepare(
+            "SELECT paused,song_id,updated_at FROM song_playback_state WHERE activity_id=? AND bus=?"
+          ).bind(id, busQ).first();
+          const clapRows = await env.DB.prepare(
+            "SELECT song_id,no,total,updated_at FROM song_claps WHERE activity_id=? AND bus=? ORDER BY updated_at DESC LIMIT 200"
+          ).bind(id, busQ).all();
+          const clapUsers = await env.DB.prepare(
+            "SELECT song_id,user_id,nick,count,updated_at FROM song_clap_users WHERE activity_id=? AND bus=? ORDER BY updated_at DESC LIMIT 300"
+          ).bind(id, busQ).all();
+          const recentBySong = {}, myBySong = {};
+          for (const u of clapUsers.results || []) {
+            if (viewer && u.user_id === viewer.userId) myBySong[u.song_id] = Number(u.count) || 0;
+            const arr = recentBySong[u.song_id] = recentBySong[u.song_id] || [];
+            if (u.nick && arr.length < 5 && !arr.includes(u.nick)) arr.push(u.nick);
+          }
           return json({
             items: results.map(r => ({ songId: r.song_id, no: r.no, title: r.title, singer: r.singer, updatedAt: r.updated_at })),
-            catalog: (cat.results || []).map(r => ({ no: r.no, title: r.title, singer: r.singer, updatedAt: r.updated_at })),
+            catalog: (cat.results || []).map(r => ({ no: r.no, title: r.title, singer: r.singer,
+              durationSec: r.duration_sec == null ? null : Number(r.duration_sec), updatedAt: r.updated_at })),
             missing: (miss.results || []).map(r => ({ no: r.no, updatedAt: r.updated_at })),
+            playback: pb ? { paused: !!pb.paused, songId: pb.song_id || "", updatedAt: pb.updated_at } : { paused: false, songId: "" },
+            claps: (clapRows.results || []).map(r => ({ songId: r.song_id, no: r.no, total: Number(r.total) || 0,
+              myCount: myBySong[r.song_id] || 0, recent: recentBySong[r.song_id] || [] })),
           });
         }
         const user = await authenticate(request, env);
         const busB = String(body.bus || "").trim().slice(0, 10);
         const songId = String(body.songId || "").trim().slice(0, 60);
         const no = String(body.no || "").trim().slice(0, 10);
-        const title = String(body.title || "").trim().slice(0, 60);
-        const singer = String(body.singer || "").trim().slice(0, 60);
+        const hasTitle = Object.prototype.hasOwnProperty.call(body, "title");
+        const hasSinger = Object.prototype.hasOwnProperty.call(body, "singer");
+        const hasDuration = Object.prototype.hasOwnProperty.call(body, "durationSec");
+        let title = String(body.title || "").trim().slice(0, 60);
+        let singer = String(body.singer || "").trim().slice(0, 60);
+        // 歌曲長度（計時記錄/編輯調整）：null 或空字串＝清掉；數字夾在 1 秒～2 小時
+        const durationSec = !hasDuration ? undefined
+          : (body.durationSec === null || body.durationSec === "" ? null
+            : Math.max(1, Math.min(7200, Math.round(Number(body.durationSec)) || 0)) || null);
         if (!busB || !songId) throw new ApiError(400, "缺少必要欄位");
-        if (!title && !singer) throw new ApiError(400, "請至少填歌名或歌手");
+        if (!title && !singer && !hasDuration) throw new ApiError(400, "請至少填歌名或歌手");
         const at = nowIso();
+        // 只改秒數（沒送歌名/歌手）時，保留全域資料原本的歌名/歌手
+        if ((!hasTitle || !hasSinger) && /^\d{1,10}$/.test(no)) {
+          const cur = await env.DB.prepare("SELECT title,singer FROM song_catalog_overrides WHERE no=?").bind(no).first();
+          if (!hasTitle) title = cur ? cur.title || "" : "";
+          if (!hasSinger) singer = cur ? cur.singer || "" : "";
+        }
         // 整欄取代（編輯表單兩欄都送，清空一欄＝清掉填錯的）
         if (!songId.startsWith("no:")) {
           await env.DB.prepare(`INSERT INTO song_info_overrides (activity_id,bus,song_id,no,title,singer,updated_by,updated_at)
@@ -3673,15 +3757,82 @@ export default {
             .bind(id, busB, songId, no, title, singer, user.userId, at).run();
         }
         if (/^\d{1,10}$/.test(no)) {
-          await env.DB.prepare(`INSERT INTO song_catalog_overrides (no,title,singer,updated_by,updated_at)
-            VALUES (?,?,?,?,?) ON CONFLICT(no) DO UPDATE SET
-            title=excluded.title, singer=excluded.singer,
-            updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
-            .bind(no, title, singer, user.userId, at).run();
-          // 存了歌名/歌手代表這首歌存在，清掉先前的「無此歌曲」記錄
-          await env.DB.prepare("DELETE FROM song_missing WHERE no=?").bind(no).run();
+          if (hasDuration) {
+            await env.DB.prepare(`INSERT INTO song_catalog_overrides (no,title,singer,duration_sec,updated_by,updated_at)
+              VALUES (?,?,?,?,?,?) ON CONFLICT(no) DO UPDATE SET
+              title=excluded.title, singer=excluded.singer, duration_sec=excluded.duration_sec,
+              updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+              .bind(no, title, singer, durationSec, user.userId, at).run();
+          } else {
+            await env.DB.prepare(`INSERT INTO song_catalog_overrides (no,title,singer,updated_by,updated_at)
+              VALUES (?,?,?,?,?) ON CONFLICT(no) DO UPDATE SET
+              title=excluded.title, singer=excluded.singer,
+              updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+              .bind(no, title, singer, user.userId, at).run();
+          }
+          // 存了歌名/歌手代表這首歌存在，清掉先前的「無此歌曲」記錄（只改秒數不清）
+          if (title || singer) await env.DB.prepare("DELETE FROM song_missing WHERE no=?").bind(no).run();
         }
         return json({ ok: true });
+      }
+
+      // 點歌三頁版狀態：暫停（存 Cloudflare，不動 GAS）／鼓掌（批次）／計時秒數記錄
+      if (id && seg[3] === "song-state" && seg.length === 4 && method === "POST") {
+        const user = await authenticate(request, env);
+        const busB = String(body.bus || "").trim().slice(0, 10);
+        const action = String(body.action || "");
+        const songId = String(body.songId || "").trim().slice(0, 60);
+        const no = String(body.no || "").trim().slice(0, 10);
+        if (!busB) throw new ApiError(400, "缺少車別");
+        await ensureSongStateTables(env);
+        const at = nowIso();
+        if (action === "pause") {
+          await requireSongController(env, user, id, busB);
+          const paused = body.paused ? 1 : 0;
+          await env.DB.prepare(`INSERT INTO song_playback_state (activity_id,bus,paused,song_id,updated_by,updated_at)
+            VALUES (?,?,?,?,?,?) ON CONFLICT(activity_id,bus) DO UPDATE SET
+            paused=excluded.paused, song_id=excluded.song_id,
+            updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+            .bind(id, busB, paused, songId, user.userId, at).run();
+          return json({ ok: true, playback: { paused: !!paused, songId, updatedAt: at } });
+        }
+        if (action === "clap") {
+          if (!songId) throw new ApiError(400, "缺少歌曲");
+          const count = Math.max(1, Math.min(50, Math.round(Number(body.count)) || 1));
+          const nick = String(body.nick || user.displayName || "").trim().slice(0, 30);
+          await env.DB.prepare(`INSERT INTO song_claps (activity_id,bus,song_id,no,total,updated_at)
+            VALUES (?,?,?,?,?,?) ON CONFLICT(activity_id,bus,song_id) DO UPDATE SET
+            no=excluded.no, total=total+excluded.total, updated_at=excluded.updated_at`)
+            .bind(id, busB, songId, no, count, at).run();
+          await env.DB.prepare(`INSERT INTO song_clap_users (activity_id,bus,song_id,user_id,nick,count,updated_at)
+            VALUES (?,?,?,?,?,?,?) ON CONFLICT(activity_id,bus,song_id,user_id) DO UPDATE SET
+            nick=excluded.nick, count=count+excluded.count, updated_at=excluded.updated_at`)
+            .bind(id, busB, songId, user.userId, nick, count, at).run();
+          const row = await env.DB.prepare(
+            "SELECT total FROM song_claps WHERE activity_id=? AND bus=? AND song_id=?"
+          ).bind(id, busB, songId).first();
+          const mine = await env.DB.prepare(
+            "SELECT count FROM song_clap_users WHERE activity_id=? AND bus=? AND song_id=? AND user_id=?"
+          ).bind(id, busB, songId, user.userId).first();
+          return json({ ok: true, songId, total: row ? Number(row.total) || 0 : count, myCount: mine ? Number(mine.count) || 0 : count });
+        }
+        if (action === "duration") {
+          await requireSongController(env, user, id, busB);
+          if (!/^\d{1,10}$/.test(no)) throw new ApiError(400, "歌曲編號不正確");
+          const durationSec = body.durationSec === null || body.durationSec === "" ? null
+            : Math.max(1, Math.min(7200, Math.round(Number(body.durationSec)) || 0)) || null;
+          const title = String(body.title || "").trim().slice(0, 60);
+          const singer = String(body.singer || "").trim().slice(0, 60);
+          await env.DB.prepare(`INSERT INTO song_catalog_overrides (no,title,singer,duration_sec,updated_by,updated_at)
+            VALUES (?,?,?,?,?,?) ON CONFLICT(no) DO UPDATE SET
+            duration_sec=excluded.duration_sec,
+            title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE title END,
+            singer=CASE WHEN excluded.singer<>'' THEN excluded.singer ELSE singer END,
+            updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+            .bind(no, title, singer, durationSec, user.userId, at).run();
+          return json({ ok: true, no, durationSec });
+        }
+        throw new ApiError(400, "不支援的操作");
       }
 
       // 無此歌曲記錄：遙控器的人標「沒這首歌」時寫入（missing=true），
