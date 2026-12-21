@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261221-144";
+const ASSETS_VERSION = "20261221-145";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1929,10 +1929,13 @@ function hotSingers(popular) {
   readSingerHistory().forEach(x => { score[x.name] = (score[x.name] || 0) + (x.count || 1) * 2; });
   return Object.keys(score).sort((a, b) => score[b] - score[a]).slice(0, 10);
 }
-// 曲號補歌名/歌手（Cloudflare 存，GAS 事件不動）：讀這台車的補填清單／儲存一筆
+// 曲號補歌名/歌手（Cloudflare 存，GAS 事件不動）：讀這台車的補填清單＋依曲號的全域歌名資料／儲存一筆
+// 回傳 { items: 這台車每一首點歌的補填, catalog: [{no,title,singer}] 依曲號（大家常點／我的歌單也用這份） }
 async function fetchSongInfoOverrides(activityId, bus) {
-  try { const r = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-info?bus=${encodeURIComponent(bus)}`, { auth: true }); return (r && r.items) || []; }
-  catch (e) { return null; }
+  try {
+    const r = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-info?bus=${encodeURIComponent(bus)}`, { auth: true });
+    return { items: (r && r.items) || [], catalog: (r && r.catalog) || [] };
+  } catch (e) { return null; }
 }
 async function saveSongInfo(activityId, bus, item) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-info`, { method: "POST", auth: true, body: Object.assign({ bus }, item) });
@@ -1979,7 +1982,7 @@ async function loadSongLogVersioned(activityId, bus) {
 // 回傳的陣列多一個 meta：{ paused: { since, count, clearAt } }（目前暫停中、還沒清空時）
 function deriveSongQueue(events, now) {
   now = now || Date.now();
-  const list = [], byId = {}, pendingEdits = {};
+  const list = [], byId = {}, pendingEdits = {}, pendingEditsByNo = {};
   let release = null; // { t, count }
   let lastDj = null;   // 最後一次拿起／交出遙控器
   const waitingNow = () => list.filter(x => x.status === "pending" || x.status === "queued");
@@ -2000,13 +2003,22 @@ function deriveSongQueue(events, now) {
     } else if (e.type === "req") {
       if (byId[e.id]) return;
       byId[e.id] = Object.assign({}, e, { status: "pending", statusT: e.t });
+      if (pendingEditsByNo[String(e.no)]) Object.assign(byId[e.id], pendingEditsByNo[String(e.no)]);
       if (pendingEdits[e.id]) Object.assign(byId[e.id], pendingEdits[e.id]);
       list.push(byId[e.id]);
     } else if (e.type === "edit") {
+      // 編輯歌名/歌手：帶 id 改那一首點歌；帶 no 改同曲號的每一首（大家常點補的資料）。
+      // 欄位有給就整欄取代（給空字串＝清掉填錯的），沒給才不動。
       const patch = {};
-      if (e.title) patch.title = e.title;
-      if (e.singer) patch.singer = e.singer;
-      if (byId[e.id]) Object.assign(byId[e.id], patch); else pendingEdits[e.id] = Object.assign(pendingEdits[e.id] || {}, patch);
+      if (e.title !== undefined) patch.title = e.title || "";
+      if (e.singer !== undefined) patch.singer = e.singer || "";
+      if (e.id) {
+        if (byId[e.id]) Object.assign(byId[e.id], patch); else pendingEdits[e.id] = Object.assign(pendingEdits[e.id] || {}, patch);
+      }
+      if (e.no) {
+        pendingEditsByNo[String(e.no)] = Object.assign(pendingEditsByNo[String(e.no)] || {}, patch);
+        list.forEach(x => { if (String(x.no) === String(e.no)) Object.assign(x, patch); });
+      }
     } else if (e.type === "cancel") {
       const r = byId[e.id];
       if (r && r.u === e.u && (r.status === "pending" || r.status === "queued")) { r.status = "cancelled"; r.statusT = e.t; }

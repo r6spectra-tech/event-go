@@ -3494,33 +3494,54 @@ export default {
       const seg = path.split("/").filter(Boolean); // ["api", ...]
       const id = seg[1] === "activities" && seg[2] ? decodeURIComponent(seg[2]) : null;
 
-      // 點歌補歌名/歌手：只有曲號的點歌，點歌人/遙控器/管理者在線上補填，全車同步（表自動建立，免跑 SQL）
+      // 點歌補歌名/歌手：排隊清單裡補填、或從「大家常點」點曲號補填（songId=no:<曲號>），
+      // 歌名都有也能編輯改錯；同時存依曲號的全域資料，大家常點/我的歌單/各車清單都同步（表自動建立，免跑 SQL）
       if (id && seg[3] === "song-info" && seg.length === 4 && (method === "GET" || method === "POST")) {
         await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_info_overrides (
           activity_id TEXT NOT NULL, bus TEXT NOT NULL, song_id TEXT NOT NULL, no TEXT DEFAULT '',
           title TEXT DEFAULT '', singer TEXT DEFAULT '', updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL,
           PRIMARY KEY(activity_id, bus, song_id))`).run();
+        await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_catalog_overrides (
+          no TEXT PRIMARY KEY, title TEXT DEFAULT '', singer TEXT DEFAULT '',
+          updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL)`).run();
         if (method === "GET") {
           const busQ = String(url.searchParams.get("bus") || "").trim().slice(0, 10);
           if (!busQ) throw new ApiError(400, "缺少車別");
           const { results } = await env.DB.prepare(
             "SELECT song_id,no,title,singer,updated_at FROM song_info_overrides WHERE activity_id=? AND bus=? ORDER BY updated_at"
           ).bind(id, busQ).all();
-          return json({ items: results.map(r => ({ songId: r.song_id, no: r.no, title: r.title, singer: r.singer, updatedAt: r.updated_at })) });
+          const cat = await env.DB.prepare(
+            "SELECT no,title,singer,updated_at FROM song_catalog_overrides ORDER BY updated_at LIMIT 2000"
+          ).all();
+          return json({
+            items: results.map(r => ({ songId: r.song_id, no: r.no, title: r.title, singer: r.singer, updatedAt: r.updated_at })),
+            catalog: (cat.results || []).map(r => ({ no: r.no, title: r.title, singer: r.singer, updatedAt: r.updated_at })),
+          });
         }
         const user = await authenticate(request, env);
         const busB = String(body.bus || "").trim().slice(0, 10);
         const songId = String(body.songId || "").trim().slice(0, 60);
+        const no = String(body.no || "").trim().slice(0, 10);
         const title = String(body.title || "").trim().slice(0, 60);
         const singer = String(body.singer || "").trim().slice(0, 60);
         if (!busB || !songId) throw new ApiError(400, "缺少必要欄位");
         if (!title && !singer) throw new ApiError(400, "請至少填歌名或歌手");
-        await env.DB.prepare(`INSERT INTO song_info_overrides (activity_id,bus,song_id,no,title,singer,updated_by,updated_at)
-          VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(activity_id,bus,song_id) DO UPDATE SET
-          no=excluded.no, title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE song_info_overrides.title END,
-          singer=CASE WHEN excluded.singer<>'' THEN excluded.singer ELSE song_info_overrides.singer END,
-          updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
-          .bind(id, busB, songId, String(body.no || "").trim().slice(0, 10), title, singer, user.userId, nowIso()).run();
+        const at = nowIso();
+        // 整欄取代（編輯表單兩欄都送，清空一欄＝清掉填錯的）
+        if (!songId.startsWith("no:")) {
+          await env.DB.prepare(`INSERT INTO song_info_overrides (activity_id,bus,song_id,no,title,singer,updated_by,updated_at)
+            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(activity_id,bus,song_id) DO UPDATE SET
+            no=excluded.no, title=excluded.title, singer=excluded.singer,
+            updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+            .bind(id, busB, songId, no, title, singer, user.userId, at).run();
+        }
+        if (/^\d{1,10}$/.test(no)) {
+          await env.DB.prepare(`INSERT INTO song_catalog_overrides (no,title,singer,updated_by,updated_at)
+            VALUES (?,?,?,?,?) ON CONFLICT(no) DO UPDATE SET
+            title=excluded.title, singer=excluded.singer,
+            updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+            .bind(no, title, singer, user.userId, at).run();
+        }
         return json({ ok: true });
       }
 
