@@ -2963,6 +2963,34 @@ async function geminiReview(env,parts){
   }catch(e){ console.log("gemini review failed",String(e&&e.message||e)); return {status:"error",flagged:false}; }
   finally{ clearTimeout(timer); }
 }
+// 點歌查 AI：用 Gemini + Google 搜尋 grounding 查音圓編號對應的歌名/歌手。
+// 結果只回給前端填入編輯欄位，使用者按「查音圓」人工確認後才儲存（AI 可能答錯，不自動存）。
+async function geminiSongLookup(env,no){
+  if(!env.GEMINI_API_KEY) throw new ApiError(503,"AI 查詢尚未啟用（未設定 GEMINI_API_KEY），請用「查音圓」人工查詢");
+  const model=env.GEMINI_MODEL||"gemini-2.5-flash-lite";
+  const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),25000);
+  try{
+    const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{
+      method:"POST",signal:ctrl.signal,
+      headers:{"content-type":"application/json","x-goog-api-key":env.GEMINI_API_KEY},
+      body:JSON.stringify({
+        contents:[{parts:[{text:`台灣音圓 KTV 點歌編號 ${no} 是哪一首歌？請上網搜尋「音圓 ${no}」確認。只回 JSON，不要其他文字：{"found":true或false,"title":"歌名","singer":"原唱歌手","note":"簡短依據，查不到填原因"}。查不到或不確定就 found=false，不要猜。`}]}],
+        tools:[{google_search:{}}],
+        generationConfig:{temperature:0,maxOutputTokens:500}})});
+    if(!res.ok){ console.log("gemini song lookup http",res.status); throw new ApiError(502,"AI 查詢失敗（HTTP "+res.status+"），請用「查音圓」人工查詢"); }
+    const r=await res.json();
+    const cand=(r.candidates||[])[0];
+    const text=((cand&&cand.content&&cand.content.parts)||[]).map(x=>x.text||"").join("");
+    const m=text.match(/\{[\s\S]*\}/); if(!m) throw new ApiError(502,"AI 沒有回傳可用的結果，請用「查音圓」人工查詢");
+    const out=JSON.parse(m[0]);
+    return {found:out.found===true,title:String(out.title||"").trim().slice(0,60),
+      singer:String(out.singer||"").trim().slice(0,60),note:String(out.note||"").trim().slice(0,120)};
+  }catch(e){
+    if(e instanceof ApiError) throw e;
+    console.log("gemini song lookup failed",String(e&&e.message||e));
+    throw new ApiError(502,"AI 查詢失敗或逾時，請用「查音圓」人工查詢");
+  } finally{ clearTimeout(timer); }
+}
 const AI_REVIEW_RULE="你是活動照片牆的內容審查員。判斷內容是否含：色情/裸露/性暗示、暴力血腥、政治煽動、詐騙、仇恨或騷擾、未成年不當內容。泳裝/溫泉/一般旅遊照片不算違規。只回 JSON：{\"flagged\":true或false,\"reason\":\"簡短原因，沒違規填空字串\"}";
 async function aiReviewPhoto(env,bytes){
   return geminiReview(env,[{text:AI_REVIEW_RULE+"\n審查這張照片。"},
@@ -3504,6 +3532,9 @@ export default {
         await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_catalog_overrides (
           no TEXT PRIMARY KEY, title TEXT DEFAULT '', singer TEXT DEFAULT '',
           updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL)`).run();
+        // 無此歌曲：遙控器的人查完標「沒這首歌」就記下曲號，下次有人輸入直接提示
+        await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_missing (
+          no TEXT PRIMARY KEY, updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL)`).run();
         if (method === "GET") {
           const busQ = String(url.searchParams.get("bus") || "").trim().slice(0, 10);
           if (!busQ) throw new ApiError(400, "缺少車別");
@@ -3513,9 +3544,13 @@ export default {
           const cat = await env.DB.prepare(
             "SELECT no,title,singer,updated_at FROM song_catalog_overrides ORDER BY updated_at LIMIT 2000"
           ).all();
+          const miss = await env.DB.prepare(
+            "SELECT no,updated_at FROM song_missing ORDER BY updated_at LIMIT 2000"
+          ).all();
           return json({
             items: results.map(r => ({ songId: r.song_id, no: r.no, title: r.title, singer: r.singer, updatedAt: r.updated_at })),
             catalog: (cat.results || []).map(r => ({ no: r.no, title: r.title, singer: r.singer, updatedAt: r.updated_at })),
+            missing: (miss.results || []).map(r => ({ no: r.no, updatedAt: r.updated_at })),
           });
         }
         const user = await authenticate(request, env);
@@ -3541,8 +3576,36 @@ export default {
             title=excluded.title, singer=excluded.singer,
             updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
             .bind(no, title, singer, user.userId, at).run();
+          // 存了歌名/歌手代表這首歌存在，清掉先前的「無此歌曲」記錄
+          await env.DB.prepare("DELETE FROM song_missing WHERE no=?").bind(no).run();
         }
         return json({ ok: true });
+      }
+
+      // 無此歌曲記錄：遙控器的人標「沒這首歌」時寫入（missing=true），
+      // 之後查到有歌（標已輸入/正在唱/唱完了）或編輯存了歌名就清掉（missing=false）
+      if (id && seg[3] === "song-missing" && seg.length === 4 && method === "POST") {
+        const user = await authenticate(request, env);
+        const no = String(body.no || "").trim().slice(0, 10);
+        if (!/^\d{1,10}$/.test(no)) throw new ApiError(400, "歌曲編號不正確");
+        await env.DB.prepare(`CREATE TABLE IF NOT EXISTS song_missing (
+          no TEXT PRIMARY KEY, updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL)`).run();
+        if (body.missing === false) {
+          await env.DB.prepare("DELETE FROM song_missing WHERE no=?").bind(no).run();
+        } else {
+          await env.DB.prepare(`INSERT INTO song_missing (no,updated_by,updated_at) VALUES (?,?,?)
+            ON CONFLICT(no) DO UPDATE SET updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+            .bind(no, user.userId, nowIso()).run();
+        }
+        return json({ ok: true, no, missing: body.missing !== false });
+      }
+
+      // 編輯歌名/歌手時查 AI（Gemini + Google 搜尋）：只回結果給前端填欄位，人工查音圓確認後才儲存
+      if (id && seg[3] === "song-lookup-ai" && seg.length === 4 && method === "POST") {
+        await authenticate(request, env);
+        const no = String(body.no || "").trim().slice(0, 10);
+        if (!/^\d{1,10}$/.test(no)) throw new ApiError(400, "歌曲編號不正確");
+        return json(await geminiSongLookup(env, no));
       }
 
       // ===== 公開 =====

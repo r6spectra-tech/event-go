@@ -50,6 +50,8 @@ window.PAGES["song"] = {
     .song-chip .fill-btn { flex-shrink:0; padding:5px 10px; font-size:.78rem; border-radius:999px; }
     .song-chip .edit-btn { flex-shrink:0; background:none; border:none; color:#b0b3b8; font-size:.95rem; padding:2px 6px; cursor:pointer; }
     .song-list-edit { padding:8px 10px 12px; border-bottom:1px solid #f0f0f0; }
+    .song-badge.missing-no { background:#fde2e2; color:#c22; }
+    .song-ai-msg { font-size:.82rem; color:#555; margin-top:6px; line-height:1.5; }
   `,
   html: `
     <div class="song-wrap" id="songApp"><div class="spinner-wrap"><div class="spinner"></div></div></div>
@@ -75,6 +77,7 @@ window.PAGES["song"] = {
     let catalogOverrides = [];  // 依曲號的全域歌名/歌手（大家常點補的，Cloudflare）
     let editingId = null;       // 正在編輯歌名/歌手的點歌 id
     let editingListNo = null;   // 大家常點/我的歌單裡正在編輯的曲號
+    let missingNos = new Set(); // 已記錄「無此歌曲」的曲號（遙控器的人查完標沒這首歌）
     let lastQueueHtml = "";     // 清單內容沒變就不重畫，避免收合、捲動位置被重設
 
     async function main() {
@@ -224,6 +227,11 @@ window.PAGES["song"] = {
       document.getElementById("keyDown").addEventListener("click", () => { keyShift = Math.max(-12, keyShift - 1); renderKey(); });
       document.querySelectorAll(".key-g").forEach(b => b.addEventListener("click", () => { keyGender = keyGender === b.dataset.g ? "" : b.dataset.g; renderKey(); }));
       document.getElementById("sendBtn").addEventListener("click", sendSong);
+      document.getElementById("fNo").addEventListener("input", e => {
+        const no = e.target.value.trim();
+        document.getElementById("sendMsg").textContent = missingNos.has(no)
+          ? `⚠️ 編號 ${no} 先前查過：無此歌曲。請確認編號有沒有打錯。` : "";
+      });
       document.getElementById("fPaste").addEventListener("input", onPaste);
       document.querySelectorAll(".song-tabs button").forEach(b => b.addEventListener("click", () => { listTab = b.dataset.tab; renderLists(); }));
       renderKey();
@@ -287,6 +295,8 @@ window.PAGES["song"] = {
 
     function sendSong() {
       if (pastedMany.length > 1) {
+        const missMany = pastedMany.filter(x => missingNos.has(String(x.no)));
+        if (missMany.length && !confirm(`⚠️ ${missMany.map(x => x.no).join("、")} 先前查過：無此歌曲。\n還是要一起點嗎？（按取消可先檢查編號）`)) return;
         const keyTxt = songKeyText({ keyShift, keyGender });
         if (!confirm(`一次點這 ${pastedMany.length} 首？${keyTxt ? `\n（每首都會${keyTxt}）` : ""}`)) return;
         let lastAt = 0;
@@ -304,6 +314,7 @@ window.PAGES["song"] = {
       if (document.getElementById("fPaste").value.trim()) onPaste(); // 貼了但還沒自動帶入的，送出前再解析一次
       const no = document.getElementById("fNo").value.trim();
       if (!/^\d{1,10}$/.test(no)) { alert("請輸入歌曲編號（數字）"); return; }
+      if (missingNos.has(no) && !confirm(`⚠️ 編號 ${no} 先前查過：無此歌曲。\n請確認編號有沒有打錯，還是要點這首嗎？`)) return;
       const payload = {
         activityId, bus, userId: profile.userId, displayName: profile.displayName, nick: myNick(),
         id: `${myCode}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -352,6 +363,53 @@ window.PAGES["song"] = {
       });
       return list;
     }
+    // 編輯歌名/歌手共用工具列：查 AI 填欄位（不自動存）＋查音圓人工確認＋標記無此歌曲
+    function editToolsHtml(no) {
+      return `<div class="song-actions">
+            <button type="button" class="btn btn-ghost ai-lookup-btn" data-no="${esc(no)}">🤖 查 AI</button>
+            <button type="button" class="btn btn-ghost corp-lookup-btn" data-no="${esc(no)}">🔍 查音圓 ↗</button>
+            <button type="button" class="btn btn-ghost mark-missing-btn" data-no="${esc(no)}">🚫 無此歌曲</button>
+          </div>
+          <div class="song-ai-msg" hidden></div>`;
+    }
+    // scope: 編輯區塊元素；titleInput/singerInput: 該區塊的歌名/歌手欄位
+    function wireEditTools(scope, titleInput, singerInput, onMarked) {
+      if (!scope) return;
+      const msg = scope.querySelector(".song-ai-msg");
+      const showMsg = html => { if (msg) { msg.innerHTML = html; msg.hidden = !html; } };
+      const corpBtn = scope.querySelector(".corp-lookup-btn");
+      if (corpBtn) corpBtn.addEventListener("click", () => openSongLookup(songKeywordUrl(corpBtn.dataset.no)));
+      const aiBtn = scope.querySelector(".ai-lookup-btn");
+      if (aiBtn) aiBtn.addEventListener("click", async () => {
+        aiBtn.disabled = true; aiBtn.textContent = "🤖 AI 查詢中…";
+        showMsg("AI 搜尋中，約需幾秒…");
+        try {
+          const r = await lookupSongAi(activityId, aiBtn.dataset.no);
+          if (r && r.found && (r.title || r.singer)) {
+            if (r.title && titleInput) titleInput.value = r.title;
+            if (r.singer && singerInput) singerInput.value = r.singer;
+            showMsg(`🤖 AI 查到：<strong>${esc(r.title || "（無歌名）")}</strong>${r.singer ? "｜" + esc(r.singer) : ""}` +
+              `${r.note ? `<br>依據：${esc(r.note)}` : ""}<br>⚠️ AI 可能答錯，請按「🔍 查音圓」確認正確後再按儲存。`);
+          } else {
+            showMsg(`🤖 AI 查不到編號 ${esc(aiBtn.dataset.no)}${r && r.note ? "（" + esc(r.note) + "）" : ""}。` +
+              `請按「🔍 查音圓」確認；音圓也沒有的話，按「🚫 無此歌曲」記下來，下次有人輸入會直接提示。`);
+          }
+        } catch (e) {
+          showMsg("🤖 " + esc(e.message || "AI 查詢失敗") + "。可按「🔍 查音圓」人工查詢。");
+        } finally { aiBtn.disabled = false; aiBtn.textContent = "🤖 查 AI"; }
+      });
+      const markBtn = scope.querySelector(".mark-missing-btn");
+      if (markBtn) markBtn.addEventListener("click", async () => {
+        if (!confirm(`確定編號 ${markBtn.dataset.no} 無此歌曲？\n記下來後，下次有人輸入這個編號會直接跳出「無此歌曲」提示。`)) return;
+        markBtn.disabled = true; markBtn.textContent = "記錄中…";
+        try {
+          await recordSongMissing(activityId, markBtn.dataset.no, true);
+          missingNos.add(String(markBtn.dataset.no));
+          if (onMarked) onMarked();
+          renderLists(); lastQueueHtml = ""; renderQueue();
+        } catch (e) { alert("記錄失敗：" + e.message); markBtn.disabled = false; markBtn.textContent = "🚫 無此歌曲"; }
+      });
+    }
     function renderLists() {
       const box = document.getElementById("songLists");
       if (!box) return;
@@ -366,7 +424,7 @@ window.PAGES["song"] = {
         const editing = editingListNo != null && String(editingListNo) === String(s.no);
         return `
         <div class="song-chip" data-no="${esc(s.no)}" data-title="${esc(s.title)}" data-singer="${esc(s.singer)}">
-          <div><span class="song-no">${esc(s.no)}</span> ${esc(s.title)}${s.singer ? `<span class="song-meta">｜${esc(s.singer)}</span>` : ""}</div>
+          <div><span class="song-no">${esc(s.no)}</span> ${esc(s.title)}${s.singer ? `<span class="song-meta">｜${esc(s.singer)}</span>` : ""}${missingNos.has(String(s.no)) ? ` <span class="song-badge missing-no">無此歌曲</span>` : ""}</div>
           ${missing
             ? `<button type="button" class="btn btn-ghost fill-btn" data-no="${esc(s.no)}">✏️ 補${!s.title ? "歌名" : "歌手"}</button>`
             : `<button type="button" class="edit-btn" data-no="${esc(s.no)}" aria-label="編輯歌名/歌手">✏️</button>`}
@@ -378,6 +436,7 @@ window.PAGES["song"] = {
             <input class="list-edit-title" placeholder="歌名" value="${esc(s.title || "")}">
             <input class="list-edit-singer" placeholder="歌手" value="${esc(s.singer || "")}">
           </div>
+          ${editToolsHtml(s.no)}
           <div class="song-actions">
             <button type="button" class="btn btn-primary save-list-info-btn" data-no="${esc(s.no)}">儲存</button>
             <button type="button" class="btn btn-ghost cancel-list-info-btn">取消</button>
@@ -399,6 +458,9 @@ window.PAGES["song"] = {
         openListEdit(b.dataset.no);
       }));
       box.querySelectorAll(".cancel-list-info-btn").forEach(b => b.addEventListener("click", () => { editingListNo = null; renderLists(); }));
+      box.querySelectorAll(".song-list-edit").forEach(wrap => wireEditTools(wrap,
+        wrap.querySelector(".list-edit-title"), wrap.querySelector(".list-edit-singer"),
+        () => { editingListNo = null; }));
       box.querySelectorAll(".save-list-info-btn").forEach(b => b.addEventListener("click", async () => {
         const wrap = b.closest(".song-list-edit");
         const title = wrap.querySelector(".list-edit-title").value.trim().slice(0, 60);
@@ -409,6 +471,7 @@ window.PAGES["song"] = {
           await saveSongInfo(activityId, bus, { songId: `no:${b.dataset.no}`, no: b.dataset.no, title, singer });
           catalogOverrides = catalogOverrides.filter(o => String(o.no) !== String(b.dataset.no))
             .concat([{ no: b.dataset.no, title, singer, updatedAt: new Date().toISOString() }]);
+          missingNos.delete(String(b.dataset.no)); // 存了歌名/歌手＝有這首歌，清掉無此歌曲記錄
           editingListNo = null; lastQueueHtml = "";
           renderLists(); renderQueue(); renderSingerChips();
         } catch (e) { alert("儲存失敗：" + e.message); b.disabled = false; b.textContent = "儲存"; }
@@ -419,6 +482,8 @@ window.PAGES["song"] = {
         document.getElementById("fNo").value = c.dataset.no;
         document.getElementById("fTitle").value = c.dataset.title;
         document.getElementById("fSinger").value = c.dataset.singer;
+        document.getElementById("sendMsg").textContent = missingNos.has(String(c.dataset.no))
+          ? `⚠️ 編號 ${c.dataset.no} 先前查過：無此歌曲。請確認編號有沒有打錯。` : "";
         document.getElementById("fNo").scrollIntoView({ behavior: "smooth", block: "center" });
       }));
     }
@@ -497,6 +562,12 @@ window.PAGES["song"] = {
         if (catJson !== JSON.stringify(catalogOverrides)) {
           catalogOverrides = ov.catalog || [];
           if (editingListNo == null) { renderLists(); renderSingerChips(); } // 編輯中不重畫，免得輸入被洗掉
+        }
+        const missSet = new Set((ov.missing || []).map(o => String(o.no)));
+        if (JSON.stringify([...missSet].sort()) !== JSON.stringify([...missingNos].sort())) {
+          missingNos = missSet;
+          if (editingListNo == null) renderLists();
+          if (editingId == null) lastQueueHtml = ""; // 排隊清單警示跟著更新；編輯中不重畫免洗掉輸入
         }
       }
       renderQueue();
@@ -593,6 +664,7 @@ window.PAGES["song"] = {
             <input class="edit-title" placeholder="歌名" value="${esc(x.title || "")}">
             <input class="edit-singer" placeholder="歌手" value="${esc(x.singer || "")}">
           </div>
+          ${editToolsHtml(x.no)}
           <div class="song-actions">
             <button type="button" class="btn btn-primary save-info-btn" data-id="${esc(x.id)}" data-no="${esc(x.no)}">儲存</button>
             <button type="button" class="btn btn-ghost cancel-info-btn">取消</button>
@@ -601,7 +673,7 @@ window.PAGES["song"] = {
           <div class="song-item">
             <div>${i != null ? `<span class="song-meta">${i + 1}.</span> ` : ""}<span class="song-no">${esc(x.no)}</span> ${esc(x.title || "")}
               ${x.singer ? `<span class="song-meta">｜${esc(x.singer)}</span>` : ""}
-              <span class="song-badge ${esc(x.status)}">${esc(badge)}</span></div>
+              <span class="song-badge ${esc(x.status)}">${esc(badge)}</span>${missingNos.has(String(x.no)) && x.status !== "missing" ? ` <span class="song-badge missing-no">⚠️ 無此歌曲（先前查無）</span>` : ""}</div>
             <div class="song-meta">${key ? `🎚️ ${esc(key)}｜` : ""}點歌：${esc(x.nick || "乘客")}${mine ? "（我）" : ""}</div>
             ${actions}
           </div>`;
@@ -634,7 +706,18 @@ window.PAGES["song"] = {
       const fin = document.getElementById("finishedBox");
       if (fin) fin.addEventListener("toggle", () => { finishedOpen = fin.open; lastQueueHtml = ""; });
       const undoBtn = document.getElementById("undoBtn");
-      if (undoBtn) undoBtn.addEventListener("click", () => { if (undoInfo) djApply(undoInfo.ops, true); });
+      if (undoBtn) undoBtn.addEventListener("click", () => {
+        if (!undoInfo) return;
+        // 復原「沒這首歌」的誤按時，一併清掉無此歌曲記錄
+        undoInfo.ops.forEach(op => {
+          const x = list.find(y => y.id === op.id);
+          if (x && op.status !== "missing" && missingNos.has(String(x.no))) {
+            missingNos.delete(String(x.no));
+            recordSongMissing(activityId, x.no, false).catch(() => {});
+          }
+        });
+        djApply(undoInfo.ops, true); renderLists();
+      });
       box.querySelectorAll(".st-btn").forEach(b => b.addEventListener("click", () => {
         if (b.classList.contains("btn-primary")) return; // 已經是這個狀態
         const actions = [{ id: b.dataset.id, status: b.dataset.st }];
@@ -645,6 +728,20 @@ window.PAGES["song"] = {
           if (nextSong && target && (target.status === "playing" || !now.length)) actions.push({ id: nextSong.id, status: "playing" });
         }
         djApply(actions);
+        // 遙控器的人查完標「沒這首歌」→ 記入無此歌曲資料庫，下次有人輸入直接提示；
+        // 標已輸入/正在唱/唱完了代表查到有歌，清掉記錄
+        const target = list.find(x => x.id === b.dataset.id);
+        if (target && /^\d{1,10}$/.test(String(target.no))) {
+          if (b.dataset.st === "missing") {
+            missingNos.add(String(target.no));
+            recordSongMissing(activityId, target.no, true).catch(() => {});
+            renderLists();
+          } else if (["queued", "playing", "done"].includes(b.dataset.st) && missingNos.has(String(target.no))) {
+            missingNos.delete(String(target.no));
+            recordSongMissing(activityId, target.no, false).catch(() => {});
+            renderLists();
+          }
+        }
       }));
       box.querySelectorAll(".cancel-btn").forEach(b => b.addEventListener("click", () => {
         if (!confirm("確定要取消這首嗎？")) return;
@@ -667,6 +764,11 @@ window.PAGES["song"] = {
         renderQueue();
       }));
       box.querySelectorAll(".edit-info-btn").forEach(b => b.addEventListener("click", () => { editingId = b.dataset.id; lastQueueHtml = ""; renderQueue(); }));
+      box.querySelectorAll(".song-item").forEach(itemEl => {
+        if (itemEl.querySelector(".ai-lookup-btn")) wireEditTools(itemEl,
+          itemEl.querySelector(".edit-title"), itemEl.querySelector(".edit-singer"),
+          () => { editingId = null; });
+      });
       box.querySelectorAll(".cancel-info-btn").forEach(b => b.addEventListener("click", () => { editingId = null; lastQueueHtml = ""; renderQueue(); }));
       box.querySelectorAll(".save-info-btn").forEach(b => b.addEventListener("click", async () => {
         const itemEl = b.closest(".song-item");
@@ -677,7 +779,8 @@ window.PAGES["song"] = {
         try {
           // 還沒送出的點歌直接改本機暫存；已上線的存 Cloudflare，全車＋大家常點同步（整欄取代，清空＝清掉填錯的）
           const out = readSongOutbox(); const hit = out.find(i => i.action === "requestSong" && i.payload.id === b.dataset.id);
-          if (hit) { hit.payload.title = title; hit.payload.singer = singer; writeSongOutbox(out); }
+          if (hit) { hit.payload.title = title; hit.payload.singer = singer; writeSongOutbox(out);
+            recordSongMissing(activityId, b.dataset.no, false).catch(() => {}); }
           else {
             await saveSongInfo(activityId, bus, { songId: b.dataset.id, no: b.dataset.no, title, singer });
             const at = new Date().toISOString();
@@ -686,6 +789,7 @@ window.PAGES["song"] = {
             catalogOverrides = catalogOverrides.filter(o => String(o.no) !== String(b.dataset.no))
               .concat([{ no: b.dataset.no, title, singer, updatedAt: at }]);
           }
+          missingNos.delete(String(b.dataset.no)); // 存了歌名/歌手＝有這首歌
           [mySongs, popular].forEach(list2 => list2.forEach(s2 => {
             if (String(s2.no) === String(b.dataset.no)) { s2.title = title; s2.singer = singer; }
           }));

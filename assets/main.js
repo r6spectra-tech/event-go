@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261221-145";
+const ASSETS_VERSION = "20261221-146";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1910,6 +1910,10 @@ function songLookupUrl(lang, nav) {
 function songSingerUrl(name) {
   return "https://song.corp.com.tw/singer.aspx?company=" + encodeURIComponent("音圓") + "&singer=" + encodeURIComponent(String(name || "").trim());
 }
+// 依編號查音圓（編輯歌名/歌手時人工確認 AI 結果用）
+function songKeywordUrl(no) {
+  return "https://song.corp.com.tw/songs.aspx?company=" + encodeURIComponent("音圓") + "&keyword=" + encodeURIComponent(String(no || "").trim());
+}
 // 歌手搜尋歷史（本機）：[{name,count,at}]，最近在前
 function readSingerHistory() { try { const v = JSON.parse(localStorage.getItem("songSingerHistory") || "[]"); return Array.isArray(v) ? v : []; } catch (e) { return []; } }
 function recordSingerHistory(name) {
@@ -1934,11 +1938,19 @@ function hotSingers(popular) {
 async function fetchSongInfoOverrides(activityId, bus) {
   try {
     const r = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-info?bus=${encodeURIComponent(bus)}`, { auth: true });
-    return { items: (r && r.items) || [], catalog: (r && r.catalog) || [] };
+    return { items: (r && r.items) || [], catalog: (r && r.catalog) || [], missing: (r && r.missing) || [] };
   } catch (e) { return null; }
 }
 async function saveSongInfo(activityId, bus, item) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-info`, { method: "POST", auth: true, body: Object.assign({ bus }, item) });
+}
+// 編輯時查 AI（Gemini 搜尋）：回 {found,title,singer,note}，只填欄位、人工查音圓確認後才儲存
+async function lookupSongAi(activityId, no) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-lookup-ai`, { method: "POST", auth: true, body: { no } });
+}
+// 無此歌曲記錄：遙控器的人標「沒這首歌」寫入；之後查到有歌就清掉
+async function recordSongMissing(activityId, no, missing) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-missing`, { method: "POST", auth: true, body: { no, missing: missing !== false } });
 }
 const SONG_STATUS_LABEL = { pending: "排隊中", queued: "已輸入", playing: "正在唱", done: "唱完了", missing: "沒這首歌", cancelled: "已取消", cleared: "已清空" };
 const SONG_CLEAR_MINUTES_PER_SONG = 5; // 遙控器交出後：排隊首數 × 5 分鐘沒人接手就清空
