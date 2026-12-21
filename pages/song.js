@@ -67,6 +67,16 @@ window.PAGES["song"] = {
     .song-compact .ord.pending { background:#fff3e0; color:#c2632f; }
     .song-first { border:2px solid #e7c77a; background:#fffaf0; border-radius:12px; padding:10px; margin-bottom:8px; }
     .song-first .song-actions button { flex:1; padding:12px; font-size:1rem; font-weight:700; }
+    .song-first.syncing, .song-item.syncing { border-color:#c9ced6; background:#eef0f3; color:#777; }
+    .song-first.syncing .song-no, .song-item.syncing .song-no, .song-compact.syncing .song-no { color:#777; }
+    .song-first.syncing .song-actions button:disabled { background:#d8dce2; border-color:#c9ced6; color:#777; cursor:default; opacity:1; }
+    .song-item.syncing { border-radius:12px; padding-left:10px; padding-right:10px; }
+    .song-compact.syncing { background:#eef0f3; color:#777; border-radius:10px; padding-left:8px; padding-right:8px; }
+    .song-badge.syncing { background:#d8dce2; color:#666; }
+    .song-flow.syncing { filter:saturate(.3) brightness(.82); }
+    .song-flow.syncing::before, .song-flow.syncing::after, .song-flow.syncing .shine { animation-play-state:paused; }
+    .song-card.syncing { background:#eef0f3; color:#777; }
+    .song-control-row button:disabled { opacity:.45; }
     .song-collapsed { margin-top:12px; border:1.5px dashed #ccc; border-radius:12px; padding:10px 12px; background:#fafafa; }
     .song-collapsed summary { cursor:pointer; color:#666; font-weight:700; font-size:.9rem; }
     .song-grey { color:#888; }
@@ -155,6 +165,29 @@ window.PAGES["song"] = {
     let remoteMsg = "";
     let missingOpen = false, endedOpenRemote = false;
     const lastBoxHtml = {};
+    // 遙控台全部樂觀更新＋灰底同步鎖：已上機/無此歌曲/上一首/下一首/結束/復原都先照新狀態顯示並灰底停用，
+    // 公開清單還沒同步到、讀到舊資料也不會被拉回造成一上一下。已上機先灰底留在原位（holding），
+    // 送出後移到已上機灰底（locked），之後轉 silent 只留防跳鎖不擋操作；確認到事件或送出失敗才解除。
+    // 存 localStorage，關掉重開也不跳。
+    const statusSyncKey = `songStatusSync:${activityId}:${bus}`;
+    let statusSync = (() => {
+      try {
+        const raw = JSON.parse(localStorage.getItem(statusSyncKey) || localStorage.getItem(`songQueuedSync:${activityId}:${bus}`) || "{}");
+        const out = {};
+        Object.entries(raw).forEach(([id, v]) => {
+          if (v && Number(v.at) > Date.now() - 10 * 60000) out[id] = {
+            at: Number(v.at), status: v.status || "queued",
+            phase: ["holding", "locked", "silent"].includes(v.phase) ? v.phase : "holding",
+          };
+        });
+        return out;
+      } catch (e) { return {}; }
+    })();
+    const saveStatusSync = () => { try { localStorage.setItem(statusSyncKey, JSON.stringify(statusSync)); } catch (e) {} };
+    const isSyncingId = id => !!(statusSync[id] && statusSync[id].phase !== "silent");
+    const anyGraySync = () => Object.values(statusSync).some(v => v.phase !== "silent");
+    let lastStatusSyncRefresh = 0;
+    let pauseSyncing = false, timerSyncing = false, djSyncing = false;
 
     async function main() {
       if (!activityId) { app.innerHTML = `<div class="empty">缺少活動代碼</div>`; return; }
@@ -175,6 +208,15 @@ window.PAGES["song"] = {
       every(10000, () => { if (document.visibilityState === "visible") { refreshQueue(); refreshDj(); } });
       every(3000, () => flushSongOutbox(() => alive() && renderQueue()));
       every(4000, () => { if (undoInfo && undoInfo.expires <= Date.now()) { undoInfo = null; renderQueue(); } });
+      every(500, () => { // 已上機同步中：定時確認公開清單，灰底到確認/逾時才解除
+        if (!Object.keys(statusSync).length) return;
+        const changed = reconcileStatusSync();
+        if (changed) { Object.keys(lastBoxHtml).forEach(k => delete lastBoxHtml[k]); renderQueue(); }
+        if (document.visibilityState === "visible" && Date.now() - lastStatusSyncRefresh >= 2000) {
+          lastStatusSyncRefresh = Date.now();
+          refreshQueue();
+        }
+      });
       every(1000, () => { if (readSongOutbox().some(i => i.notBefore && i.notBefore > Date.now() - 1000)) renderQueue(); }); // 倒數秒數
       every(1000, () => { // 計時器秒數直接更新按鈕文字，不重畫整頁
         if (!songTimer || !songTimer.startedAt) return;
@@ -617,7 +659,7 @@ window.PAGES["song"] = {
         const singer = wrap.querySelector(".list-edit-singer").value.trim().slice(0, 60);
         const durationSec = readDurationField(wrap);
         if (!title && !singer && durationSec == null) { alert("請至少填歌名或歌手"); return; }
-        b.disabled = true; b.textContent = "儲存中…";
+        b.disabled = true; b.textContent = "儲存中…"; { const it=b.closest(".song-item,.song-compact,.song-first,.song-list-edit"); if(it) it.classList.add("syncing"); }
         try {
           await saveSongInfo(activityId, bus, { songId: `no:${b.dataset.no}`, no: b.dataset.no, title, singer, durationSec });
           catalogOverrides = catalogOverrides.filter(o => String(o.no) !== String(b.dataset.no))
@@ -644,6 +686,7 @@ window.PAGES["song"] = {
     // 告訴送出暫存：這台車現在有沒有人拿遙控器（沒有就先不上傳點歌）
     const setDjPresent = () => { window.SONG_DJ_PRESENT = window.SONG_DJ_PRESENT || {}; window.SONG_DJ_PRESENT[`${activityId}:${bus}`] = !!dj; };
     async function refreshDj() {
+      if (djSyncing) return; // 樂觀更新同步中，不被舊資料蓋掉
       const had = !!dj;
       try { dj = await fetchSongDj(activityId, bus); } catch (e) {}
       setDjPresent();
@@ -667,14 +710,21 @@ window.PAGES["song"] = {
           <p class="text-small" style="margin:6px 0 0; color:#888;">拿遙控器的人：坐司機旁邊，用遙控器幫大家輸入歌曲</p>`;
       }
       box.innerHTML = (msg ? `<p style="margin:0 0 8px; color:var(--stamp); font-weight:700;">${msg}</p>` : "") + html;
-      const c = document.getElementById("claimDj"); if (c) c.addEventListener("click", claimDj);
-      const r = document.getElementById("releaseDj"); if (r) r.addEventListener("click", releaseDj);
+      box.style.background = djSyncing ? "#eef0f3" : "";
+      box.style.color = djSyncing ? "#777" : "";
+      const c = document.getElementById("claimDj"); if (c) { c.disabled = djSyncing; if (djSyncing) c.textContent = "同步中…"; c.addEventListener("click", claimDj); }
+      const r = document.getElementById("releaseDj"); if (r) { r.disabled = djSyncing; if (djSyncing) r.textContent = "同步中…"; r.addEventListener("click", releaseDj); }
     }
     async function claimDj() {
-      renderDj("處理中…");
+      if (djSyncing) return;
+      const prevDj = dj;
+      dj = { u: myCode, nick: myNick() }; // 樂觀更新＋灰底同步中
+      djSyncing = true; setDjPresent(); renderDj("同步中…"); renderQueue();
       try {
         const res = await apiClaimSongDj({ activityId, bus, userId: profile.userId, displayName: profile.displayName, nick: myNick() });
+        djSyncing = false;
         if (res.status === "occupied") {
+          dj = prevDj; setDjPresent();
           await refreshDj();
           renderDj(`目前是 ${esc(res.dj && res.dj.nick || "其他人")} 拿著遙控器，請他先交出，你才能接手`);
           return;
@@ -686,23 +736,25 @@ window.PAGES["song"] = {
         remoteTab = "pending"; if (document.getElementById("panel-remote")) setTab("remote");
         flushSongOutbox(() => alive() && refreshQueue());
         renderQueue();
-      } catch (e) { renderDj("沒有成功：" + esc(e.message)); }
+      } catch (e) { djSyncing = false; dj = prevDj; setDjPresent(); renderDj("沒有成功：" + esc(e.message)); renderQueue(); }
     }
     async function releaseDj() {
+      if (djSyncing) return;
       const mine = amDj();
+      const prevDj = dj;
       const n = deriveSongQueue(baseEvents()).filter(x => x.status === "pending" || x.status === "queued").length;
       const warn = n ? `\n\n交出後暫停排隊；目前排隊的 ${n} 首，如果 ${n * SONG_CLEAR_MINUTES_PER_SONG} 分鐘內沒人接手就會清空。` : "";
       if (!confirm((mine ? "確定要交出遙控器嗎？" : "確定要收回遙控器嗎？") + warn)) return;
+      dj = null; djSyncing = true; setDjPresent(); renderDj("同步中…"); renderQueue(); // 樂觀更新＋灰底
       try {
         await clearPause();
         await apiReleaseSongDj({ activityId, bus, userId: profile.userId });
-        dj = null;
-        setDjPresent();
+        djSyncing = false;
         try { localStorage.removeItem("pub:song-dj"); } catch (e) {}
         renderDj(mine ? "你已交出遙控器" : "已收回遙控器");
         refreshQueue();
         renderQueue();
-      } catch (e) { renderDj("沒有成功：" + esc(e.message)); }
+      } catch (e) { djSyncing = false; dj = prevDj; setDjPresent(); renderDj("沒有成功：" + esc(e.message)); renderQueue(); }
     }
 
     // ---------- 點歌清單 ----------
@@ -716,7 +768,7 @@ window.PAGES["song"] = {
           catalogOverrides = ov.catalog || [];
           if (editingListNo == null) { renderLists(); renderSingerChips(); } // 編輯中不重畫，免得輸入被洗掉
         }
-        if (ov.playback) {
+        if (ov.playback && !pauseSyncing) { // 暫停樂觀更新同步中，不被舊資料蓋掉
           const wasPaused = playback.paused;
           playback = ov.playback;
           // 別人按了暫停/播放：本機計時跟著停/繼續（歌沒在唱不累計）
@@ -746,23 +798,55 @@ window.PAGES["song"] = {
       }
       renderQueue();
     }
+    // 遙控台同步鎖的確認/逾時處理；回傳是否有變化（需要重畫）
+    function reconcileStatusSync() {
+      const ids = Object.keys(statusSync);
+      if (!ids.length) return false;
+      const outbox = readSongOutbox().filter(i => i.action === "setSongStatus" &&
+        i.payload.activityId === activityId && i.payload.bus === bus);
+      let changed = false;
+      ids.forEach(id => {
+        const lock = statusSync[id];
+        const age = Date.now() - lock.at;
+        const confirmed = events.some(e => e.type === "status" && String(e.id) === String(id) &&
+          e.status === lock.status && Number(e.t) >= lock.at - 10000);
+        const mine = outbox.filter(i => String(i.payload.id) === String(id) && i.payload.status === lock.status);
+        if (confirmed || age > 10 * 60000) { delete statusSync[id]; changed = true; }
+        else if (mine.length && mine.every(i => i.failed)) {
+          delete statusSync[id]; changed = true;
+          remoteMsg = "剛剛的操作沒有送成功，請再按一次。";
+        } else if (lock.phase === "holding" && ((!mine.length && age >= 2500) || age >= 7000)) {
+          lock.phase = "locked"; changed = true; // 已上機：移到已上機灰底
+        } else if (lock.phase === "locked" && !mine.length && age >= 3500) {
+          lock.phase = "silent"; changed = true; // 灰底解除，只留防跳鎖不擋操作
+        }
+      });
+      if (changed) saveStatusSync();
+      return changed;
+    }
     // 公開表上的事件，加上手機上還沒送出的狀態變更（點歌人剛按的，先照實際效果顯示）
     function baseEvents() {
+      reconcileStatusSync();
       const extra = readSongOutbox()
         .filter(i => i.action === "setSongStatus" && i.payload.activityId === activityId && i.payload.bus === bus)
+        // holding 期間先留在待輸入灰底，不讓 outbox 的樂觀更新把歌先移走又被舊資料拉回
+        .filter(i => !(i.payload.status === "queued" && statusSync[i.payload.id] && statusSync[i.payload.id].phase === "holding"))
         .map((i, n) => ({ type: "status", id: i.payload.id, status: i.payload.status, t: (Number(String(i.key).split("-")[0]) || Date.now()) + n / 1000 }));
       const maxT = events.reduce((m, e) => Math.max(m, Number(e.t) || 0), 0);
       // 本機的變更一定排在公開表已知事件之後
       const edits = infoOverrides.map(o => ({ type: "edit", id: o.songId, title: o.title || "", singer: o.singer || "", t: Date.parse(o.updatedAt) || 0 }));
       // 依曲號的全域資料（大家常點補的）也套到排隊清單；同一首的個別補填排在後面、同時間以個別為準
       const catEdits = catalogOverrides.map(o => ({ type: "edit", no: o.no, title: o.title || "", singer: o.singer || "", t: Date.parse(o.updatedAt) || 0 }));
-      return events.concat(catEdits, edits, extra.map((e, n) => Object.assign(e, { t: Math.max(e.t, maxT + 1 + n) })));
+      // locked/silent：公開清單還沒同步到也維持樂觀新狀態，不被舊資料拉回
+      const locks = Object.entries(statusSync).filter(([, v]) => v.phase !== "holding")
+        .map(([id, v], n) => ({ type: "status", id, status: v.status, t: maxT + 1000 + n }));
+      return events.concat(catEdits, edits, extra.map((e, n) => Object.assign(e, { t: Math.max(e.t, maxT + 1 + n) })), locks);
     }
 
     // 點歌人改狀態：送出，並記下「改之前」的樣子，讓誤按時可以一鍵復原
     let undoInfo = null;
     const UNDO_MS = 20000;
-    function djApply(actions, isUndo) {
+    function djApply(actions, isUndo, opts) {
       const before = {};
       const beforeList = deriveSongQueue(baseEvents());
       beforeList.forEach(x => { before[x.id] = x.status; });
@@ -770,6 +854,13 @@ window.PAGES["song"] = {
       const after = {};
       deriveSongQueue(baseEvents().concat(actions.map((a, i) => ({ type: "status", id: a.id, status: a.status, t: t + i }))))
         .forEach(x => { after[x.id] = x.status; });
+      // 遙控台全部樂觀更新＋灰底：每個狀態操作都建立同步鎖，新狀態取代舊鎖。
+      // 只有「已上機」先 holding 灰底留在原位；其他立刻移到新位置灰底（locked）。
+      actions.forEach(a => {
+        statusSync[a.id] = { at: Date.now(), status: a.status,
+          phase: (opts && opts.holdQueued && a.status === "queued") ? "holding" : "locked" };
+      });
+      saveStatusSync();
       actions.forEach(a => queueSongAction("setSongStatus", { activityId, bus, userId: profile.userId, id: a.id, status: a.status }));
       const changed = Object.keys(after).filter(id => before[id] !== after[id]);
       if (!isUndo && changed.length) {
@@ -803,12 +894,14 @@ window.PAGES["song"] = {
       const t = songTimer, sec = timerElapsedSec();
       songTimer = null;
       if (sec < 1) return;
+      timerSyncing = true; // 樂觀灰底：記錄中控制列停用
       try {
         await saveSongState(activityId, bus, { action: "duration", songId: t.songId, no: t.no, title: t.title, singer: t.singer, durationSec: sec });
         catalogOverrides = catalogOverrides.filter(o => String(o.no) !== String(t.no))
           .concat([{ no: t.no, title: t.title, singer: t.singer, durationSec: sec, updatedAt: new Date().toISOString() }]);
         remoteMsg = `⏱ 已記錄 ${t.no}${t.title ? " " + t.title : ""} ${songDurationText(sec)}（${sec} 秒）`;
       } catch (e) { remoteMsg = "⏱ 秒數記錄失敗：" + e.message; }
+      finally { timerSyncing = false; }
     }
     async function clearPause() {
       if (!playback.paused) return;
@@ -816,17 +909,19 @@ window.PAGES["song"] = {
       try { await saveSongState(activityId, bus, { action: "pause", paused: false, songId: "" }); } catch (e) {}
     }
     async function togglePause(nowSong) {
-      if (!nowSong) return;
+      if (!nowSong || pauseSyncing) return;
       const next = !isPausedNow(nowSong);
       const prev = playback;
-      playback = { paused: next, songId: nowSong.id };
+      playback = { paused: next, songId: nowSong.id }; // 樂觀更新＋灰底同步中
+      pauseSyncing = true;
       if (songTimer && songTimer.songId === nowSong.id) {
         if (next && songTimer.startedAt) { songTimer.accumMs += Date.now() - songTimer.startedAt; songTimer.startedAt = null; }
         else if (!next && !songTimer.startedAt) songTimer.startedAt = Date.now();
       }
       renderQueue();
       try { await saveSongState(activityId, bus, { action: "pause", paused: next, songId: nowSong.id }); }
-      catch (e) { playback = prev; alert("暫停切換失敗：" + e.message); renderQueue(); }
+      catch (e) { playback = prev; alert("暫停切換失敗：" + e.message); }
+      finally { pauseSyncing = false; renderQueue(); }
     }
     let lastRenderedClap = { songId: null, total: 0 };
     function spawnClapFloats(n) {
@@ -905,7 +1000,7 @@ window.PAGES["song"] = {
       const prevDone = doneList[0] || null;
       const nextSong = queuedList[0] || pendingList[0] || null;
 
-      const badgeText = x => x.status === "sending" ? "送出中…" : x.status === "failed" ? "送出失敗"
+      const badgeText = x => isSyncingId(x.id) ? `${SONG_STATUS_LABEL[statusSync[x.id].status] || statusSync[x.id].status}・同步中` : x.status === "sending" ? "送出中…" : x.status === "failed" ? "送出失敗"
         : x.status === "held" ? "尚未排隊" : x.status === "waiting" ? `⏳ ${x.waitSec} 秒後送出`
         : SONG_STATUS_LABEL[x.status] || x.status;
       const clapOf = x => clapsById[x.id] || { total: 0, myCount: 0, recent: [] };
@@ -935,14 +1030,14 @@ window.PAGES["song"] = {
       };
       // 緊湊列（正在播/遙控台清單）：編號圈＋曲號歌名＋歌手點歌人
       const compactRow = (x, ord, ordClass, extra) => `
-        <div class="song-compact${["done", "missing", "cancelled", "cleared"].includes(x.status) ? " song-grey" : ""}">
+        <div class="song-compact${isSyncingId(x.id) ? " syncing" : ""}${["done", "missing", "cancelled", "cleared"].includes(x.status) ? " song-grey" : ""}">
           ${ord != null ? `<span class="ord ${ordClass || ""}">${ord}</span>` : ""}
-          <div class="grow"><div>${titleLine(x)}</div>${metaLine(x)}${editBlock(x)}</div>
+          <div class="grow"><div>${titleLine(x)}${isSyncingId(x.id) ? ` <span class="song-badge syncing">同步中</span>` : ""}</div>${metaLine(x)}${editBlock(x)}</div>
           ${extra || ""}
         </div>`;
       const fullItem = (x, actions) => `
-        <div class="song-item${["done", "missing", "cancelled", "cleared"].includes(x.status) ? " song-grey" : ""}">
-          <div>${titleLine(x)} <span class="song-badge ${esc(x.status)}">${esc(badgeText(x))}</span></div>
+        <div class="song-item${isSyncingId(x.id) ? " syncing" : ""}${["done", "missing", "cancelled", "cleared"].includes(x.status) ? " song-grey" : ""}">
+          <div>${titleLine(x)} <span class="song-badge ${isSyncingId(x.id) ? "syncing" : esc(x.status)}">${esc(badgeText(x))}</span></div>
           ${metaLine(x)}
           ${actions || ""}
           ${editBlock(x)}
@@ -963,28 +1058,30 @@ window.PAGES["song"] = {
         </div>` : "";
 
       // 正在播光影區塊（正在播頁含鼓掌；遙控台含控制列）
+      const controlSyncing = anyGraySync() || pauseSyncing || timerSyncing;
       const flowHtml = withControls => {
-        if (!nowSong) return `<div class="song-card"><h3>🎤 目前沒有正在唱的歌</h3>
+        if (!nowSong) return `<div class="song-card${controlSyncing ? " syncing" : ""}"><h3>🎤 目前沒有正在唱的歌${controlSyncing ? "・同步中" : ""}</h3>
           <p class="text-small">${queuedList.length ? `已上機 ${queuedList.length} 首等唱${withControls && canControl ? "，按「下一首」開始" : ""}。`
             : pendingList.length ? `有 ${pendingList.length} 首等輸入機台。` : "還沒有人點歌，到「點歌」頁送出第一首吧。"}</p>
           ${withControls && canControl ? `<div class="song-control-row" style="border-top:none; margin-top:6px; padding-top:0;">
-            <button type="button" class="prev-btn" ${prevDone ? "" : "disabled"} style="border-color:var(--line); color:var(--ink); background:#fff;">⏮ 上一首</button>
-            <button type="button" class="main next-btn" ${queuedList.length ? "" : "disabled"} style="background:var(--ink); color:#fff;">下一首 ⏭</button>
+            <button type="button" class="prev-btn" ${prevDone && !controlSyncing ? "" : "disabled"} style="border-color:var(--line); color:var(--ink); background:#fff;">⏮ 上一首</button>
+            <button type="button" class="main next-btn" ${queuedList.length && !controlSyncing ? "" : "disabled"} style="background:var(--ink); color:#fff;">下一首 ⏭</button>
           </div>` : ""}</div>`;
         const clap = clapOf(nowSong);
         const timing = songTimer && songTimer.songId === nowSong.id;
-        return `<div class="song-flow${paused ? " paused" : ""}" data-palette="${songPalette(nowSong.no, prevDone && prevDone.no)}">
+        const flowSyncing = isSyncingId(nowSong.id) || pauseSyncing;
+        return `<div class="song-flow${paused ? " paused" : ""}${flowSyncing ? " syncing" : ""}" data-palette="${songPalette(nowSong.no, prevDone && prevDone.no)}">
           <div class="shine"></div>
-          <span class="song-badge ${paused ? "" : "playing"}">${paused ? "⏸ 暫停中" : "🎤 正在播"}</span>
+          <span class="song-badge ${paused ? "" : "playing"}">${paused ? "⏸ 暫停中" : "🎤 正在播"}${flowSyncing ? "・同步中" : ""}</span>
           <div class="now-title">${esc(nowSong.no)} ${esc(nowSong.title || "")}</div>
           <div class="now-meta">${nowSong.singer ? esc(nowSong.singer) + "｜" : ""}點歌：${esc(nowSong.nick || "乘客")}${songKeyText(nowSong) ? "｜🎚️ " + esc(songKeyText(nowSong)) : ""}${durationHtml(nowSong.no)}</div>
           ${paused ? `<div class="paused-big">暫 停 中</div>` : ""}
-          <div class="now-meta" style="margin-top:6px;">${nextSong ? `下一首：${esc(nextSong.no)} ${esc(nextSong.title || "")}${nextSong.status === "pending" ? "（等輸入機台）" : ""}` : "下一首：還沒有"}</div>
+          <div class="now-meta" style="margin-top:6px;">${nextSong ? `下一首：${esc(nextSong.no)} ${esc(nextSong.title || "")}${nextSong.status === "pending" ? "（等輸入機台）" : ""}` : "最後一首，唱完按「結束」"}</div>
           ${withControls ? `<div class="song-control-row">
-            <button type="button" class="prev-btn" ${prevDone ? "" : "disabled"}>⏮ 上一首</button>
-            <button type="button" class="main pause-btn${paused ? " resume" : ""}">${paused ? "▶ 播放" : "❚❚ 暫停"}</button>
-            <button type="button" class="next-btn" ${queuedList.length ? "" : "disabled"}>下一首 ⏭</button>
-            <button type="button" class="timer-btn${timing ? " timing" : ""}">${timing ? `⏱ ${songDurationText(timerElapsedSec()) || "0:00"}` : "⏱ 計時"}</button>
+            <button type="button" class="prev-btn" ${prevDone && !controlSyncing ? "" : "disabled"}>⏮ 上一首</button>
+            <button type="button" class="main pause-btn${paused ? " resume" : ""}" ${controlSyncing ? "disabled" : ""}>${paused ? "▶ 播放" : "❚❚ 暫停"}</button>
+            <button type="button" class="next-btn" ${controlSyncing ? "disabled" : ""}>${queuedList.length ? "下一首 ⏭" : "結束 ⏹"}</button>
+            <button type="button" class="timer-btn${timing ? " timing" : ""}" ${controlSyncing ? "disabled" : ""}>${timing ? `⏱ ${songDurationText(timerElapsedSec()) || "0:00"}` : "⏱ 計時"}</button>
           </div>` : `<div class="song-clap-row">
             <div style="flex:1; min-width:0;">
               <div class="clap-total" style="font-size:1.3rem; font-weight:800;">👏 ${clap.total}</div>
@@ -1002,7 +1099,7 @@ window.PAGES["song"] = {
         .sort((a, b) => Number(a.t) - Number(b.t));
       const myHtml = remoteBar + (myList.length ? myList.map(x => {
         let actions = "";
-        if (x.status === "pending" || x.status === "held")
+        if ((x.status === "pending" || x.status === "held") && !statusSync[x.id])
           actions += `<div class="song-actions"><button type="button" class="btn btn-ghost cancel-btn" data-id="${esc(x.id)}">取消我點的這首</button></div>`;
         if (x.status === "held" || x.status === "waiting")
           actions += `<div class="song-actions"><button type="button" class="btn btn-ghost unqueue-btn" data-id="${esc(x.id)}">取消（還沒${x.status === "held" ? "排隊" : "送出"}）</button></div>`;
@@ -1052,25 +1149,25 @@ window.PAGES["song"] = {
             <button type="button" class="btn btn-ghost" data-rtab="onmachine">已上機等唱 ${queuedList.length} 首</button>
           </div>
           ${waitList.length ? waitList.map((x, i) => i === 0 ? `
-            <div class="song-first">
-              <div>${titleLine(x)} <span class="song-badge pending">${esc(badgeText(x))}</span></div>
+            <div class="song-first${isSyncingId(x.id) ? " syncing" : ""}">
+              <div>${titleLine(x)} <span class="song-badge ${isSyncingId(x.id) ? "syncing" : "pending"}">${esc(badgeText(x))}</span></div>
               ${metaLine(x)}
               ${["sending", "waiting", "failed"].includes(x.status)
                 ? `<div class="song-meta" style="margin-top:6px;">送出後就能輸入機台</div>`
                 : `<div class="song-actions">
-                <button type="button" class="btn btn-ghost st-btn" data-id="${esc(x.id)}" data-st="missing">✕ 無此歌曲</button>
-                <button type="button" class="btn btn-primary st-btn" data-id="${esc(x.id)}" data-st="queued">✓ 已上機</button>
+                <button type="button" class="btn btn-ghost st-btn" data-id="${esc(x.id)}" data-st="missing" ${isSyncingId(x.id) ? "disabled" : ""}>✕ 無此歌曲</button>
+                <button type="button" class="btn btn-primary st-btn" data-id="${esc(x.id)}" data-st="queued" ${isSyncingId(x.id) ? "disabled" : ""}>${isSyncingId(x.id) ? "✓ 已上機・同步中" : "✓ 已上機"}</button>
               </div>`}
-              ${editBtn(x) ? `<div class="song-actions">${editBtn(x)}</div>` : ""}
+              ${!isSyncingId(x.id) && editBtn(x) ? `<div class="song-actions">${editBtn(x)}</div>` : ""}
               ${editBlock(x)}
             </div>` : compactRow(x, queuedList.length + i + 1, "pending", editBtnSmall(x))).join("")
             : `<div class="text-small">沒有等輸入機台的歌</div>`}
           <details class="song-collapsed" id="missingBoxRemote"${missingOpen ? " open" : ""}>
-            <summary>✕ 無此歌曲（${missingList.length}）⌄ 點開</summary>
+            <summary>✕ 無此歌曲（${missingList.length}）${missingList.some(x => isSyncingId(x.id)) ? "・同步中" : ""} ⌄ 點開</summary>
             ${missingList.length ? missingList.map(x => fullItem(x, `<div class="song-actions">
-                <button type="button" class="btn btn-ghost st-btn" data-id="${esc(x.id)}" data-st="pending">↩️ 復原誤按</button>
+                <button type="button" class="btn btn-ghost st-btn" data-id="${esc(x.id)}" data-st="pending" ${isSyncingId(x.id) ? "disabled" : ""}>↩️ 復原誤按</button>
                 <button type="button" class="btn btn-ghost corp-lookup-btn2" data-no="${esc(x.no)}">🔍 查音圓</button>
-                ${editBtn(x)}
+                ${isSyncingId(x.id) ? "" : editBtn(x)}
               </div>`)).join("") : `<div class="text-small" style="padding:6px 0;">輸入機台時查無編號的歌會移到這裡，不佔排隊。</div>`}
           </details>
         </div>`;
@@ -1084,9 +1181,9 @@ window.PAGES["song"] = {
           ${queuedList.length ? queuedList.map((x, i) => compactRow(x, i + 1, "onmachine", editBtnSmall(x))).join("")
             : `<div class="text-small">沒有已上機等唱的歌，先到「待輸入機台」把歌輸入機台。</div>`}
           <details class="song-collapsed" id="endedBoxRemote"${endedOpenRemote ? " open" : ""}>
-            <summary>✓ 已結束（${doneList.length}）已唱完 ⌄ 點開</summary>
+            <summary>✓ 已結束（${doneList.length}）已唱完${doneList.some(x => isSyncingId(x.id)) ? "・同步中" : ""} ⌄ 點開</summary>
             ${doneList.length ? doneList.slice(0, 30).map(x => compactRow(x, null, "",
-              `<span class="song-meta">${clapOf(x).total ? `👏 ${clapOf(x).total} ` : ""}</span>${editBtnSmall(x)}`)).join("")
+              `<span class="song-meta">${clapOf(x).total ? `👏 ${clapOf(x).total} ` : ""}</span>${isSyncingId(x.id) ? "" : editBtnSmall(x)}`)).join("")
               : `<div class="text-small" style="padding:6px 0;">唱完的歌會移到這裡。無此歌曲不在這裡，在「待輸入機台」最下面。</div>`}
           </details>
         </div>`;
@@ -1130,7 +1227,8 @@ window.PAGES["song"] = {
       if (endN) endN.addEventListener("toggle", () => { finishedOpen = endN.open; });
       const undoBtn = box.querySelector("#undoBtn");
       if (undoBtn) undoBtn.addEventListener("click", () => {
-        if (!undoInfo) return;
+        if (!undoInfo || undoBtn.disabled) return;
+        undoBtn.disabled = true; undoBtn.textContent = "↩️ 復原・同步中"; undoBtn.parentElement.style.background = "#eef0f3";
         undoInfo.ops.forEach(op => {
           const x = list.find(y => y.id === op.id);
           if (x && op.status !== "missing" && missingNos.has(String(x.no))) {
@@ -1156,12 +1254,15 @@ window.PAGES["song"] = {
       });
       const nextBtn = box.querySelector(".next-btn");
       if (nextBtn) nextBtn.addEventListener("click", async () => {
-        if (!queuedList.length) return; // 只拉已上機的第一首，不拉還沒輸入機台的
+        if (nextBtn.disabled) return;
+        if (!queuedList.length && !nowSong) return;
+        nextBtn.disabled = true; // 防連點；最後一首時這顆是「結束」
         if (songTimer && nowSong && songTimer.songId === nowSong.id) await recordTimer();
         await clearPause();
         const actions = [];
         if (nowSong) actions.push({ id: nowSong.id, status: "done" });
-        actions.push({ id: queuedList[0].id, status: "playing" });
+        // 只拉已上機的第一首，不拉還沒輸入機台的；沒有已上機＝最後一首，只結束目前這首
+        if (queuedList.length) actions.push({ id: queuedList[0].id, status: "playing" });
         djApply(actions);
       });
       const prevBtn = box.querySelector(".prev-btn");
@@ -1178,8 +1279,17 @@ window.PAGES["song"] = {
       if (clapBtn) clapBtn.addEventListener("click", () => clap(nowSong));
       box.querySelectorAll(".corp-lookup-btn2").forEach(b => b.addEventListener("click", () => openSongLookup(songKeywordUrl(b.dataset.no))));
       box.querySelectorAll(".st-btn").forEach(b => b.addEventListener("click", () => {
+        if (b.disabled || isSyncingId(b.dataset.id)) return; // 同步中灰底，防重複點
         if (b.classList.contains("btn-primary") && b.dataset.st !== "queued") return;
-        djApply([{ id: b.dataset.id, status: b.dataset.st }]);
+        { // 立刻灰底停用，不等重畫（已上機/無此歌曲/復原誤按都一樣）
+          const card = b.closest(".song-first, .song-item, .song-compact");
+          if (card) {
+            card.classList.add("syncing");
+            card.querySelectorAll(".st-btn").forEach(x => { x.disabled = true; });
+            b.textContent = `${b.textContent}・同步中`;
+          }
+        }
+        djApply([{ id: b.dataset.id, status: b.dataset.st }], false, { holdQueued: b.dataset.st === "queued" });
         const target = list.find(x => x.id === b.dataset.id);
         if (target && /^\d{1,10}$/.test(String(target.no))) {
           if (b.dataset.st === "missing") {
@@ -1230,7 +1340,7 @@ window.PAGES["song"] = {
         const singer = itemEl.querySelector(".edit-singer").value.trim().slice(0, 60);
         const durationSec = readDurationField(itemEl);
         if (!title && !singer && durationSec == null) { alert("請至少填歌名或歌手"); return; }
-        b.disabled = true; b.textContent = "儲存中…";
+        b.disabled = true; b.textContent = "儲存中…"; { const it=b.closest(".song-item,.song-compact,.song-first,.song-list-edit"); if(it) it.classList.add("syncing"); }
         try {
           const out = readSongOutbox(); const hit = out.find(i => i.action === "requestSong" && i.payload.id === b.dataset.id);
           if (hit) { hit.payload.title = title; hit.payload.singer = singer; writeSongOutbox(out);
