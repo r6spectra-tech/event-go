@@ -2970,7 +2970,7 @@ async function geminiSongLookup(env,no){
   // flash-lite 對 Google 搜尋 grounding 會回 404（模型不支援搜尋工具），
   // 查歌改以支援搜尋的 flash 為主，404/400 再依序換備用模型，不讓單一模型下線就全壞。
   const models=[...new Set([env.GEMINI_SONG_MODEL,"gemini-2.5-flash","gemini-3.1-flash-lite","gemini-3.5-flash-lite",env.GEMINI_MODEL,"gemini-2.5-flash-lite"].filter(Boolean))];
-  let lastStatus=0,lastDetail="";
+  let lastStatus=0,lastDetail="",sawQuota=false;
   for(const model of models){
     const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),25000);
     try{
@@ -2986,8 +2986,10 @@ async function geminiSongLookup(env,no){
         const errText=await res.text().catch(()=>"");
         try{ lastDetail=String(JSON.parse(errText)?.error?.message||"").slice(0,160); }catch(e){ lastDetail=errText.slice(0,160); }
         console.log("gemini song lookup http",model,res.status,lastDetail);
-        if(res.status===404||res.status===400) continue; // 模型不存在/不支援搜尋工具：換下一個
-        throw new ApiError(502,"AI 查詢失敗（HTTP "+res.status+(lastDetail?"："+lastDetail:"")+"），請用「查音圓」人工查詢");
+        if(res.status===429) sawQuota=true;
+        // 模型不存在/不支援搜尋工具、額度滿(429)、服務忙碌(503)：換備用模型再試（額度是分模型的）
+        if([400,404,429,503].includes(res.status)) continue;
+        throw new ApiError(502,"AI 查詢失敗（HTTP "+res.status+(lastDetail?"："+lastDetail:"")+"）");
       }
       const r=await res.json();
       const cand=(r.candidates||[])[0];
@@ -3002,7 +3004,9 @@ async function geminiSongLookup(env,no){
       throw new ApiError(502,"AI 查詢失敗或逾時，請用「查音圓」人工查詢");
     } finally{ clearTimeout(timer); }
   }
-  throw new ApiError(502,"AI 查詢失敗（HTTP "+lastStatus+(lastDetail?"："+lastDetail:"")+"），請用「查音圓」人工查詢");
+  if(sawQuota) throw new ApiError(429,"AI 免費額度暫時用完，請稍後再試");
+  if(lastStatus===503) throw new ApiError(503,"AI 服務忙碌中，請稍後再試");
+  throw new ApiError(502,"AI 查詢失敗（HTTP "+lastStatus+(lastDetail?"："+lastDetail:"")+"）");
 }
 const AI_REVIEW_RULE="你是活動照片牆的內容審查員。判斷內容是否含：色情/裸露/性暗示、暴力血腥、政治煽動、詐騙、仇恨或騷擾、未成年不當內容。泳裝/溫泉/一般旅遊照片不算違規。只回 JSON：{\"flagged\":true或false,\"reason\":\"簡短原因，沒違規填空字串\"}";
 async function aiReviewPhoto(env,bytes){
