@@ -366,7 +366,7 @@ window.PAGES["song"] = {
     // 編輯歌名/歌手共用工具列：查 AI 填欄位（不自動存）＋查音圓人工確認＋標記無此歌曲
     function editToolsHtml(no) {
       return `<div class="song-actions">
-            <button type="button" class="btn btn-ghost ai-lookup-btn" data-no="${esc(no)}">🤖 查 AI</button>
+            <button type="button" class="btn btn-ghost ai-lookup-btn" data-no="${esc(no)}">🤖 查歌手</button>
             <button type="button" class="btn btn-ghost corp-lookup-btn" data-no="${esc(no)}">🔍 查音圓 ↗</button>
             <button type="button" class="btn btn-ghost mark-missing-btn" data-no="${esc(no)}">🚫 無此歌曲</button>
           </div>
@@ -396,7 +396,7 @@ window.PAGES["song"] = {
           }
         } catch (e) {
           showMsg("🤖 " + esc(e.message || "AI 查詢失敗") + "。可按「🔍 查音圓」人工查詢。");
-        } finally { aiBtn.disabled = false; aiBtn.textContent = "🤖 查 AI"; }
+        } finally { aiBtn.disabled = false; aiBtn.textContent = "🤖 查歌手"; }
       });
       const markBtn = scope.querySelector(".mark-missing-btn");
       if (markBtn) markBtn.addEventListener("click", async () => {
