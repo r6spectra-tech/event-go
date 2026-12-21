@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261221-143";
+const ASSETS_VERSION = "20261221-144";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1899,6 +1899,44 @@ function checkRosterProblems(buses) {
    車上點歌（公開表 song-log / song-dj）
    ------------------------------------------------------------ */
 const SONG_LOOKUP_URL = "https://song.corp.com.tw/songs.aspx?company=" + encodeURIComponent("音圓") + "&lang=" + encodeURIComponent("國");
+// 音圓分類直達：語言 lang 單字代碼＋分類 nav，點了直接開該頁，不必在音圓站內一層層點（40 人同時開站很 lag）
+const SONG_LANGS = [["國","國語"],["台","台語"],["日","日文"],["英","英文"],["客","客家"],["粵","粵語"],["山","山地歌"],["兒","兒歌"]];
+const SONG_NAVS = ["新歌速遞","新歌合唱","新歌排行","點播排行","合唱排行","全部合唱","一字部","二字部","三字部","四字部","五字部","六字部","七字部","八字部","九字部","十字部","十字部以上"];
+function songLookupUrl(lang, nav) {
+  let u = "https://song.corp.com.tw/songs.aspx?company=" + encodeURIComponent("音圓") + "&lang=" + encodeURIComponent(lang || "國");
+  if (nav && nav !== "新歌速遞") u += "&nav=" + encodeURIComponent(nav);
+  return u;
+}
+function songSingerUrl(name) {
+  return "https://song.corp.com.tw/singer.aspx?company=" + encodeURIComponent("音圓") + "&singer=" + encodeURIComponent(String(name || "").trim());
+}
+// 歌手搜尋歷史（本機）：[{name,count,at}]，最近在前
+function readSingerHistory() { try { const v = JSON.parse(localStorage.getItem("songSingerHistory") || "[]"); return Array.isArray(v) ? v : []; } catch (e) { return []; } }
+function recordSingerHistory(name) {
+  name = String(name || "").trim().slice(0, 30); if (!name) return readSingerHistory();
+  const list = readSingerHistory(); const hit = list.find(x => x.name === name);
+  if (hit) { hit.count = (hit.count || 1) + 1; hit.at = Date.now(); } else list.unshift({ name, count: 1, at: Date.now() });
+  list.sort((a, b) => b.at - a.at);
+  const out = list.slice(0, 12);
+  try { localStorage.setItem("songSingerHistory", JSON.stringify(out)); } catch (e) {}
+  return out;
+}
+// 熱門歌手：大家常點的原唱累計＋本機搜尋次數
+function hotSingers(popular) {
+  const score = {};
+  (popular || []).forEach(x => String(x.singer || "").split(/[+＋、/]/).map(v => v.trim()).filter(Boolean)
+    .forEach(n => { score[n] = (score[n] || 0) + (Number(x.count) || 1); }));
+  readSingerHistory().forEach(x => { score[x.name] = (score[x.name] || 0) + (x.count || 1) * 2; });
+  return Object.keys(score).sort((a, b) => score[b] - score[a]).slice(0, 10);
+}
+// 曲號補歌名/歌手（Cloudflare 存，GAS 事件不動）：讀這台車的補填清單／儲存一筆
+async function fetchSongInfoOverrides(activityId, bus) {
+  try { const r = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-info?bus=${encodeURIComponent(bus)}`, { auth: true }); return (r && r.items) || []; }
+  catch (e) { return null; }
+}
+async function saveSongInfo(activityId, bus, item) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-info`, { method: "POST", auth: true, body: Object.assign({ bus }, item) });
+}
 const SONG_STATUS_LABEL = { pending: "排隊中", queued: "已輸入", playing: "正在唱", done: "唱完了", missing: "沒這首歌", cancelled: "已取消", cleared: "已清空" };
 const SONG_CLEAR_MINUTES_PER_SONG = 5; // 遙控器交出後：排隊首數 × 5 分鐘沒人接手就清空
 
@@ -1941,7 +1979,7 @@ async function loadSongLogVersioned(activityId, bus) {
 // 回傳的陣列多一個 meta：{ paused: { since, count, clearAt } }（目前暫停中、還沒清空時）
 function deriveSongQueue(events, now) {
   now = now || Date.now();
-  const list = [], byId = {};
+  const list = [], byId = {}, pendingEdits = {};
   let release = null; // { t, count }
   let lastDj = null;   // 最後一次拿起／交出遙控器
   const waitingNow = () => list.filter(x => x.status === "pending" || x.status === "queued");
@@ -1962,7 +2000,13 @@ function deriveSongQueue(events, now) {
     } else if (e.type === "req") {
       if (byId[e.id]) return;
       byId[e.id] = Object.assign({}, e, { status: "pending", statusT: e.t });
+      if (pendingEdits[e.id]) Object.assign(byId[e.id], pendingEdits[e.id]);
       list.push(byId[e.id]);
+    } else if (e.type === "edit") {
+      const patch = {};
+      if (e.title) patch.title = e.title;
+      if (e.singer) patch.singer = e.singer;
+      if (byId[e.id]) Object.assign(byId[e.id], patch); else pendingEdits[e.id] = Object.assign(pendingEdits[e.id] || {}, patch);
     } else if (e.type === "cancel") {
       const r = byId[e.id];
       if (r && r.u === e.u && (r.status === "pending" || r.status === "queued")) { r.status = "cancelled"; r.statusT = e.t; }
@@ -2209,11 +2253,12 @@ async function shareSongEntry(activity, bus) {
   } catch (e) { reportShareError(e); }
 }
 
-function openSongLookup() {
+function openSongLookup(url) {
+  const target = typeof url === "string" && url ? url : SONG_LOOKUP_URL;
   try {
-    if (window.liff && liff.openWindow) { liff.openWindow({ url: SONG_LOOKUP_URL, external: true }); return; }
+    if (window.liff && liff.openWindow) { liff.openWindow({ url: target, external: true }); return; }
   } catch (e) {}
-  window.open(SONG_LOOKUP_URL, "_blank");
+  window.open(target, "_blank");
 }
 
 async function apiGetCheckinNames(requestedBy, activityId) {
