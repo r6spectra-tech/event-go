@@ -77,7 +77,10 @@ window.PAGES["song"] = {
     let catalogOverrides = [];  // 依曲號的全域歌名/歌手（大家常點補的，Cloudflare）
     let editingId = null;       // 正在編輯歌名/歌手的點歌 id
     let editingListNo = null;   // 大家常點/我的歌單裡正在編輯的曲號
-    let missingNos = new Set(); // 已記錄「無此歌曲」的曲號（遙控器的人查完標沒這首歌）
+    let missingNos = new Set();
+    const taipeiToday = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Taipei" });
+    // AI 額度用完(429)後隱藏查歌手按鈕，過台北午夜自動恢復
+    let aiQuotaExhausted = (() => { try { return localStorage.getItem("aiQuotaDate") === taipeiToday(); } catch (e) { return false; } })(); // 已記錄「無此歌曲」的曲號（遙控器的人查完標沒這首歌）
     let lastQueueHtml = "";     // 清單內容沒變就不重畫，避免收合、捲動位置被重設
 
     async function main() {
@@ -366,7 +369,7 @@ window.PAGES["song"] = {
     // 編輯歌名/歌手共用工具列：查 AI 填欄位（不自動存）＋查音圓人工確認＋標記無此歌曲
     function editToolsHtml(no) {
       return `<div class="song-actions">
-            <button type="button" class="btn btn-ghost ai-lookup-btn" data-no="${esc(no)}">🤖 查歌手</button>
+            ${aiQuotaExhausted ? "" : `<button type="button" class="btn btn-ghost ai-lookup-btn" data-no="${esc(no)}">🤖 查歌手</button>`}
             <button type="button" class="btn btn-ghost corp-lookup-btn" data-no="${esc(no)}">🔍 查音圓 ↗</button>
             <button type="button" class="btn btn-ghost mark-missing-btn" data-no="${esc(no)}">🚫 無此歌曲</button>
           </div>
@@ -395,8 +398,16 @@ window.PAGES["song"] = {
               `請按「🔍 查音圓」確認；音圓也沒有的話，按「🚫 無此歌曲」記下來，下次有人輸入會直接提示。`);
           }
         } catch (e) {
+          if (e.status === 429 || /額度/.test(e.message || "")) {
+            aiQuotaExhausted = true;
+            try { localStorage.setItem("aiQuotaDate", taipeiToday()); } catch (err) {}
+            document.querySelectorAll(".ai-lookup-btn").forEach(b => { b.style.display = "none"; });
+          }
           showMsg("🤖 " + esc(e.message || "AI 查詢失敗") + "。可按「🔍 查音圓」人工查詢。");
-        } finally { aiBtn.disabled = false; aiBtn.textContent = "🤖 查歌手"; }
+        } finally {
+          if (aiQuotaExhausted) aiBtn.style.display = "none";
+          else { aiBtn.disabled = false; aiBtn.textContent = "🤖 查歌手"; }
+        }
       });
       const markBtn = scope.querySelector(".mark-missing-btn");
       if (markBtn) markBtn.addEventListener("click", async () => {
