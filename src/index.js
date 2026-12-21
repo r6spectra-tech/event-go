@@ -1312,6 +1312,40 @@ async function boundActivityForGroup(env, gid) {
        WHERE b.group_id=? ORDER BY b.bound_at DESC LIMIT 1`).bind(gid).first();
   } catch { return null; }
 }
+
+// /測試（管理員專用）：開啟後 24 小時內，該管理員在一對一聊天室也能用
+// 原本限定綁定群組的指令（/行程 /調查 /點歌），以測試活動模擬綁定群組；
+// 其他依綁定活動的指令（/小飛機 /活動相簿 /匿名照片 /報到）也一併以該活動回覆。
+// 非管理員輸入 /測試 無效果、無回應。表自動建立，免跑 SQL。
+async function ensureTestModeTable(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS manager_test_mode (
+    user_id TEXT PRIMARY KEY, activity_id TEXT NOT NULL,
+    enabled_at TEXT NOT NULL, expires_at TEXT NOT NULL)`).run();
+}
+async function testModeActivity(env, userId) {
+  if (!userId) return null;
+  try {
+    await ensureTestModeTable(env);
+    const row = await env.DB.prepare(
+      "SELECT * FROM manager_test_mode WHERE user_id=?").bind(userId).first();
+    if (!row) return null;
+    if (new Date(row.expires_at).getTime() <= Date.now()) {
+      await env.DB.prepare("DELETE FROM manager_test_mode WHERE user_id=?").bind(userId).run().catch(()=>{});
+      return null;
+    }
+    // 每次使用重驗管理員身分：權限被移除後測試模式立即失效
+    if (!(await isManagerUser(env, userId).catch(() => false))) return null;
+    return await getActivityRow(env, row.activity_id).catch(() => null);
+  } catch { return null; }
+}
+// 指令的「綁定活動」：群組看實際綁定；一對一若管理員開了 /測試，用測試活動模擬
+async function effectiveBoundActivity(env, ev) {
+  const src = ev.source || {};
+  const gid = src.groupId || src.roomId;
+  if (gid) return boundActivityForGroup(env, gid);
+  if (src.type === "user") return testModeActivity(env, s(src.userId).trim());
+  return null;
+}
 // 指令共用：進行中活動（同阿清旅遊定義，日期近到遠、沒日期排最後）
 async function ongoingActivities(env, limit) {
   const { results } = await env.DB.prepare(
@@ -1701,12 +1735,63 @@ async function handleLineWebhook(request, env, ctx) {
       // /行程 /調查 /點歌限定綁定活動，未綁定回未綁定 Flex；
       // 其餘一對一/未綁群組回進行中活動輪播/入口卡。
       const cmdName = cmd.replace(/^\//, "");
+      // /測試（管理員專用）：非管理員無效果、無回應（直接略過，不回任何訊息）。
+      // /測試＝以綁定活動（群組中）或最近進行中活動開啟；/測試11＝指定活動；
+      // /測試關閉＝關閉。開啟後 24 小時內一對一也能用群組專用指令。
+      const testCmd = cmd.match(/^\/測試\s*(關閉|off|\d{1,4})?$/i);
+      if (testCmd) {
+        const uid = s(ev.source && ev.source.userId).trim();
+        if (uid && await isManagerUser(env, uid).catch(() => false)) {
+          try {
+            await ensureTestModeTable(env);
+            if (testCmd[1] && !/^\d+$/.test(testCmd[1])) {
+              await env.DB.prepare("DELETE FROM manager_test_mode WHERE user_id=?").bind(uid).run();
+              await replyLine(env, ev.replyToken, [{ type: "text",
+                text: "🧪 測試模式已關閉。一對一聊天室的群組專用指令（/行程 /調查 /點歌）恢復需在綁定群組使用。" }]);
+            } else {
+              let act = null;
+              if (testCmd[1]) {
+                const num = testCmd[1].replace(/^0+(?=\d)/, "");
+                act = await getActivityRow(env, "trip" + num.padStart(3, "0")).catch(() => null);
+                if (!act) {
+                  await replyLine(env, ev.replyToken, [{ type: "text",
+                    text: `找不到編號 ${num} 的活動，測試活動未變更。請輸入如「/測試11」。` }]);
+                  continue;
+                }
+              } else {
+                act = await boundActivityForGroup(env, ev.source && (ev.source.groupId || ev.source.roomId))
+                  || (await ongoingActivities(env, 1))[0] || null;
+              }
+              if (!act) {
+                await replyLine(env, ev.replyToken, [{ type: "text",
+                  text: "目前沒有進行中的活動可測試，請用「/測試編號」指定活動，如「/測試11」。" }]);
+                continue;
+              }
+              const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+              await env.DB.prepare(`INSERT INTO manager_test_mode (user_id,activity_id,enabled_at,expires_at)
+                VALUES (?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+                activity_id=excluded.activity_id,enabled_at=excluded.enabled_at,expires_at=excluded.expires_at`)
+                .bind(uid, act.id, nowIso(), expiresAt).run();
+              const numLabel = (s(act.id).match(/(\d+)$/) || [])[1];
+              await replyLine(env, ev.replyToken, [{ type: "text", text:
+                `🧪 測試模式已開啟（24 小時）\n測試活動：${numLabel ? "行程" + Number(numLabel) + " " : ""}${s(act.title) || act.id}\n` +
+                "現在到一對一聊天室也能用群組專用指令：/行程、/調查、/點歌（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
+                "切換活動：/測試編號（如 /測試19）；關閉：/測試關閉" }]);
+            }
+          } catch (e) {
+            console.error("test command failed", String(e && e.message || e));
+            await replyLine(env, ev.replyToken, [{ type: "text",
+              text: "🧪 測試模式設定失敗，請稍後再試一次「/測試」。" }]);
+          }
+        }
+        continue;
+      }
       // /行程（併入原 /當日行程）：預設今天；/行程2、/行程 2 看第 N 天多頁 Flex。
       const dayCmd = cmd.match(/^\/(?:行程|當日行程)(?:\s*第?\s*(\d{1,2})\s*天?)?$/);
       if (dayCmd) {
         let boundAct = null;
         try {
-          boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
+          boundAct = await effectiveBoundActivity(env, ev);
           if (!boundAct) {
             await replyUnboundGroup(env, ev.replyToken, "行程");
           } else {
@@ -1730,7 +1815,7 @@ async function handleLineWebhook(request, env, ctx) {
         continue;
       }
       if (cmd.startsWith("/") && ["指令","說明","調查","點歌","我的活動","小飛機","報到"].includes(cmdName)) {
-        const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
+        const boundAct = await effectiveBoundActivity(env, ev);
         if (cmdName === "指令" || cmdName === "說明") {
           await replyFlexOrText(env, ev.replyToken, "可用指令", commandListBubble(env),
             commandListText());
@@ -1805,7 +1890,7 @@ async function handleLineWebhook(request, env, ctx) {
         const label = isPhotosCmd ? "活動相簿" : "匿名照片牆";
         const page = isPhotosCmd ? "photos" : "anon";
         const bubbleOf = isPhotosCmd ? photosFlexBubble : anonFlexBubble;
-        const boundAct = await boundActivityForGroup(env, ev.source && ev.source.groupId);
+        const boundAct = await effectiveBoundActivity(env, ev);
         let acts = boundAct ? [boundAct] : await ongoingActivities(env, 5);
         if (isAnonCmd) {
           const enabled = [];
