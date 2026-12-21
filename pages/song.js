@@ -338,7 +338,7 @@ window.PAGES["song"] = {
       const box = document.getElementById("singerChips");
       if (!box) return;
       const hist = readSingerHistory();
-      const hot = hotSingers(popular).filter(n => !hist.some(h => h.name === n));
+      const hot = hotSingers(popular.filter(s => !missingNos.has(String(s.no)))).filter(n => !hist.some(h => h.name === n));
       const chip = n => `<button type="button" class="btn btn-ghost singer-chip" data-name="${esc(n)}">${esc(n)}</button>`;
       box.innerHTML =
         (hist.length ? `<div class="lbl">最近搜尋</div><div class="song-chips">${hist.slice(0, 8).map(h => chip(h.name)).join("")}</div>` : "") +
@@ -414,7 +414,7 @@ window.PAGES["song"] = {
       const box = document.getElementById("songLists");
       if (!box) return;
       document.querySelectorAll(".song-tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === listTab));
-      const list = applyCatalog(listTab === "mine" ? mySongs : popular);
+      const list = applyCatalog(listTab === "mine" ? mySongs : popular.filter(s => !missingNos.has(String(s.no)))); // 無此歌曲不列大家常點
       if (!list.length) {
         box.innerHTML = `<div class="text-small">${listTab === "mine" ? "你還沒點過歌，點過的歌會留在這裡，下次一鍵再點" : "還沒有人點過歌"}</div>`;
         return;

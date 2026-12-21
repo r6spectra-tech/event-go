@@ -2967,29 +2967,42 @@ async function geminiReview(env,parts){
 // 結果只回給前端填入編輯欄位，使用者按「查音圓」人工確認後才儲存（AI 可能答錯，不自動存）。
 async function geminiSongLookup(env,no){
   if(!env.GEMINI_API_KEY) throw new ApiError(503,"AI 查詢尚未啟用（未設定 GEMINI_API_KEY），請用「查音圓」人工查詢");
-  const model=env.GEMINI_MODEL||"gemini-2.5-flash-lite";
-  const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),25000);
-  try{
-    const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{
-      method:"POST",signal:ctrl.signal,
-      headers:{"content-type":"application/json","x-goog-api-key":env.GEMINI_API_KEY},
-      body:JSON.stringify({
-        contents:[{parts:[{text:`台灣音圓 KTV 點歌編號 ${no} 是哪一首歌？請上網搜尋「音圓 ${no}」確認。只回 JSON，不要其他文字：{"found":true或false,"title":"歌名","singer":"原唱歌手","note":"簡短依據，查不到填原因"}。查不到或不確定就 found=false，不要猜。`}]}],
-        tools:[{google_search:{}}],
-        generationConfig:{temperature:0,maxOutputTokens:500}})});
-    if(!res.ok){ console.log("gemini song lookup http",res.status); throw new ApiError(502,"AI 查詢失敗（HTTP "+res.status+"），請用「查音圓」人工查詢"); }
-    const r=await res.json();
-    const cand=(r.candidates||[])[0];
-    const text=((cand&&cand.content&&cand.content.parts)||[]).map(x=>x.text||"").join("");
-    const m=text.match(/\{[\s\S]*\}/); if(!m) throw new ApiError(502,"AI 沒有回傳可用的結果，請用「查音圓」人工查詢");
-    const out=JSON.parse(m[0]);
-    return {found:out.found===true,title:String(out.title||"").trim().slice(0,60),
-      singer:String(out.singer||"").trim().slice(0,60),note:String(out.note||"").trim().slice(0,120)};
-  }catch(e){
-    if(e instanceof ApiError) throw e;
-    console.log("gemini song lookup failed",String(e&&e.message||e));
-    throw new ApiError(502,"AI 查詢失敗或逾時，請用「查音圓」人工查詢");
-  } finally{ clearTimeout(timer); }
+  // flash-lite 對 Google 搜尋 grounding 會回 404（模型不支援搜尋工具），
+  // 查歌改以支援搜尋的 flash 為主，404/400 再依序換備用模型，不讓單一模型下線就全壞。
+  const models=[...new Set([env.GEMINI_SONG_MODEL,"gemini-2.5-flash","gemini-3.1-flash-lite","gemini-3.5-flash-lite",env.GEMINI_MODEL,"gemini-2.5-flash-lite"].filter(Boolean))];
+  let lastStatus=0,lastDetail="";
+  for(const model of models){
+    const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),25000);
+    try{
+      const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{
+        method:"POST",signal:ctrl.signal,
+        headers:{"content-type":"application/json","x-goog-api-key":env.GEMINI_API_KEY},
+        body:JSON.stringify({
+          contents:[{parts:[{text:`台灣音圓 KTV 點歌編號 ${no} 是哪一首歌？請上網搜尋「音圓 ${no}」確認。只回 JSON，不要其他文字：{"found":true或false,"title":"歌名","singer":"原唱歌手","note":"簡短依據，查不到填原因"}。查不到或不確定就 found=false，不要猜。`}]}],
+          tools:[{googleSearch:{}}],
+          generationConfig:{temperature:0,maxOutputTokens:500}})});
+      if(!res.ok){
+        lastStatus=res.status;
+        const errText=await res.text().catch(()=>"");
+        try{ lastDetail=String(JSON.parse(errText)?.error?.message||"").slice(0,160); }catch(e){ lastDetail=errText.slice(0,160); }
+        console.log("gemini song lookup http",model,res.status,lastDetail);
+        if(res.status===404||res.status===400) continue; // 模型不存在/不支援搜尋工具：換下一個
+        throw new ApiError(502,"AI 查詢失敗（HTTP "+res.status+(lastDetail?"："+lastDetail:"")+"），請用「查音圓」人工查詢");
+      }
+      const r=await res.json();
+      const cand=(r.candidates||[])[0];
+      const text=((cand&&cand.content&&cand.content.parts)||[]).map(x=>x.text||"").join("");
+      const m=text.match(/\{[\s\S]*\}/); if(!m) throw new ApiError(502,"AI 沒有回傳可用的結果，請用「查音圓」人工查詢");
+      const out=JSON.parse(m[0]);
+      return {found:out.found===true,title:String(out.title||"").trim().slice(0,60),
+        singer:String(out.singer||"").trim().slice(0,60),note:String(out.note||"").trim().slice(0,120)};
+    }catch(e){
+      if(e instanceof ApiError) throw e;
+      console.log("gemini song lookup failed",model,String(e&&e.message||e));
+      throw new ApiError(502,"AI 查詢失敗或逾時，請用「查音圓」人工查詢");
+    } finally{ clearTimeout(timer); }
+  }
+  throw new ApiError(502,"AI 查詢失敗（HTTP "+lastStatus+(lastDetail?"："+lastDetail:"")+"），請用「查音圓」人工查詢");
 }
 const AI_REVIEW_RULE="你是活動照片牆的內容審查員。判斷內容是否含：色情/裸露/性暗示、暴力血腥、政治煽動、詐騙、仇恨或騷擾、未成年不當內容。泳裝/溫泉/一般旅遊照片不算違規。只回 JSON：{\"flagged\":true或false,\"reason\":\"簡短原因，沒違規填空字串\"}";
 async function aiReviewPhoto(env,bytes){
