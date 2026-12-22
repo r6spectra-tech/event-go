@@ -49,8 +49,9 @@ function formatTaipei(iso) {
   );
   return `${p.year}/${Number(p.month)}/${Number(p.day)} ${p.hour}:${p.minute}:${p.second}`;
 }
-function todayTaipei() {
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei" }).format(new Date());
+function todayTaipei(atMs) {
+  const d = atMs ? new Date(atMs) : new Date();
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei" }).format(d);
 }
 
 // ---------- 身分驗證 ----------
@@ -1668,12 +1669,18 @@ async function forwardGroupImageToTelegram(env, ev) {
   let acts = [];
   try {
     const { results } = await env.DB.prepare(
-      `SELECT a.id,a.title,a.event_date FROM activity_group_bindings b
+      `SELECT a.id,a.title,a.event_date,a.days FROM activity_group_bindings b
        JOIN activities a ON a.id=b.activity_id WHERE b.group_id=? ORDER BY a.event_date, a.id`
     ).bind(groupId).all();
     acts = results || [];
   } catch (e) { console.log("group image binding lookup failed", String(e && e.message || e)); return; }
   if (!acts.length) return; // 未綁定群組不抓圖
+  // 時間窗：只有圖片訊息時間落在活動開始日～結束日+2天 23:59（台北）內才下載/排隊/轉傳；
+  // 開始前與逾期後直接略過（不下載、不排隊、不通知），所有人一致含管理者。
+  // 已排入佇列的由 cron 照常送完，不因送出時間跨截止丟棄（flush 不查時間窗）。
+  const msgAt = Number(ev.timestamp) || Date.now();
+  acts = acts.filter((a) => ["open", "unknown"].includes(photoUploadWindow(a, msgAt).state));
+  if (!acts.length) { console.log("group image skipped: outside activity window", messageId); return; }
   const userId = s(srcObj.userId).trim();
   // 照片備份同意：預設同意；明確不同意者不抓不轉。表未建視為預設同意。
   if (userId) {
@@ -3458,7 +3465,9 @@ async function aiReviewAnon(env,bytes,caption){
 // 照片回傳期限：一般使用者只能在活動開始日（含）到結束日+2天 23:59（台北）上傳；
 // 管理者不受限。單日活動結束日=開始日。例：12/30-1/2（4天）=> 1/4 23:59 截止。
 // 沒填活動日期無法計算，維持可上傳（不誤擋）。匿名牆有自己的開關/24h 機制，不套用。
-function photoUploadWindow(act) {
+// 綁定群組圖片轉 Telegram 相簿也套同一時間窗（以圖片訊息時間判斷、所有人一致含管理者，
+// 已排入佇列的照常送完不因送出時間逾期丟棄）；atMs 給訊息時間用。
+function photoUploadWindow(act, atMs) {
   const start = s(act && act.event_date).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return { state: "unknown", startDate: "", endDate: "", deadlineDate: "" };
   const days = Math.max(1, Number(act.days) || 1);
@@ -3469,7 +3478,7 @@ function photoUploadWindow(act) {
   };
   const endDate = addDays(start, days - 1);
   const deadlineDate = addDays(endDate, 2);
-  const today = todayTaipei();
+  const today = todayTaipei(atMs);
   const state = today < start ? "before" : (today > deadlineDate ? "closed" : "open");
   return { state, startDate: start, endDate, deadlineDate };
 }
