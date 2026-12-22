@@ -6,6 +6,8 @@
 
 ### Added
 
+- v180 webhook 診斷保留歷史（定位未綁定群組 /行程 無反應）：Chuan 一對一打 /行程 有反應、未綁定群組沒反應，正式站 health 當時最近事件為 unsend。mock 重現未綁定群組（group_chats 無此群、無綁定）、room、全形斜線／全形數字皆正確回未綁定 Flex 並帶 cmd，Flex 失敗 fallback 純文字；程式路徑無例外。根因盲點：v179 診斷只留最後一筆，reply_fail 會被後續 unsend 事件蓋掉，無法分辨事件沒進來（bot 未在該群組）或回覆被拒。修法：webhook_diag_log 保留最近 50 筆，事件診斷加來源類型/mode/有無 replyToken/斜線指令，reply_fail 記 HTTP 與訊息類型、reply_skip（無 token）與 event_fail 一併記錄，/api/health webhook 回 recent 最近 10 筆。mock 驗證歷史不被 unsend 蓋掉。
+
 - v179 webhook 診斷＋secret 去空白：Chuan 回報更新後 /行程 無反應；mock webhook 已綁定/未綁定兩路徑與正式站真實活動資料皆正常回覆，正式站 health db:true。防禦修正：LINE_CHANNEL_SECRET 驗簽前 trim（後台貼上帶空白會全數驗簽失敗無聲）；新增 webhook_diag 表記錄最近一次事件/驗簽失敗/回覆失敗（不記訊息內容，指令除外），/api/health 回 webhook 診斷供定位。
 
 - v178 群組綁定完成提示（不推播，Chuan 決定：群組推播按成員數計費）：未綁定 Flex 卡記住原指令（/行程、/行程2、/調查、/點歌、/分組N、/繳費）以 ?cmd= 帶進 LIFF 群組記錄綁定頁（前端白名單驗證）；頁面頂部提示綁定後回群組再打一次，綁定完成畫面顯示「✅ 已綁定{活動名}，回群組再打一次 {原指令}」＋「📋 複製 {原指令}」按鈕（clipboard，fallback execCommand）方便貼回群組。無原指令（其他入口綁定）顯示一般完成提示。mock 驗證指令傳遞、白名單、完成文案。

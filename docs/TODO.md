@@ -6,7 +6,7 @@
 > 安全規則：不寫任何密鑰、token、個人資料；SQL 是否已跑不確定時寫「未確認」，不猜。
 
 - 正式站：https://event-go.r6spectra.workers.dev
-- 目前版號：20261223-178（群組綁定完成提示回群組再打原指令，不推播）
+- 目前版號：20261223-180（webhook 診斷保留歷史，定位未綁定群組指令無反應）
 - Repo：r6spectra-tech/event-go（private）
 - 架構：Cloudflare Worker + D1 + R2 + LIFF；點歌佇列仍在 GAS + gviz，暫停／拍手／計時狀態在 D1
 
@@ -24,6 +24,8 @@
 - [ ] Telegram 是否拆管理員／參加者兩個群組：已評估，未決定。
 
 ## 待實機驗證
+
+- [ ] v180 未綁定群組 /行程：Chuan 一對一打有反應、未綁定群組沒反應；mock 未綁定群組/room/全形斜線皆回未綁定卡。請在該群組再打一次 /行程 後查 /api/health webhook.recent：無 message:group 事件＝bot 未在該群組（或社群/OpenChat bot 進不去）；有事件 rt=0/mode=standby＝無 replyToken；有 reply_fail＝看 LINE 拒絕原因。
 
 - [ ] v178 綁定完成提示：未綁定群組打 /行程（及 /行程2、/分組1 等）→ 點未綁定卡「綁定群組」→ LIFF 選活動綁定 → 完成畫面顯示「已綁定{活動}，回群組再打一次 {原指令}」＋複製按鈕，複製貼回群組送出出現 Flex；從其他入口綁定顯示一般完成提示。
 

@@ -1714,7 +1714,12 @@ async function ongoingActivities(env, limit) {
 }
 
 async function replyLine(env, replyToken, messages) {
-  if (!env.LINE_CHANNEL_ACCESS_TOKEN || !replyToken) return { ok: false, skipped: true };
+  if (!env.LINE_CHANNEL_ACCESS_TOKEN || !replyToken) {
+    await logWebhookDiag(env, "reply_skip",
+      (!env.LINE_CHANNEL_ACCESS_TOKEN ? "noAccessToken" : "noReplyToken") +
+      " msg=" + s(messages && messages[0] && messages[0].type));
+    return { ok: false, skipped: true };
+  }
   const base = env.LINE_API_BASE_URL || "https://api.line.me"; // 本地測試 mock 用，正式不設
   try {
     const resp = await fetch(`${base}/v2/bot/message/reply`, {
@@ -1725,11 +1730,14 @@ async function replyLine(env, replyToken, messages) {
     });
     const detail = resp.ok ? "" : (await resp.text().catch(() => "")).slice(0, 300);
     console.log("line reply", resp.status, detail);
-    if (!resp.ok) await logWebhookDiag(env, "reply_fail", resp.status + " " + detail);
+    if (!resp.ok) await logWebhookDiag(env, "reply_fail",
+      resp.status + " msg=" + s(messages && messages[0] && messages[0].type) + " " + detail);
     return { ok: resp.ok, status: resp.status, detail };
   } catch (e) {
     // 網路錯誤/逾時不可往外丟，否則 replyFlexOrText 的純文字 fallback 永遠跑不到、指令變無聲
     console.log("line reply failed", String(e && e.message || e));
+    await logWebhookDiag(env, "reply_fail",
+      "network msg=" + s(messages && messages[0] && messages[0].type) + " " + String(e && e.message || e));
     return { ok: false, status: 0, detail: String(e && e.message || e) };
   }
 }
@@ -2063,15 +2071,24 @@ async function forwardGroupImageToTelegram(env, ev) {
   console.log("group image forwarded", r.ok ? `sent ${r.sent}/${r.total} via ${r.method}` : `failed: ${r.error || ""}`);
 }
 
-// webhook 診斷：記錄最近一次事件/驗簽/回覆狀態，/api/health 可看（無訊息內容）
+// webhook 診斷：事件/驗簽/回覆狀態保留最近 50 筆歷史，/api/health 可看
+// （無訊息內容，斜線指令除外）。只留最後一筆會被 unsend 等後續事件蓋掉
+// reply_fail，無法定位「群組打指令沒反應」是沒收到還是回覆被拒。
 async function logWebhookDiag(env, kind, detail) {
   if (!env.DB) return;
   try {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS webhook_diag (
       id INTEGER PRIMARY KEY CHECK(id=1), kind TEXT, detail TEXT, at TEXT)`).run();
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS webhook_diag_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, detail TEXT, at TEXT)`).run();
+    const at = nowIso(), d = s(detail).slice(0, 300);
     await env.DB.prepare(`INSERT INTO webhook_diag (id,kind,detail,at) VALUES (1,?,?,?)
       ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,detail=excluded.detail,at=excluded.at`)
-      .bind(kind, s(detail).slice(0, 200), nowIso()).run();
+      .bind(kind, d, at).run();
+    await env.DB.prepare("INSERT INTO webhook_diag_log (kind,detail,at) VALUES (?,?,?)")
+      .bind(kind, d, at).run();
+    await env.DB.prepare(
+      "DELETE FROM webhook_diag_log WHERE id NOT IN (SELECT id FROM webhook_diag_log ORDER BY id DESC LIMIT 50)").run();
   } catch {}
 }
 async function handleLineWebhook(request, env, ctx) {
@@ -2085,7 +2102,14 @@ async function handleLineWebhook(request, env, ctx) {
   let payload = {};
   try { payload = JSON.parse(rawBody || "{}"); } catch { return json({ ok: true }); }
   console.log("line webhook events", (payload.events || []).map((e) => e.type + ":" + (e.message?.type || "")).join(","));
-  await logWebhookDiag(env, "events", (payload.events || []).map((e) => e.type + ":" + (e.message?.type || "") + ":" + (s(e.message?.text).startsWith("/") ? s(e.message.text).slice(0,20) : "")).join(","));
+  // 診斷含來源類型/mode/有無 replyToken：群組沒反應時可分辨事件沒進來、
+  // standby 無 replyToken、或 reply 被 LINE 拒絕（reply_fail 另記）。
+  await logWebhookDiag(env, "events", (payload.events || []).map((e) => {
+    const text = s(e.message?.text).replace(/／/g, "/").trim();
+    const cmd = text.startsWith("/") ? text.slice(0, 20) : "";
+    return [e.type, e.message?.type || "", s(e.source?.type) || "?",
+      s(e.mode) || "-", e.replyToken ? "rt=1" : "rt=0", cmd].join(":");
+  }).join(","));
   for (const ev of payload.events || []) {
     try {
       // bot 進群/發言者/成員進出記錄（不記訊息內容）；表未建或失敗不影響指令與 200
@@ -2422,6 +2446,8 @@ async function handleLineWebhook(request, env, ctx) {
       }
     } catch (err) {
       console.error("line webhook event failed", String(err));
+      await logWebhookDiag(env, "event_fail",
+        [ev.type, s(ev.source?.type), String(err && err.message || err)].join(":"));
     }
   }
   return json({ ok: true });
@@ -4820,7 +4846,13 @@ export default {
         if (env.DB) { try { await env.DB.prepare("SELECT 1").first(); db = true; } catch { db = false; } }
         if (ctx && ctx.waitUntil) ctx.waitUntil(ensureTelegramWebhook(env, url.origin));
         let webhook = null;
-        if (env.DB) { try { webhook = await env.DB.prepare("SELECT kind,detail,at FROM webhook_diag WHERE id=1").first(); } catch {} }
+        if (env.DB) { try {
+          webhook = await env.DB.prepare("SELECT kind,detail,at FROM webhook_diag WHERE id=1").first();
+          const { results } = await env.DB.prepare(
+            "SELECT kind,detail,at FROM webhook_diag_log ORDER BY id DESC LIMIT 10").all();
+          if (webhook) webhook = { ...webhook, recent: results || [] };
+          else if (results && results.length) webhook = { ...results[0], recent: results };
+        } catch {} }
         return json({ ok: true, phase: 2, ts: nowIso(), db, webhook });
       }
       const gradMatch = path.match(/^\/api\/gradient\/(\d+)\.png$/);
