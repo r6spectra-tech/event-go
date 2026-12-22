@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-164";
+const ASSETS_VERSION = "20261222-165";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1734,25 +1734,145 @@ function registerUrl(activityId, view, extra) {
   return url;
 }
 
+// detail 匯款通知分享（v165）：與後端 /繳費 4 頁 carousel 同版面同內容
+// （總覽／匯款說明 clipboard 複製帳號／線上支付／主辦人選單），
+// 用 shareTargetPicker 分享給指定好友/群組；帳號會露給被分享者（Chuan 明確要求）。
+// 後端對應函式 repo/src/index.js paymentFlexCarousel，改版面兩邊一起改。
 function buildPaymentNoticeBubble(activity) {
-  const bodyContents = [
-    { type: "text", text: `${activity.date}${activity.title}`, weight: "bold", size: "lg", wrap: true },
-    { type: "text", text: `活動費用：${activity.price || "-"} NTD`, size: "md", margin: "md" },
-    { type: "text", text: "活動將近，請於三天內支付活動費用，謝謝", size: "sm", color: "#666666", wrap: true, margin: "sm" },
-  ];
-  return {
-    type: "bubble",
-    body: { type: "box", layout: "vertical", spacing: "sm", contents: bodyContents },
-    footer: {
-      type: "box", layout: "horizontal", spacing: "sm",
-      contents: [
-        { type: "button", style: "primary", color: "#17233D", height: "sm",
-          action: { type: "uri", label: "支付說明", uri: registerUrl(activity.id, "payInfo") } },
-        { type: "button", style: "secondary", height: "sm",
-          action: { type: "uri", label: "活動詳情", uri: detailUrl(activity) } },
-      ],
-    },
+  const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
+  const title = String(activity.title || "旅行活動").slice(0, 100);
+  const price = String(activity.price || "").trim();
+  const feeText = price ? `應付費用 NT$ ${price}` : "應付費用：尚未設定";
+  const detail = detailUrl(activity);
+  const payFormUrl = registerUrl(activity.id, "payForm");
+  const bankName = String(activity.bankName || "").trim();
+  const bankAccount = String(activity.bankAccount || "").trim();
+  const bankHolder = String(activity.bankHolder || "").trim();
+  const bankInfo = String(activity.bankInfo || "").trim();
+  const digits = (() => {
+    const structured = bankAccount.replace(/\D/g, "");
+    if (structured) return structured;
+    const runs = bankInfo.match(/\d[\d\s-]*\d|\d/g) || [];
+    return runs.map((x) => x.replace(/\D/g, "")).filter((x) => x.length >= 8)
+      .sort((a, b) => b.length - a.length)[0] || "";
+  })();
+  const organizerLineUrl = String(activity.organizerLineUrl || "").trim();
+  const btn = (label, action, style, color) => ({ type: "button", style: style || "primary",
+    ...(color ? { color } : {}), height: "sm", action });
+  const bubble = (contents, buttons) => ({ type: "bubble", size: "mega",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: buttons } });
+  const wayBox = (head, sub) => ({ type: "box", layout: "vertical", margin: "md",
+    backgroundColor: "#F6F8FB", cornerRadius: "12px", paddingAll: "12px", contents: [
+      txt(head, { size: "sm", weight: "bold", color: "#17233D" }),
+      txt(sub, { size: "xs", color: "#8a8a8a", margin: "xs" }),
+    ] });
+  const sub = [activity.area, activity.date].filter(Boolean).join("｜");
+  const page1 = bubble([
+    txt("💰 繳費資訊", { weight: "bold", size: "lg", color: "#17233D" }),
+    txt(title, { size: "md", weight: "bold" }),
+    sub ? txt(String(sub).slice(0, 100), { size: "sm", color: "#8a8a8a" }) : null,
+    txt(feeText, { size: "md", weight: "bold", color: "#17233D", margin: "md" }),
+    wayBox("🏦 匯款", "第 2 頁：帳號、複製、登記後 5 碼 →"),
+    wayBox("📱 線上支付", "第 3 頁：LINE Pay 轉帳給主辦人 →"),
+    wayBox("👤 主辦人選單", "第 4 頁：主辦人聯絡與社群連結 →"),
+    txt("往右滑選擇繳費方式。", { size: "xs", color: "#8a8a8a", margin: "md" }),
+  ].filter(Boolean), [
+    btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"),
+  ]);
+  const bankLines = [];
+  if (bankName || bankAccount || bankHolder) {
+    if (bankName) bankLines.push(txt(bankName.slice(0, 60), { size: "sm", margin: "md" }));
+    if (bankAccount) bankLines.push(txt(bankAccount.slice(0, 40),
+      { size: "lg", weight: "bold", color: "#111111", margin: "sm" }));
+    if (bankHolder) bankLines.push(txt(`戶名：${bankHolder.slice(0, 40)}`, { size: "sm", margin: "sm" }));
+  } else if (bankInfo) {
+    bankLines.push(txt(bankInfo.slice(0, 500), { size: "sm", margin: "md" }));
+  } else {
+    bankLines.push(txt("尚未設定匯款帳號，請管理者到活動編輯填寫「匯款銀行／帳號／戶名」。",
+      { size: "sm", color: "#8a8a8a", margin: "md" }));
+  }
+  const page2Buttons = [];
+  if (digits) {
+    page2Buttons.push(btn("📋 複製匯款帳號",
+      { type: "clipboard", label: "📋 複製匯款帳號", clipboardText: digits }, "primary", "#17233D"));
+  }
+  page2Buttons.push(btn("✏️ 登記匯款後 5 碼",
+    { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"));
+  const page2 = bubble([
+    txt("🏦 匯款說明", { weight: "bold", size: "lg", color: "#17233D" }),
+    txt(title, { size: "sm", color: "#333333" }),
+    txt(feeText, { size: "xs", color: "#8a8a8a" }),
+    { type: "separator", margin: "md" },
+    ...bankLines,
+    txt("匯款後請登記帳號後 5 碼，方便對帳。", { size: "xs", color: "#8a8a8a", margin: "md" }),
+    !digits && (bankInfo || bankAccount)
+      ? txt("複製帳號：點「登記匯款後 5 碼」進支付說明頁複製，或長按上方文字複製。",
+          { size: "xs", color: "#8a8a8a", margin: "sm" }) : null,
+  ].filter(Boolean), page2Buttons);
+  const page3 = bubble([
+    txt("📱 線上支付", { weight: "bold", size: "lg", color: "#17233D" }),
+    txt(title, { size: "sm", color: "#333333" }),
+    txt(feeText, { size: "xs", color: "#8a8a8a" }),
+    { type: "separator", margin: "md" },
+    txt("LINE Pay 轉帳給主辦人", { size: "md", weight: "bold", color: "#17233D", margin: "md" }),
+    organizerLineUrl
+      ? txt("點下方按鈕前往主辦人 LINE，使用 LINE Pay 轉帳支付。", { size: "sm", margin: "sm" })
+      : txt("尚未設定主辦人 LINE 連結，請管理者到活動編輯填寫「主辦人 LINE 加好友連結」。",
+          { size: "sm", color: "#8a8a8a", margin: "sm" }),
+    txt("要先加主辦人 LINE 好友，才能進行轉帳。", { size: "xs", color: "#8a8a8a", margin: "md" }),
+  ], organizerLineUrl ? [
+    btn("主辦人 LINE（LINE Pay）",
+      { type: "uri", label: "主辦人 LINE（LINE Pay）", uri: organizerLineUrl }, "primary", "#06C755"),
+  ] : [
+    btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"),
+  ]);
+  const organizerName = String(activity.organizerName || "").trim() || "主辦人";
+  const socialKind = (u) => {
+    const x = String(u || "");
+    if (/instagram\.com/i.test(x)) return "📷 Instagram";
+    if (/(^|\.)threads\.(com|net)(\/|$)/i.test(x.replace(/^https?:\/\//i, ""))) return "🧵脆";
+    if (/(^|\.)(facebook\.com|fb\.com|fb\.watch)(\/|$)/i.test(x.replace(/^https?:\/\//i, ""))) return "📘 FB";
+    if (/youtube\.com|youtu\.be/i.test(x)) return "▶️ YouTube";
+    return "";
   };
+  const socials = [];
+  const seenUrls = new Set();
+  for (const field of [activity.youtubeLinksRaw, activity.mapLinksRaw]) {
+    for (const line of String(field || "").split("\n")) {
+      const m = line.match(/(https?:\/\/\S+)/);
+      if (!m) continue;
+      const url = m[1].replace(/[|｜]+$/, "");
+      const kind = socialKind(url);
+      if (!kind || seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      const label = line.replace(m[1], "").replace(/[|｜]/g, " ").trim();
+      socials.push({ kind, url, label: label.slice(0, 20) });
+      if (socials.length >= 6) break;
+    }
+    if (socials.length >= 6) break;
+  }
+  const page4Buttons = [];
+  if (organizerLineUrl) {
+    page4Buttons.push(btn("加主辦人 LINE 好友",
+      { type: "uri", label: "加主辦人 LINE 好友", uri: organizerLineUrl }, "primary", "#06C755"));
+  }
+  for (const soc of socials) {
+    const label = (soc.label && soc.label !== "查看" ? `${soc.kind} ${soc.label}` : soc.kind).slice(0, 20);
+    page4Buttons.push(btn(label, { type: "uri", label, uri: soc.url }, "secondary"));
+  }
+  page4Buttons.push(btn("查看活動詳情",
+    { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"));
+  const page4 = bubble([
+    txt("👤 主辦人選單", { weight: "bold", size: "lg", color: "#17233D" }),
+    txt(organizerName.slice(0, 60), { size: "md", weight: "bold", margin: "md" }),
+    txt("活動主辦人", { size: "xs", color: "#8a8a8a" }),
+    txt(title, { size: "sm", color: "#333333", margin: "md" }),
+    !organizerLineUrl && !socials.length
+      ? txt("主辦人尚未設定聯絡連結，請到活動詳情查看。", { size: "sm", color: "#8a8a8a", margin: "md" })
+      : txt("點下方按鈕聯絡主辦人或看社群連結。", { size: "xs", color: "#8a8a8a", margin: "md" }),
+  ], page4Buttons);
+  return { type: "carousel", contents: [page1, page2, page3, page4] };
 }
 
 async function sharePaymentNotice(activity) {
@@ -1761,6 +1881,7 @@ async function sharePaymentNotice(activity) {
     alert("目前環境不支援 LINE 分享");
     return;
   }
+  await fillPaymentInfo(activity); // 補 bank_name/account/holder/bank_info（公開物件不含）
   try {
     await liff.shareTargetPicker([
       { type: "flex", altText: `【匯款通知】${activity.title}`, contents: buildPaymentNoticeBubble(activity) },

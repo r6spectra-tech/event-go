@@ -124,10 +124,11 @@ async function renderRegistrations() {
     : (e.innerHTML = '<div class="empty">🔒 此頁面僅限核准管理者使用</div>');
 }
 async function renderPayAdmin() {
+  await fillPaymentInfo(activity);
   const e = document.getElementById("app"),
     { status: t } = await checkIsManager(profile.userId);
   "approved" === t
-    ? ((e.innerHTML = `\n    <div class="panel">\n      <h3 class="panel-title">🛡️ 匯款通知／支付登記管理</h3>\n      <div class="text-small" style="margin-bottom: 12px;">${activity.date}｜${activity.title}｜費用 NT$ ${activity.price || "-"}</div>\n      ${activity.bankInfo ? "" : '<div class="notice-box">⚠️ 這個活動還沒設定匯款帳號（請至「編輯活動」補上），通知內將只會顯示 LINE Pay 選項。</div>'}\n      <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 16px;">\n        <button class="btn btn-primary btn-block" id="sendBtn">📣 發送匯款通知到群組</button>\n        <button class="btn btn-ghost btn-block" id="refreshBtn">🔄 重新整理名單</button>\n      </div>\n      <div id="list" style="margin-top:16px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow:hidden;"></div>\n    </div>\n  `),
+    ? ((e.innerHTML = `\n    <div class="panel">\n      <h3 class="panel-title">🛡️ 匯款通知／支付登記管理</h3>\n      <div class="text-small" style="margin-bottom: 12px;">${activity.date}｜${activity.title}｜費用 NT$ ${activity.price || "-"}</div>\n      ${(activity.bankInfo || activity.bankAccount) ? "" : '<div class="notice-box">⚠️ 這個活動還沒設定匯款帳號（請至「編輯活動」補上），通知內將只會顯示 LINE Pay 選項。</div>'}\n      <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 16px;">\n        <button class="btn btn-primary btn-block" id="sendBtn">📣 分享匯款通知（選好友／群組）</button>\n        <button class="btn btn-ghost btn-block" id="refreshBtn">🔄 重新整理名單</button>\n      </div>\n      <div id="list" style="margin-top:16px; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow:hidden;"></div>\n    </div>\n  `),
       document
         .getElementById("sendBtn")
         .addEventListener("click", () => sharePaymentNotice(activity)),

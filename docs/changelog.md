@@ -16,6 +16,8 @@
 
 ### Changed
 
+- v165 detail 匯款通知改與 `/繳費` 相同 4 頁 Flex carousel：前端 buildPaymentNoticeBubble 改鏡像後端 paymentFlexCarousel（總覽／匯款說明 clipboard 複製帳號／線上支付／主辦人選單，帳號來源同 bank_name／bank_account／bank_holder 新欄位、bank_info fallback，mock 驗證兩邊 Flex JSON 完全一致）；分享前先 fillPaymentInfo 補私密欄位，維持 shareTargetPicker 可分享給指定好友／群組（帳號露給被分享者，Chuan 明確要求）。匯款通知管理頁按鈕改「📣 分享匯款通知（選好友／群組）」，未設定帳號警告改認結構化欄位。
+
 - v162 支付登記改帳號後 5 碼：payForm 欄位／驗證改 5 位數字、payInfo 文案與按鈕改後 5 碼、管理名單顯示「後 5 碼」，後端 PUT 同步驗證 transfer 必須 5 碼（body.last5 優先、last4 相容）；儲存欄位仍為 payments.last4，舊已登記 4 碼照原值顯示（管理名單標「末 4 碼（舊）」），重新送出需填 5 碼。
 
 - v161 烤肉每隊人數上限改由隊長決定：預設 10 人、可調範圍下限目前人數（至少 1）、上限 12 人；組隊／管理者代建表單與隊伍編輯（隊長／管理者）都可設定，後端驗證 1–12 且不小於目前人數，超過 12 擋下。既有隊伍上限不變；列表／詳情／分享卡／`/烤肉` 指令顯示實際上限，文案改「上限預設 10 人、隊長可調至 12 人」。
