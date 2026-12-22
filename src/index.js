@@ -3949,7 +3949,7 @@ function bytesToBase64(bytes){
 }
 async function geminiReview(env,parts){
   if(!env.GEMINI_API_KEY) return {status:"skipped",flagged:false};
-  const model=env.GEMINI_MODEL||"gemini-2.5-flash-lite";
+  const model=env.GEMINI_MODEL||"gemini-3.1-flash-lite"; // 3.1/3.5 Flash-Lite 免費約500/日；2.5-flash-lite 新制僅約20/日，勿用
   const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),15000);
   try{
     const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{
@@ -3976,11 +3976,17 @@ async function geminiReview(env,parts){
 // 點歌查 AI：用 Gemini + Google 搜尋 grounding 查音圓編號對應的歌名/歌手。
 // 結果只回給前端填入編輯欄位，使用者按「查音圓」人工確認後才儲存（AI 可能答錯，不自動存）。
 async function geminiSongLookup(env,no){
+  // 快取：同曲號查過直接回，不打 API（Flash 免費約20次/日/模型，省一次是一次）
+  try{
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS song_ai_cache (no TEXT PRIMARY KEY, found INTEGER, title TEXT, singer TEXT, note TEXT, created_at TEXT)").run();
+    const hit=await env.DB.prepare("SELECT * FROM song_ai_cache WHERE no=?").bind(String(no)).first();
+    if(hit) return {found:!!hit.found,title:hit.title||"",singer:hit.singer||"",note:hit.note||"",cached:true};
+  }catch(e){ console.log("song cache read failed",String(e&&e.message||e)); }
   if(!env.GEMINI_API_KEY) throw new ApiError(503,"AI 查詢尚未啟用（未設定 GEMINI_API_KEY），請用「查音圓」人工查詢");
-  // flash-lite 對 Google 搜尋 grounding 會回 404（模型不支援搜尋工具），
-  // 查歌改以支援搜尋的 flash 為主，404/400 再依序換備用模型，不讓單一模型下線就全壞。
-  const models=[...new Set([env.GEMINI_SONG_MODEL,"gemini-2.5-flash","gemini-3.1-flash-lite","gemini-3.5-flash-lite",env.GEMINI_MODEL,"gemini-2.5-flash-lite"].filter(Boolean))];
-  let lastStatus=0,lastDetail="",sawQuota=false;
+  // 只打一個支援搜尋 grounding 的 Flash；429 立即停，不連打其他模型燒額度。
+  // 400/404（模型下線/不支援工具）才換備用 Flash 一次。
+  const models=[...new Set([env.GEMINI_SONG_MODEL,"gemini-2.5-flash","gemini-3.5-flash"].filter(Boolean))].slice(0,2);
+  let lastStatus=0,lastDetail="";
   for(const model of models){
     const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),25000);
     try{
@@ -3994,11 +4000,10 @@ async function geminiSongLookup(env,no){
       if(!res.ok){
         lastStatus=res.status;
         const errText=await res.text().catch(()=>"");
-        try{ lastDetail=String(JSON.parse(errText)?.error?.message||"").slice(0,160); }catch(e){ lastDetail=errText.slice(0,160); }
+        try{ lastDetail=String(JSON.parse(errText)?.error?.message||"").slice(0,200); }catch(e){ lastDetail=errText.slice(0,200); }
         console.log("gemini song lookup http",model,res.status,lastDetail);
-        if(res.status===429) sawQuota=true;
-        // 模型不存在/不支援搜尋工具、額度滿(429)、服務忙碌(503)：換備用模型再試（額度是分模型的）
-        if([400,404,429,503].includes(res.status)) continue;
+        if(res.status===429) throw new ApiError(429,"AI 免費額度用完（Flash 約20次/日，台北16:00重置），請用「查音圓」人工查詢"+(lastDetail?"｜"+lastDetail:""));
+        if([400,404].includes(res.status)) continue;
         throw new ApiError(502,"AI 查詢失敗（HTTP "+res.status+(lastDetail?"："+lastDetail:"")+"）");
       }
       const r=await res.json();
@@ -4006,17 +4011,18 @@ async function geminiSongLookup(env,no){
       const text=((cand&&cand.content&&cand.content.parts)||[]).map(x=>x.text||"").join("");
       const m=text.match(/\{[\s\S]*\}/); if(!m) throw new ApiError(502,"AI 沒有回傳可用的結果，請用「查音圓」人工查詢");
       const out=JSON.parse(m[0]);
-      return {found:out.found===true,title:String(out.title||"").trim().slice(0,60),
+      const result={found:out.found===true,title:String(out.title||"").trim().slice(0,60),
         singer:String(out.singer||"").trim().slice(0,60),note:String(out.note||"").trim().slice(0,120)};
+      try{ await env.DB.prepare("INSERT OR REPLACE INTO song_ai_cache (no,found,title,singer,note,created_at) VALUES (?,?,?,?,?,?)")
+        .bind(String(no),result.found?1:0,result.title,result.singer,result.note,new Date().toISOString()).run(); }catch(e){}
+      return result;
     }catch(e){
       if(e instanceof ApiError) throw e;
       console.log("gemini song lookup failed",model,String(e&&e.message||e));
       throw new ApiError(502,"AI 查詢失敗或逾時，請用「查音圓」人工查詢");
     } finally{ clearTimeout(timer); }
   }
-  if(sawQuota) throw new ApiError(429,"AI 免費額度暫時用完，請稍後再試");
-  if(lastStatus===503) throw new ApiError(503,"AI 服務忙碌中，請稍後再試");
-  throw new ApiError(502,"AI 查詢失敗（HTTP "+lastStatus+(lastDetail?"："+lastDetail:"")+"）");
+  throw new ApiError(502,"AI 查詢失敗（HTTP "+lastStatus+(lastDetail?"："+lastDetail:"")+"），請用「查音圓」人工查詢");
 }
 
 // 綁 LINE 名單多圖辨識：群組成員截圖＋乘車名單截圖（各可多張）分批送 Gemini
@@ -4024,7 +4030,7 @@ async function geminiSongLookup(env,no){
 // 只回辨識結果給管理者確認，不直接匯入；429/失敗明確報錯或回部分結果＋warnings。
 async function geminiJson(env, parts, maxOutputTokens = 4000) {
   if (!env.GEMINI_API_KEY) throw new ApiError(503, "AI 辨識尚未啟用（未設定 GEMINI_API_KEY），請用複製描述詞給外部 Gemini 或手動貼上匯入");
-  const models = [...new Set([env.GEMINI_MODEL, "gemini-2.5-flash-lite", "gemini-2.5-flash"].filter(Boolean))];
+  const models = [...new Set([env.GEMINI_MODEL, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"].filter(Boolean))]; // Lite 新模型免費約500/日；不用 Flash(20/日) 也不用 2.5-flash-lite(20/日)
   let lastStatus = 0, sawQuota = false;
   for (const model of models) {
     const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 60000);
@@ -4038,8 +4044,8 @@ async function geminiJson(env, parts, maxOutputTokens = 4000) {
         lastStatus = res.status;
         const errText = await res.text().catch(() => "");
         console.log("gemini roster http", model, res.status, errText.slice(0, 160));
-        if (res.status === 429) sawQuota = true;
-        if ([400, 404, 429, 503].includes(res.status)) continue;
+        if (res.status === 429) { sawQuota = true; break; } // 429 立即停，不連打燒額度
+        if ([400, 404, 503].includes(res.status)) continue;
         throw new ApiError(502, "AI 辨識失敗（HTTP " + res.status + "），請稍後重試或用複製描述詞手動匯入");
       }
       const r = await res.json();
@@ -4054,7 +4060,7 @@ async function geminiJson(env, parts, maxOutputTokens = 4000) {
       throw new ApiError(502, "AI 辨識失敗或逾時，請稍後重試或用複製描述詞手動匯入");
     } finally { clearTimeout(timer); }
   }
-  if (sawQuota) throw new ApiError(429, "AI 免費額度暫時用完，請稍後再試，或用複製描述詞給外部 Gemini 後手動貼上匯入");
+  if (sawQuota) throw new ApiError(429, "AI 免費額度用完（台北16:00重置），請稍後再試，或用複製描述詞給外部 Gemini 後手動貼上匯入");
   throw new ApiError(502, "AI 辨識失敗（HTTP " + lastStatus + "），請稍後重試");
 }
 function cleanOcrImages(list, label) {
@@ -4071,8 +4077,8 @@ function cleanOcrImages(list, label) {
 }
 async function geminiExtractNames(env, images, kindLabel, prompt, warnings) {
   const names = [], seen = new Set();
-  for (let i = 0; i < images.length; i += 4) {
-    const batch = images.slice(i, i + 4);
+  for (let i = 0; i < images.length; i += 6) {
+    const batch = images.slice(i, i + 6);
     try {
       const out = await geminiJson(env, [{ text: prompt },
         ...batch.map((im) => ({ inlineData: { mimeType: im.mimeType, data: im.data } }))], 4000);
@@ -4082,7 +4088,7 @@ async function geminiExtractNames(env, images, kindLabel, prompt, warnings) {
         if (name && !seen.has(name)) { seen.add(name); names.push(name); }
       }
     } catch (e) {
-      if (images.length <= 4) throw e;
+      if (images.length <= 6) throw e;
       warnings.push(`${kindLabel}第 ${i + 1}～${i + batch.length} 張辨識失敗（${e.message || e}），其餘先回傳，可補傳這幾張重試`);
     }
   }

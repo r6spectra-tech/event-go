@@ -6,6 +6,8 @@
 
 ### Added
 
+- v167 Gemini 429 額度修：根因是免費額度分模型計算，Flash 約20次/日、2.5-flash-lite 新制也約20次/日（3.1/3.5 Flash-Lite 才約500次/日，Google 不公開保證、AI Studio 為準），且查歌手舊版一次點擊最多連打 5 個模型、OCR/審核共用同一把 key。修法：AI 審核與綁 LINE 名單 OCR 改用 gemini-3.1-flash-lite（fallback 3.5-flash-lite，429 立即停不連打，OCR 每批 4→6 張減少請求）；查歌手只打 gemini-2.5-flash 一個（400/404 才換備用一次，429 立即停並顯示台北16:00重置），結果存 D1 song_ai_cache 同曲號快取直接回不打 API。mock 驗證快取命中不打 API、429 只打 1 次。
+
 - v166 群組記錄「乘車名單」改名「🔗 綁 LINE 名單」＋多圖 Gemini 配對匯入：頂部已綁定／待發言綁定／同名待確認三格統計，名單搜尋與狀態篩選，✏️ 編輯 LINE 名稱（已綁定保留 userId 不丟綁定，未綁定改名立即重配）。新增截圖辨識匯入：分兩區上傳「LINE 群組成員截圖（可多張）」與「乘車名單截圖（可多張）」（每區最多 12 張、合計 20 張，前端壓縮至長邊 1400px JPEG），後端用既有 GEMINI_API_KEY 分批（每批 4 張）抽名字合併去重、再文字配對成 [{roster_name,line_name,confidence}]；截圖送 Gemini 免費 API，UI 已註明。辨識結果進確認清單逐列可編輯稱呼／LINE 名稱與刪除，confidence low 與未配對橘底標示，管理者確認後才匯入 activity_bus_members（重複略過、匯入後立即配對已見成員）；部分批次失敗回 warnings 不假成功，額度 429 明確提示改用複製描述詞。手動貼上保留並支援 Gemini 配對 JSON 與「稱呼|LINE名稱」；複製描述詞按鈕供外部 Gemini。160 人調整：匯入上限 200→500、開頁自動重配由前 100 筆改跑完（上限 500）。權限管理者限定（後端 requireManager，非管理者 OCR 回 403）。
 
 - v164 烤肉名單匯出 Excel／PDF：管理者在烤肉列表管理區新增「⬇ 匯出 Excel」「⬇ 匯出 PDF」。資料先經後端 `GET /api/activities/:id/bbq-teams/export` 管理者驗證（非管理者 403），回活動名／匯出時間（台北）／總人數隊數／每隊第N組・隊名・隊長・人數上限・成員（含 +N 同行者與備註、烤手標記、代加入標示），依組別排序。Excel 為前端產生的真 .xlsx（OOXML zip + inlineStr，無外部函式庫，openpyxl 驗證可讀），檔名「烤肉名單-{活動名}-{日期}.xlsx」；PDF 為 A4 列印版 HTML 開新視窗列印另存 PDF（每隊表格不跨頁切版），LIFF 內開不了視窗時下載列印版 HTML 並提示。
