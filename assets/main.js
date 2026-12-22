@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261223-180";
+const ASSETS_VERSION = "20261223-181";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -361,7 +361,7 @@ function parseItineraryLine(rawLine) {
   const line = rest.trim();
   if (!line) return time ? { type: "text", text: "", time } : null;
 
-  const urlRe = /(https?:\/\/\S+)/gi;
+  const urlRe = /(https?:\/\/[^\s|｜()（）<>\"']+)/gi;
   const matches = [...line.matchAll(urlRe)];
   if (matches.length === 0) return { type: "text", text: line, time };
 
@@ -406,7 +406,7 @@ function parseLabeledLines(text) {
     .map(line => line.trim())
     .filter(Boolean)
     .map(line => {
-      const m = line.match(/(https?:\/\/\S+)/);
+      const m = line.match(/(https?:\/\/[^\s|｜()（）<>\"']+)/);
       const url = m ? m[1] : "";
       const label = url ? line.replace(url, "").trim() : line;
       return { label: label || "查看", url };
@@ -2884,7 +2884,9 @@ function linkChipLabels(links) {
   });
 }
 function flexLinkChips(links) {
-  return linkChipLabels(links).map((k) => ({
+  const ok = (links || []).map((u) => String(u || "").trim().replace(/[|｜)）\]】」』>]+$/, ""))
+    .filter((u) => /^https?:\/\/[^\s|｜()（）<>\"']+$/.test(u));
+  return linkChipLabels(ok).map((k) => ({
     type: "text", text: k.label, size: "xs", color: "#2F7A72", weight: "bold",
     flex: 0, margin: "sm", action: { type: "uri", label: k.label.slice(0, 20), uri: k.url.slice(0, 1000) },
   }));

@@ -278,7 +278,7 @@ async function pushFlex(env, userId, bubble, altText) {
   const resp = await fetch("https://api.line.me/v2/bot/message/push", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${lineAccessToken(env)}` },
-    body: JSON.stringify({ to: userId, messages: [{ type: "flex", altText, contents: bubble }] }),
+    body: JSON.stringify({ to: userId, messages: [{ type: "flex", altText, contents: sanitizeFlex(bubble) }] }),
   });
   return { ok: resp.ok, status: resp.status };
 }
@@ -1041,6 +1041,42 @@ function flexCoverUrl(v) {
   try { u = encodeURI(decodeURI(u)); } catch { try { u = encodeURI(u); } catch { return ""; } }
   return u.length <= 2000 ? u : "";
 }
+// Flex URI 事前驗證：reply token 一次性，Flex 被 LINE 拒絕後 fallback 文字也救不回，
+// 送出前把非法 uri 的按鈕移除、其他元件拿掉 action，絕不讓整則 Flex 因單一連結失敗。
+function cleanFlexUri(v) {
+  let u = s(v).trim().replace(/[|｜)）\]】」』>]+$/,"").replace(/^[<（(\[【「『]+/,"");
+  if (!u || u.length > 1000 || /[\s|｜()（）<>"']/.test(u)) return "";
+  if (!/^(https?|line|tel|mailto):/i.test(u)) return "";
+  try { const x = new URL(u); if (!x.protocol) return ""; } catch { return ""; }
+  if (/[^\x00-\x7F]/.test(u)) { try { u = encodeURI(u); } catch { return ""; } }
+  return u;
+}
+function extractFlexLinks(line) {
+  return [...s(line).matchAll(/https?:\/\/[^\s|｜()（）<>"']+/gi)]
+    .map((m) => cleanFlexUri(m[0].replace(/[.,，。;；:：!！?？]+$/,""))).filter(Boolean);
+}
+function sanitizeFlex(node) {
+  if (Array.isArray(node)) {
+    for (let i = node.length - 1; i >= 0; i--) {
+      const c = node[i];
+      if (c && typeof c === "object") {
+        if (c.type === "button" && c.action && c.action.type === "uri" && !cleanFlexUri(c.action.uri)) { node.splice(i, 1); continue; }
+        if (c.type === "image" && !cleanFlexUri(c.url)) { node.splice(i, 1); continue; }
+        sanitizeFlex(c);
+      }
+    }
+    return node;
+  }
+  if (node && typeof node === "object") {
+    if (node.action && node.action.type === "uri") {
+      const u = cleanFlexUri(node.action.uri);
+      if (u) node.action.uri = u; else delete node.action;
+    }
+    if (node.hero && node.hero.type === "image" && !cleanFlexUri(node.hero.url)) delete node.hero;
+    for (const v of Object.values(node)) sanitizeFlex(v);
+  }
+  return node;
+}
 function activityFlexBubble(env, r, token) {
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
   const uri = `https://liff.line.me/${liffId}/index.html?page=detail&id=${encodeURIComponent(r.id)}${token ? `&st=${encodeURIComponent(token)}` : ""}`;
@@ -1124,9 +1160,9 @@ function entryFlexBubble(env, o) {
       sub ? { type: "text", text: sub.slice(0, 100), size: "sm", color: "#8a8a8a", wrap: true } : null,
       o.desc ? { type: "text", text: o.desc, size: "sm", wrap: true } : null,
     ].filter(Boolean) },
-    footer: { type: "box", layout: "vertical", spacing: "sm", contents: (o.buttons || []).map((b) => ({
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: (o.buttons || []).filter((b) => cleanFlexUri(b.uri)).map((b) => ({
       type: "button", style: b.style || "primary", color: b.color || "#17233D", height: "sm",
-      action: { type: "uri", label: b.label.slice(0, 20), uri: b.uri } })) },
+      action: { type: "uri", label: b.label.slice(0, 20), uri: cleanFlexUri(b.uri) } })) },
   };
   const cover = o.act && flexCoverUrl(o.act.cover_image);
   if (cover && o.hero !== false) bubble.hero = { type: "image", url: cover, size: "full", aspectRatio: "20:13", aspectMode: "cover" };
@@ -1180,7 +1216,7 @@ function classifyDayItem(name){const m=s(name).match(/^\s*\[(地點|景點|餐�
 function dayFlexItems(act,day){const text=dayRawTexts(act)[day-1]||"";return text.split("\n").map(raw=>{
  let line=raw.trim();if(!line)return null;let time="";const tm=line.match(/^([01]?\d|2[0-3]):([0-5]\d)[|｜]\s*(.*)$/);
  if(tm){time=`${tm[1].padStart(2,"0")}:${tm[2]}`;line=tm[3].trim()}
- const links=[...line.matchAll(/(https?:\/\/\S+)/gi)].map(m=>m[1].replace(/[|｜]+$/,""));
+ const links=extractFlexLinks(line);
  let name=line.replace(/https?:\/\/\S+/gi," ").replace(/[|｜]\s*$/,"").replace(/\s+/g," ").trim();
  const c=classifyDayItem(name);name=c.name;const memos=[];
  const stripped=name.replace(/\(([^()]*)\)|（([^（）]*)）/g,(m,a,b)=>{const v=(a!==undefined?a:b).trim();if(v)memos.push(v);return" "}).replace(/\s+/g," ").trim();
@@ -1231,8 +1267,8 @@ async function buildDayFlexCarousel(env,act,day){
  const row=(it,extra,b)=>({type:"box",layout:"horizontal",spacing:"sm",margin:"md",contents:[
   {type:"box",layout:"vertical",flex:1,contents:[{type:"text",text:flexTxt(it.name,"（未命名）",60)+(extra||""),size:"sm",wrap:true},
    ...(it.memo?[{type:"text",text:flexTxt(it.memo,"",60),size:"xs",color:"#888888",wrap:true,margin:"xs"}]:[])]},
-  ...(it.links||[]).map(u=>({type:"text",text:linkIcon(u),size:"xs",color:"#2F7A72",weight:"bold",flex:0,margin:"sm",
-   action:{type:"uri",label:linkIcon(u),uri:u.slice(0,1000)}})),...(b?[b]:[])]});
+  ...(it.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).map(u=>({type:"text",text:linkIcon(u),size:"xs",color:"#2F7A72",weight:"bold",flex:0,margin:"sm",
+   action:{type:"uri",label:linkIcon(u),uri:u}})),...(b?[b]:[])]});
  for(const [key,label,icon] of DAY_FLEX_CATS){
   let catItems;
   if(key==="stay"){catItems=[];for(let d=day;d>=1;d--){const st=dayFlexItems(act,d).filter(x=>x.category==="stay");
@@ -1409,7 +1445,7 @@ function paymentFlexCarousel(env, act) {
   const bankHolder = s(act.bank_holder).trim();
   const bankInfo = s(act.bank_info).trim();
   const digits = paymentAccountDigits(act);
-  const organizerLineUrl = s(act.organizer_line_url).trim();
+  const organizerLineUrl = cleanFlexUri(act.organizer_line_url);
   const btn = (label, action, style, color) => ({ type: "button", style: style || "primary",
     ...(color ? { color } : {}), height: "sm", action });
   const pill = (text, bg, width) => ({ type: "box", layout: "vertical", backgroundColor: bg || "#2E3D5C",
@@ -1714,6 +1750,7 @@ async function ongoingActivities(env, limit) {
 }
 
 async function replyLine(env, replyToken, messages) {
+  for (const m of messages || []) if (m && m.type === "flex") sanitizeFlex(m.contents);
   if (!env.LINE_CHANNEL_ACCESS_TOKEN || !replyToken) {
     await logWebhookDiag(env, "reply_skip",
       (!env.LINE_CHANNEL_ACCESS_TOKEN ? "noAccessToken" : "noReplyToken") +
