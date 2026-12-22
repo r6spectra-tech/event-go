@@ -6,7 +6,7 @@ window.PAGES = window.PAGES || {};
 window.PAGES["share"] = {
   title: "分享活動",
   style: "",
-  html: "<div class=\"topbar\">\n  <div>\n    <span class=\"eyebrow\">Share</span>\n    <h1>分享這個活動</h1>\n  </div>\n</div>\n\n<div class=\"confirm-card\" id=\"content\">載入中…</div>",
+  html: "<div class=\"confirm-card\" id=\"content\">載入中…</div>",
   mount: function (root, document) {
     const el = document.getElementById("content");
 

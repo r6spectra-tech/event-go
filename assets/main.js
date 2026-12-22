@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-173";
+const ASSETS_VERSION = "20261222-175";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1402,7 +1402,7 @@ async function bbqApi(activityId, suffix, method, body) {
 // （OOXML zip store + inlineStr，無外部函式庫）與列印版 HTML（瀏覽器列印另存 PDF）。
 function bbqExportRows(data) {
   const rows = [
-    [`🔥 烤肉組隊名單｜${data.activity.title || ""}`],
+    [`🔥 ${data.groupName || "烤肉"}分組名單｜${data.activity.title || ""}`],
     [`匯出時間：${data.exportedAt || ""}｜共 ${data.teamCount} 隊・${data.totalPeople} 人`],
     [],
     ["組別", "隊名", "隊長", "人數/上限", "成員", "人數(含同行)", "同行者備註", "烤手", "備註標籤/給隊員的話"],
@@ -1443,7 +1443,7 @@ function bbqXlsxBlob(data) {
   const files = [
     ["[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`],
     ["_rels/.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
-    ["xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="烤肉名單" sheetId="1" r:id="rId1"/></sheets></workbook>`],
+    ["xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="分組名單" sheetId="1" r:id="rId1"/></sheets></workbook>`],
     ["xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`],
     ["xl/worksheets/sheet1.xml", sheet],
   ];
@@ -1492,14 +1492,14 @@ function bbqPrintHtml(data) {
       </tbody></table>
     </section>`).join("");
   return `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
-<title>烤肉組隊名單｜${esc(data.activity.title || "")}</title>
+<title>分組名單｜${esc(data.activity.title || "")}</title>
 <style>@page{size:A4;margin:14mm}body{font-family:-apple-system,"PingFang TC","Noto Sans TC",sans-serif;color:#222;margin:0}
 h1{font-size:20px;margin:0 0 4px}.meta{color:#666;font-size:12px;margin-bottom:14px}
 .team{break-inside:avoid;margin-bottom:18px}h2{font-size:16px;margin:0 0 4px;color:#16283f}
 h2 span{font-size:12px;color:#b3541e}.note{font-size:12px;color:#777;margin:0 0 6px}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{border:1px solid #ddd;padding:6px 8px;text-align:left}
 th{background:#f6f0df}@media print{.noprint{display:none}}</style></head><body>
-<h1>🔥 烤肉組隊名單｜${esc(data.activity.title || "")}</h1>
+<h1>🔥 分組名單｜${esc(data.activity.title || "")}</h1>
 <p class="meta">匯出時間：${esc(data.exportedAt || "")}｜共 ${data.teamCount} 隊・${data.totalPeople} 人</p>
 ${teams || "<p>目前沒有隊伍。</p>"}
 <p class="noprint"><button onclick="window.print()" style="padding:12px 22px;font-size:16px">列印／另存 PDF</button></p>
@@ -1508,7 +1508,7 @@ ${teams || "<p>目前沒有隊伍。</p>"}
 function bbqExportFilename(data, ext) {
   const date = String(data.exportedAt || "").slice(0, 10).replace(/\//g, "-") || "export";
   const title = String(data.activity.title || "活動").replace(/[\\/:*?"<>|]/g, "").slice(0, 40);
-  return `烤肉名單-${title}-${date}.${ext}`;
+  return `分組名單-${title}-${date}.${ext}`;
 }
 // 分享招募卡到 LINE 群組/好友（Flex，點開直接進該隊詳情加入）
 async function shareBbqTeam(activity, team) {
@@ -1696,11 +1696,14 @@ async function adminGetWaitlistCount(activityId, requestedBy) {
 }
 
 async function fetchOrganizerPresets() {
-  return cfApi("/api/organizer-presets");
+  // 範本含匯款帳號，後端管理者限定，需帶登入
+  return cfApi("/api/organizer-presets", { auth: true });
 }
 
-async function addOrganizerPreset(name, lineUrl, requestedBy) {
-  return cfApi("/api/organizer-presets", { method: "POST", auth: true, body: { name, lineUrl } });
+async function addOrganizerPreset(preset, lineUrl, requestedBy) {
+  const body = (preset && typeof preset === "object")
+    ? preset : { name: preset, lineUrl };
+  return cfApi("/api/organizer-presets", { method: "POST", auth: true, body });
 }
 
 async function adminGetManagers(requestedBy) {

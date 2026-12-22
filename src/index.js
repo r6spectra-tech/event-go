@@ -82,6 +82,16 @@ async function requireManager(env, user) {
   if (!row || row.status !== "approved") throw new ApiError(403, "此帳號沒有管理權限");
 }
 
+async function ensureOrganizerPresets(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS organizer_presets (
+    name TEXT DEFAULT '', line_url TEXT DEFAULT '', bank_code TEXT DEFAULT '',
+    bank_name TEXT DEFAULT '', bank_account TEXT DEFAULT '', bank_holder TEXT DEFAULT '',
+    updated_at TEXT DEFAULT '')`).run();
+  for (const col of ["bank_code","bank_name","bank_account","bank_holder","updated_at"]) {
+    try { await env.DB.prepare(`ALTER TABLE organizer_presets ADD COLUMN ${col} TEXT DEFAULT ''`).run(); } catch {}
+  }
+}
+
 // ---------- 點歌三頁版（暫停/鼓掌/計時存 Cloudflare，不動 GAS 狀態白名單）----------
 // 公開表 ID 與前端 CONFIG.PUBLIC_SHEET_ID 相同（本來就公開在前端），用來驗證遙控器持有者。
 const SONG_PUBLIC_SHEET_ID = "1QNhl-mPQOad6ZXZXysIs5QZO2H8qzKX8-QOo9bIL5Qo";
@@ -1263,12 +1273,13 @@ async function bbqCommandData(env, act) {
       .bind(act.id).all(),
     env.DB.prepare("SELECT * FROM bbq_members WHERE activity_id=? ORDER BY joined_at, id")
       .bind(act.id).all(),
-    env.DB.prepare("SELECT locked FROM bbq_settings WHERE activity_id=?").bind(act.id).first(),
+    env.DB.prepare("SELECT locked, group_name, enabled FROM bbq_settings WHERE activity_id=?").bind(act.id).first(),
   ]);
   const byTeam = {};
   for (const m of members.results || []) (byTeam[m.team_id] = byTeam[m.team_id] || []).push(m);
   const out = (teams.results || []).map((t) => bbqTeamObj(t, byTeam[t.id] || [], ""));
   return { teams: out, locked: !!(setting && setting.locked),
+    ...bbqGroupInfo(setting, out.length),
     totalPeople: out.reduce((a, t) => a + t.total, 0) };
 }
 function bbqTeamStatus(t) {
@@ -1286,7 +1297,7 @@ function bbqOverviewFlex(env, act, data) {
     { type: "button", style: "primary", color: "#EF6C2A", height: "sm",
       action: { type: "uri", label: "查看隊伍／我要組隊", uri: bbqListUrl(env, act) } } ] };
   if (!data.teams.length) {
-    return entryFlexBubble(env, { title: "🔥 烤肉組隊", act, hero: false,
+    return entryFlexBubble(env, { title: `🔥 ${data.groupName || "烤肉"}分組`, act, hero: false,
       desc: "目前還沒有隊伍。自由參加，想烤的點下面開第一隊，其他人再點加入（上限預設 10 人、隊長可調至 12 人）。",
       buttons: [{ label: "我要組隊", color: "#EF6C2A", uri: bbqListUrl(env, act) }] });
   }
@@ -1296,7 +1307,7 @@ function bbqOverviewFlex(env, act, data) {
   for (let p = 0; p < pages; p++) {
     const chunk = data.teams.slice(p * perPage, (p + 1) * perPage);
     const contents = [
-      txt(p === 0 ? "🔥 烤肉組隊" : `🔥 烤肉組隊（${p + 1}/${pages}）`,
+      txt(p === 0 ? `🔥 ${data.groupName || "烤肉"}分組` : `🔥 ${data.groupName || "烤肉"}分組（${p + 1}/${pages}）`,
         { weight: "bold", size: "lg" }),
     ];
     if (p === 0) {
@@ -1304,7 +1315,7 @@ function bbqOverviewFlex(env, act, data) {
         { size: "md", weight: "bold" }));
       contents.push(txt(`已組隊 ${data.totalPeople} 人・${data.teams.length} 隊（自由參加，上限預設 10 人、隊長可調至 12 人）${data.locked ? "・🔒 組隊已鎖定" : ""}`,
         { size: "sm", color: "#B3541E", weight: "bold" }));
-      contents.push(txt("輸入 /烤肉1 看第 1 組成員（數字換組別）",
+      contents.push(txt("輸入 /分組1 看第 1 組成員（數字換組別）",
         { size: "xs", color: "#8a8a8a" }));
     }
     for (const t of chunk) {
@@ -1325,7 +1336,7 @@ function bbqOverviewFlex(env, act, data) {
 function bbqOverviewText(env, act, data) {
   const lines = data.teams.map((t) =>
     `第 ${t.seq} 組・${s(t.name)}（隊長 ${s(t.captainName)}）${t.total}/${t.capacity}・${bbqTeamStatus(t)}`);
-  return `🔥 烤肉組隊\n${s(act.title)}\n已組隊 ${data.totalPeople} 人・${data.teams.length} 隊\n` +
+  return `🔥 ${data.groupName || "烤肉"}分組\n${s(act.title)}\n已組隊 ${data.totalPeople} 人・${data.teams.length} 隊\n` +
     (lines.length ? lines.join("\n") + "\n" : "目前還沒有隊伍。\n") +
     bbqListUrl(env, act);
 }
@@ -1552,8 +1563,8 @@ const COMMAND_GROUP_ONLY = [
   ["/行程", "綁定活動今天行程；後加數字看第 N 天（如 /行程2、/行程 2）"],
   ["/調查", "綁定活動進行中的調查（口味/飲料）"],
   ["/點歌", "綁定活動車上點歌"],
-  ["/烤肉", "綁定活動烤肉組隊總覽"],
-  ["/烤肉1", "第 1 組組隊情形（數字換組別，如 /烤肉2、/烤肉 2）"],
+  ["/分組", "綁定活動分組總覽（/烤肉 亦可）"],
+  ["/分組1", "第 1 組組隊情形（數字換組別，如 /分組2、/分組 2）"],
   ["/繳費", "綁定活動費用與繳費資訊"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
@@ -2068,7 +2079,7 @@ async function handleLineWebhook(request, env, ctx) {
             if (testCmd[1] && !/^\d+$/.test(testCmd[1])) {
               await env.DB.prepare("DELETE FROM manager_test_mode WHERE user_id=?").bind(uid).run();
               await replyLine(env, ev.replyToken, [{ type: "text",
-                text: "🧪 測試模式已關閉。一對一聊天室的群組專用指令（/行程 /調查 /點歌 /烤肉 /繳費）恢復需在綁定群組使用。" }]);
+                text: "🧪 測試模式已關閉。一對一聊天室的群組專用指令（/行程 /調查 /點歌 /分組 /繳費）恢復需在綁定群組使用。" }]);
             } else {
               let act = null;
               if (testCmd[1]) {
@@ -2096,7 +2107,7 @@ async function handleLineWebhook(request, env, ctx) {
               const numLabel = (s(act.id).match(/(\d+)$/) || [])[1];
               await replyLine(env, ev.replyToken, [{ type: "text", text:
                 `🧪 測試模式已開啟（1 小時，${new Date(expiresAt).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false })} 到期）\n測試活動：${numLabel ? "行程" + Number(numLabel) + " " : ""}${s(act.title) || act.id}\n` +
-                "現在到一對一聊天室也能用群組專用指令：/行程、/調查、/點歌、/烤肉、/繳費（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
+                "現在到一對一聊天室也能用群組專用指令：/行程、/調查、/點歌、/分組、/繳費（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
                 "切換活動：/測試編號（如 /測試19）；關閉：/測試關閉" }]);
             }
           } catch (e) {
@@ -2137,7 +2148,7 @@ async function handleLineWebhook(request, env, ctx) {
       }
       // /烤肉、/烤肉1、/烤肉 1：綁定活動群組專用，未綁定回未綁定 Flex；
       // /測試 模式一對一可用（effectiveBoundActivity 已處理）。
-      const bbqCmd = cmd.match(/^\/烤肉\s*(\d{1,3})?$/);
+      const bbqCmd = cmd.match(/^\/(?:烤肉|分組)\s*(\d{1,3})?$/);
       if (bbqCmd) {
         let boundAct = null;
         try {
@@ -2146,8 +2157,11 @@ async function handleLineWebhook(request, env, ctx) {
             await replyUnboundGroup(env, ev.replyToken, "烤肉");
           } else {
             const data = await bbqCommandData(env, boundAct);
-            if (!bbqCmd[1]) {
-              await replyFlexOrText(env, ev.replyToken, "烤肉組隊總覽",
+            if (!data.groupEnabled) {
+              await replyLine(env, ev.replyToken, [{ type: "text",
+                text: "此活動尚未開放分組，管理者設定分組名稱後才可組隊。" }]);
+            } else if (!bbqCmd[1]) {
+              await replyFlexOrText(env, ev.replyToken, "分組總覽",
                 bbqOverviewFlex(env, boundAct, data), bbqOverviewText(env, boundAct, data));
             } else {
               const seq = Number(bbqCmd[1]);
@@ -2156,8 +2170,8 @@ async function handleLineWebhook(request, env, ctx) {
                 const seqs = data.teams.map((t) => t.seq).join("、");
                 await replyLine(env, ev.replyToken, [{ type: "text", text:
                   data.teams.length
-                    ? `目前沒有第 ${seq} 組（共 ${data.teams.length} 隊，組別：${seqs}）。輸入「/烤肉」看全部隊伍。`
-                    : "目前還沒有烤肉隊伍。輸入「/烤肉」可以開第一隊。" }]);
+                    ? `目前沒有第 ${seq} 組（共 ${data.teams.length} 隊，組別：${seqs}）。輸入「/分組」看全部隊伍。`
+                    : "目前還沒有隊伍。輸入「/分組」可以開第一隊。" }]);
               } else {
                 await replyFlexOrText(env, ev.replyToken, `第 ${seq} 組組隊情形`,
                   bbqTeamFlex(env, boundAct, data, team), bbqTeamText(env, boundAct, team));
@@ -2407,6 +2421,13 @@ async function ensureBbqTables(env) {
   if (!(cols.results || []).some((c) => c.name === "created_by_name")) {
     await env.DB.prepare("ALTER TABLE bbq_teams ADD COLUMN created_by_name TEXT DEFAULT ''").run();
   }
+  const scols = await env.DB.prepare("PRAGMA table_info(bbq_settings)").all();
+  if (!(scols.results || []).some((c) => c.name === "group_name")) {
+    await env.DB.prepare("ALTER TABLE bbq_settings ADD COLUMN group_name TEXT DEFAULT ''").run();
+  }
+  if (!(scols.results || []).some((c) => c.name === "enabled")) {
+    await env.DB.prepare("ALTER TABLE bbq_settings ADD COLUMN enabled INTEGER").run();
+  }
   const mcols = await env.DB.prepare("PRAGMA table_info(bbq_members)").all();
   if (!(mcols.results || []).some((c) => c.name === "added_by")) {
     await env.DB.prepare("ALTER TABLE bbq_members ADD COLUMN added_by TEXT DEFAULT ''").run();
@@ -2470,12 +2491,19 @@ function bbqTeamObj(r, members, viewerId) {
     createdAt: r.created_at,
   };
 }
+function bbqGroupInfo(setting, teamCount) {
+  const name = s(setting && setting.group_name).trim();
+  // 已有隊伍的舊活動（trip011 烤肉）未設定時預設「烤肉」開放，不影響現況
+  if (!name && teamCount > 0) return { groupName: "烤肉", groupEnabled: true };
+  const enabled = !!name && !(setting && setting.enabled === 0);
+  return { groupName: name, groupEnabled: enabled };
+}
 async function bbqState(env, activityId, user) {
   await ensureBbqTables(env);
   const [teams, members, setting, mgr] = await Promise.all([
     env.DB.prepare("SELECT * FROM bbq_teams WHERE activity_id=? ORDER BY created_at, id").bind(activityId).all(),
     env.DB.prepare("SELECT * FROM bbq_members WHERE activity_id=? ORDER BY joined_at, id").bind(activityId).all(),
-    env.DB.prepare("SELECT locked FROM bbq_settings WHERE activity_id=?").bind(activityId).first(),
+    env.DB.prepare("SELECT locked, group_name, enabled FROM bbq_settings WHERE activity_id=?").bind(activityId).first(),
     isManagerUser(env, user.userId).catch(() => false),
   ]);
   const byTeam = {};
@@ -2490,6 +2518,7 @@ async function bbqState(env, activityId, user) {
   return {
     teams: out, myTeamId: mine ? mine.id : null, isManager: mgr,
     locked: !!(setting && setting.locked),
+    ...bbqGroupInfo(setting, out.length),
     totalPeople: out.reduce((a, t) => a + t.total, 0), teamCount: out.length,
   };
 }
@@ -2510,7 +2539,7 @@ async function handleBbq(request, env, activityId, seg, method, body) {
   const act = await getActivityRow(env, activityId);
   if (!act) throw new ApiError(404, "找不到這個活動");
   const at = nowIso();
-  const setting = await env.DB.prepare("SELECT locked FROM bbq_settings WHERE activity_id=?")
+  const setting = await env.DB.prepare("SELECT locked, group_name, enabled FROM bbq_settings WHERE activity_id=?")
     .bind(activityId).first();
   const globalLocked = !!(setting && setting.locked);
   const mgr = await isManagerUser(env, user.userId).catch(() => false);
@@ -2531,6 +2560,26 @@ async function handleBbq(request, env, activityId, seg, method, body) {
 
   if (method === "GET" && seg.length === 4) return json(await bbqState(env, activityId, user));
 
+  // 分組設定（管理者）：設定名稱才開放；關閉後一般成員看不到、隊伍資料保留
+  if (method === "POST" && teamId === "settings" && seg.length === 5) {
+    if (!mgr) throw new ApiError(403, "只有管理者可以設定分組");
+    const name = s(body.groupName).trim().slice(0, 20);
+    const enabled = body.enabled === false ? 0 : 1;
+    if (enabled && !name) throw new ApiError(400, "請先填分組名稱（例如：烤肉）");
+    await env.DB.prepare(`INSERT INTO bbq_settings (activity_id,locked,group_name,enabled,updated_by,updated_at)
+      VALUES (?,0,?,?,?,?) ON CONFLICT(activity_id) DO UPDATE SET group_name=excluded.group_name,
+      enabled=excluded.enabled, updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+      .bind(activityId, name, enabled, user.userId, at).run();
+    return json({ ok: true, ...(await bbqState(env, activityId, user)) });
+  }
+  // 未開放分組：除管理者設定外擋下組隊相關操作
+  {
+    const tc = await env.DB.prepare("SELECT COUNT(*) c FROM bbq_teams WHERE activity_id=?").bind(activityId).first();
+    if (!bbqGroupInfo(setting, Number(tc && tc.c) || 0).groupEnabled && !mgr) {
+      throw new ApiError(403, "此活動尚未開放分組");
+    }
+  }
+
   // 管理者匯出名單（Excel/PDF 前端產生，資料先經此 API 管理者驗證）
   if (method === "GET" && teamId === "export" && seg.length === 5) {
     if (!mgr) throw new ApiError(403, "只有管理者可以匯出烤肉名單");
@@ -2540,7 +2589,7 @@ async function handleBbq(request, env, activityId, seg, method, body) {
       ok: true,
       activity: { id: act.id, title: s(act.title), area: s(act.area), dateText: s(act.date_text) },
       exportedAt: formatTaipei(nowIso()),
-      totalPeople: state.totalPeople, teamCount: state.teamCount, locked: state.locked,
+      totalPeople: state.totalPeople, teamCount: state.teamCount, locked: state.locked, groupName: state.groupName,
       teams: teams.map((team) => ({
         seq: team.seq, name: team.name, captainName: team.captainName,
         total: team.total, capacity: team.capacity, remaining: team.remaining,
@@ -4975,9 +5024,16 @@ export default {
         return json([...defaults, ...saved.filter((u) => !defaults.includes(u))], 200, CACHE_PUBLIC_LIST);
       }
       if (method === "GET" && path === "/api/organizer-presets") {
-        const { results } = await env.DB.prepare("SELECT name,line_url FROM organizer_presets").all();
-        return json(results.map((r) => ({ name: s(r.name).trim(), lineUrl: s(r.line_url).trim() }))
-          .filter((p) => p.name || p.lineUrl), 200, CACHE_PUBLIC_LIST);
+        // 範本含匯款帳號，管理者限定，不公開、不快取
+        const user = await authenticate(request, env); await requireManager(env, user);
+        await ensureOrganizerPresets(env);
+        const { results } = await env.DB.prepare(
+          "SELECT name,line_url,bank_code,bank_name,bank_account,bank_holder FROM organizer_presets ORDER BY name").all();
+        return json(results.map((r) => ({
+          name: s(r.name).trim(), lineUrl: s(r.line_url).trim(),
+          bankCode: s(r.bank_code).trim(), bankName: s(r.bank_name).trim(),
+          bankAccount: s(r.bank_account).trim(), bankHolder: s(r.bank_holder).trim(),
+        })).filter((p) => p.name || p.lineUrl || p.bankAccount));
       }
       if (method === "GET" && id && seg.length === 3 && id !== "next-id") {
         const row = await getActivityRow(env, id);
@@ -7710,10 +7766,27 @@ export default {
       }
 
       if (method === "POST" && path === "/api/organizer-presets") {
-        if (!body.name && !body.lineUrl) throw new ApiError(400, "請至少填寫名稱或連結");
-        await env.DB.prepare("INSERT INTO organizer_presets (name,line_url) VALUES (?,?)")
-          .bind(s(body.name), s(body.lineUrl)).run();
-        return json({ ok: true });
+        // 已在管理者區（requireManager 在前）；同名覆蓋、異名新增
+        const name = s(body.name).trim().slice(0, 60);
+        if (!name && !body.lineUrl) throw new ApiError(400, "請至少填寫名稱或連結");
+        await ensureOrganizerPresets(env);
+        const vals = [name, s(body.lineUrl).trim().slice(0, 300),
+          s(body.bankCode).replace(/\D/g, "").slice(0, 3), s(body.bankName).trim().slice(0, 40),
+          s(body.bankAccount).replace(/\D/g, "").slice(0, 30), s(body.bankHolder).trim().slice(0, 60),
+          nowIso()];
+        let updated = false;
+        if (name) {
+          const res = await env.DB.prepare(
+            "UPDATE organizer_presets SET line_url=?,bank_code=?,bank_name=?,bank_account=?,bank_holder=?,updated_at=? WHERE name=?")
+            .bind(vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], name).run();
+          updated = res.meta.changes > 0;
+        }
+        if (!updated) {
+          await env.DB.prepare(
+            "INSERT INTO organizer_presets (name,line_url,bank_code,bank_name,bank_account,bank_holder,updated_at) VALUES (?,?,?,?,?,?,?)")
+            .bind(...vals).run();
+        }
+        return json({ ok: true, updated });
       }
 
       throw new ApiError(404, "not_found");

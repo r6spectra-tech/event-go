@@ -268,20 +268,28 @@ window.PAGES["detail"] = {
     async function loadBbq(a){
       const section = document.getElementById("bbqSection");
       if(!section) return;
-      let stats = "";
-      try{
-        const d = await fetchBbqTeams(a.id);
-        stats = `已組隊 ${d.totalPeople} 人・${d.teamCount} 隊${d.myTeamId ? "・你已在隊伍裡" : ""}${d.locked ? "・已鎖定" : ""}`;
-      }catch(e){ stats = "自由參加，想烤的自己組隊或加入"; }
-      section.innerHTML = `<span class="section-label">烤肉組隊</span>
-        <div class="poll-card">
-          <div class="poll-card-head"><span class="poll-title">🔥 烤肉組隊</span>
-          <span class="poll-badge">每隊上限 10 人</span></div>
-          <p class="poll-meta">${escHtml(stats)}・不參加不用回覆</p>
-          <div class="poll-actions">
-            <button type="button" class="btn btn-teal" id="bbqOpenBtn">查看隊伍／我要組隊</button>
-          </div>
-        </div>`;
+      let d = null;
+      try{ d = await fetchBbqTeams(a.id); }catch(e){ section.innerHTML = ""; return; }
+      if(!d.groupEnabled){
+        // 未設定分組名稱：一般成員看不到，管理者看設定入口
+        if(!d.isManager){ section.innerHTML = ""; return; }
+        section.innerHTML = `<span class="section-label">分組</span>
+          <div class="poll-card"><div class="poll-actions">
+            <button type="button" class="btn btn-ghost" id="bbqOpenBtn">＋ 設定分組（管理者）</button>
+          </div></div>`;
+      } else {
+        const gname = d.groupName || "烤肉";
+        const stats = `已組隊 ${d.totalPeople} 人・${d.teamCount} 隊${d.myTeamId ? "・你已在隊伍裡" : ""}${d.locked ? "・已鎖定" : ""}`;
+        section.innerHTML = `<span class="section-label">${escHtml(gname)}分組</span>
+          <div class="poll-card">
+            <div class="poll-card-head"><span class="poll-title">🔥 ${escHtml(gname)}分組</span>
+            <span class="poll-badge">每隊上限 12 人</span></div>
+            <p class="poll-meta">${escHtml(stats)}・不參加不用回覆</p>
+            <div class="poll-actions">
+              <button type="button" class="btn btn-teal" id="bbqOpenBtn">查看隊伍／我要組隊</button>
+            </div>
+          </div>`;
+      }
       document.getElementById("bbqOpenBtn").addEventListener("click", ()=>
         goPage("bbq", { activityId: a.id }));
     }

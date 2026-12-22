@@ -8,16 +8,17 @@ function escHtml(v) {
 }
 
 function cardHtml(url, idx) {
+  const isDefault = url.includes("/covers/default/");
   return `
   <div class="cover-card">
     <img src="${escHtml(url)}" alt="縮圖 ${idx + 1}" loading="lazy"
       onerror="this.style.opacity=0.25;this.alt='圖片載入失敗'">
-    <div class="cover-url">${escHtml(url)}</div>
-    <div class="cover-actions">
+    <div class="cover-url">${isDefault ? "預設封面・" : ""}${escHtml(url)}</div>
+    ${isDefault ? "" : `<div class="cover-actions">
       <button class="btn btn-ghost editBtn" data-idx="${idx}">修改</button>
       <button class="btn btn-ghost deleteBtn" data-idx="${idx}"
         style="color:var(--stamp);border-color:var(--stamp);">刪除</button>
-    </div>
+    </div>`}
   </div>`;
 }
 

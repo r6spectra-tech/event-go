@@ -21,12 +21,9 @@ window.PAGES["anon"] = {
     "select.an-sel,input.an-in,textarea.an-in{padding:9px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff;color:#17233D;color-scheme:light;width:100%;box-sizing:border-box}",
     ".an-lb{position:fixed;inset:0;width:100vw;height:100vh;height:100dvh;background:#000;z-index:999;overflow:hidden;color:#fff;padding:0;box-sizing:border-box}",
     ".an-lb-close{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px);left:10px;z-index:3;background:rgba(0,0,0,.55)!important;color:#fff!important;border:1px solid rgba(255,255,255,.65)!important;border-radius:999px;padding:8px 14px}",
-    ".an-lb-meta{position:absolute;left:0;right:0;bottom:0;z-index:2;padding:34px 14px calc(env(safe-area-inset-bottom,0px) + 12px);background:linear-gradient(transparent,rgba(0,0,0,.78));pointer-events:none;text-align:center}",
-    ".an-lb-meta h3{margin:0 0 4px;color:#fff}.an-lb-meta p{margin:4px 0}",
     /* 圖片獨立縮放（沿用 photos lightbox）：容器鎖 touch-action，雙指/雙擊/拖曳只動圖片，頁面不跟著放大 */
     ".an-zoom{position:relative;width:100vw;height:100vh;height:100dvh;overflow:hidden;border-radius:0;touch-action:none;background:#000}",
     ".an-lb img.main{position:absolute;left:50%;top:50%;display:block;width:auto;height:auto;max-width:100%;max-height:100%;transform:translate(-50%,-50%);transform-origin:0 0;will-change:transform;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}",
-    ".an-zoom-hint{font-size:.78rem;color:#bbb;text-align:center;margin:6px 0 0}",
     ".an-lb .btn-ghost{background:#fff;color:#17233D;border-color:#fff}",
     ".an-modal{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:12px;box-sizing:border-box}",
     ".an-modal-box{background:#fff;color:#17233D;border-radius:16px;padding:14px 16px;max-width:420px;width:100%;line-height:1.6;box-sizing:border-box;max-height:calc(100dvh - 24px);overflow-y:auto}",
@@ -34,6 +31,24 @@ window.PAGES["anon"] = {
        沒辦法完成上傳；限高 32dvh + contain 讓預覽、文字、宣告、按鈕一頁看完。 */
     ".an-up-preview{display:block;width:auto;max-width:100%;height:auto;max-height:32dvh;object-fit:contain;margin:0 auto;border-radius:12px;background:#f4f1e8}",
     ".an-flag{background:#ffe3e3;border-radius:8px;padding:6px 10px;font-size:.85rem;margin:6px 0}",
+    /* 下架/刪除處理中：整篇變灰、不可再點（原按鈕顯示 loading，所以按鈕本身不擋） */
+    ".an-post.an-grey{opacity:.45;filter:grayscale(1)}",
+    ".an-post.an-grey .an-mask,.an-post.an-grey input,.an-post.an-grey button{pointer-events:none}",
+    ".an-post.an-grey button.an-loading{pointer-events:auto}",
+    /* 確認狀態：原按鈕變紅底白字「確定？」，再點一次才執行 */
+    ".an-confirm{background:#D32F2F!important;color:#fff!important;border-color:#D32F2F!important;font-weight:700}",
+    ".an-spin{display:inline-block;width:13px;height:13px;border:2px solid rgba(255,255,255,.4);border-top-color:#fff;border-radius:50%;vertical-align:-2px;margin-right:6px;animation:anspin .7s linear infinite}",
+    "@keyframes anspin{to{transform:rotate(360deg)}}",
+    /* 上傳懸浮左下角 */
+    ".an-fab{position:fixed;left:14px;bottom:calc(env(safe-area-inset-bottom,0px) + 16px);z-index:900;box-shadow:0 4px 16px rgba(0,0,0,.3);border-radius:999px;padding:13px 20px;font-weight:700;cursor:pointer}",
+    ".an-wrap{padding-bottom:96px}",
+    /* 每 5 張換頁 */
+    ".an-pager{display:flex;gap:8px;align-items:center;justify-content:center;margin:16px 0}",
+    ".an-pager button{min-width:44px}",
+    ".an-pager .an-page-cur{background:#17233D!important;color:#fff!important}",
+    /* 管理選單收合放最下面 */
+    ".an-mgr{margin-top:20px}",
+    ".an-mgr summary{cursor:pointer;font-weight:700;padding:4px 0}",
   ].join(""),
   html: '<div class="an-wrap" id="anRoot">載入匿名照片牆中…</div>',
   mount: function (root, document) {
@@ -41,6 +56,10 @@ window.PAGES["anon"] = {
     const activityId = params.get("id") || params.get("activityId") || "";
     const el = () => document.getElementById("anRoot");
     let data = null;
+    let pageNo = 1; // 每 5 張換頁
+    const PAGE_SIZE = 5;
+    // 已檢舉紀錄存本機：檢舉後按鈕變「已檢舉」不可再點，重新整理也不會變回來
+    const reportedIds = new Set(JSON.parse(localStorage.getItem("anonReported:" + activityId) || "[]"));
     const revealed = new Set();
     let countdownTimer = null;
     const expiryReloadedIds = new Set();
@@ -108,17 +127,15 @@ window.PAGES["anon"] = {
       // 畫面就退回宣告頁（匿名牆首頁），看起來像上傳點完被踢回去。
       const agreed = localStorage.getItem("anonAgreed:" + activityId) === "1";
       let head = `
-        <div class="an-nav"><button class="btn btn-ghost" id="anBack">‹ 回活動詳情</button>
-        ${data.enabled ? `<label class="btn btn-teal" for="anFile">＋ 上傳匿名照片</label>
-          <input type="file" id="anFile" accept="image/*" style="display:none;">` : ""}</div>
+        <div class="an-nav"><button class="btn btn-ghost" id="anBack">‹ 回活動詳情</button></div>
         <h2 style="margin:4px 0;">🕶️ 匿名照片牆</h2>
         <p style="color:#666;margin:0 0 6px;">${escHtml(data.activityTitle || "")}</p>`;
-      if (!data.tableReady) {
-        el().innerHTML = head + `<div class="an-note">匿名照片牆尚未啟用，請管理者執行 import-anon SQL。</div>`;
-        bindHead(); return;
-      }
-      if (data.isManager) {
-        head += `<div class="an-card"><h3 style="margin:0 0 8px;">管理者設定</h3>
+      // 上傳按鈕懸浮左下角（input 掛 DOM 用 label 觸發，理由同 bindHead 註解）
+      const fab = data.enabled ? `<label class="btn btn-teal an-fab" for="anFile">＋ 上傳匿名照片</label>
+          <input type="file" id="anFile" accept="image/*" style="display:none;">` : "";
+      // 管理選單收合（details 預設不展開，儲存設定後重新 render 也是收合狀態）、放最下面
+      const managerHtml = data.isManager ? `<details class="an-card an-mgr"><summary>⚙️ 管理者設定</summary>
+          <div style="margin-top:10px;">
           <label><input type="checkbox" id="anEnabled" ${data.enabled ? "checked" : ""}> 開啟本活動匿名照片牆</label>
           <p style="margin:8px 0 4px;">匿名名主題</p>
           <select class="an-sel" id="anTheme">${Object.entries(data.themes || {}).map(([k, v]) =>
@@ -128,21 +145,29 @@ window.PAGES["anon"] = {
             <button class="btn btn-ghost" id="anShare">分享匿名牆卡片</button>
             <button class="btn btn-ghost" id="anPush">推播到綁定群組</button></div>
           <p style="color:#888;font-size:.85rem;margin:0;">推播到群組依群組成員人數計算 LINE 訊息額度。</p>` : ""}
-        </div>`;
+          </div></details>` : "";
+      if (!data.tableReady) {
+        el().innerHTML = head + `<div class="an-note">匿名照片牆尚未啟用，請管理者執行 import-anon SQL。</div>` + managerHtml;
+        bindHead(); return;
       }
       if (!data.enabled) {
-        el().innerHTML = head + `<div class="an-note">本活動匿名照片牆尚未開啟。</div>`;
+        el().innerHTML = head + `<div class="an-note">本活動匿名照片牆尚未開啟。</div>` + managerHtml;
         bindHead(); return;
       }
       if (!agreed) {
-        el().innerHTML = head + declarationHtml();
+        el().innerHTML = head + declarationHtml() + managerHtml;
         bindHead();
         document.getElementById("anAgree").addEventListener("click", () => {
           localStorage.setItem("anonAgreed:" + activityId, "1"); render();
         });
         return;
       }
-      const posts = (data.posts || []).map((p) => `
+      const allPosts = data.posts || [];
+      const totalPages = Math.max(1, Math.ceil(allPosts.length / PAGE_SIZE));
+      if (pageNo > totalPages) pageNo = totalPages;
+      if (pageNo < 1) pageNo = 1;
+      const pagePosts = allPosts.slice((pageNo - 1) * PAGE_SIZE, pageNo * PAGE_SIZE);
+      const posts = pagePosts.map((p) => `
         <div class="an-post" data-post="${p.id}">
           <div style="display:flex;justify-content:space-between;gap:8px;">
             <b>${escHtml(p.anonName)}</b> <span style="color:#2F7A72;font-size:.82rem;font-weight:700;">#${escHtml(p.code || "")}</span><span style="color:#888;font-size:.82rem;">${escHtml(p.createdAt)}</span></div>
@@ -155,7 +180,9 @@ window.PAGES["anon"] = {
           </div>
           <div class="an-row">
             <button class="btn btn-ghost" data-like="${p.id}">${p.myLike ? "❤️" : "🤍"} ${p.likeCount}</button>
-            <button class="btn btn-ghost" data-report="${p.id}" data-code="${escHtml(p.code || "")}">檢舉</button>
+            ${reportedIds.has(p.id)
+              ? `<button class="btn btn-ghost" disabled>已檢舉</button>`
+              : `<button class="btn btn-ghost" data-report="${p.id}" data-code="${escHtml(p.code || "")}">檢舉</button>`}
             ${p.mine ? `<button class="btn btn-ghost" data-del="${p.id}">刪除我的</button>` : ""}
             ${data.isManager && p.flagged ? `<button class="btn btn-teal" data-approve="${p.id}">放行</button>
               <button class="btn" style="background:#D8572A;color:#fff;" data-remove="${p.id}">下架</button>` : ""}
@@ -167,11 +194,24 @@ window.PAGES["anon"] = {
             <button class="btn btn-teal" data-comment="${p.id}">送出</button></div>
           <p style="color:#aaa;font-size:.78rem;margin:0;" data-anon-expires="${escHtml(p.expiresAt)}" data-anon-post-id="${escHtml(p.id)}">到期清除：${escHtml(formatCountdown(p.expiresAt))}</p>
         </div>`).join("");
+      const pager = totalPages > 1 ? `<div class="an-pager">
+          <button class="btn btn-ghost" data-page="prev" ${pageNo <= 1 ? "disabled" : ""}>‹ 上一頁</button>
+          ${Array.from({ length: totalPages }, (_, i) =>
+            `<button class="btn btn-ghost ${i + 1 === pageNo ? "an-page-cur" : ""}" data-page="${i + 1}">${i + 1}</button>`).join("")}
+          <button class="btn btn-ghost" data-page="next" ${pageNo >= totalPages ? "disabled" : ""}>下一頁 ›</button>
+        </div>` : "";
       el().innerHTML = head + `
         <p>你的匿名名：<b>${escHtml(data.myName || "")}</b>（每天 00:00 換名，舊貼文不變）</p>
         <div class="an-note">照片全遮罩，24 小時後自動清除。文字不遮罩，照片與文字都會送 AI 審核。</div>
-        ${posts || '<p style="color:#888;">目前還沒有貼文，來發第一張吧。</p>'}`;
+        ${posts || '<p style="color:#888;">目前還沒有貼文，來發第一張吧。</p>'}
+        ${pager}` + managerHtml + fab;
       bindHead(); bindPosts(); startCountdowns();
+      el().querySelectorAll("[data-page]").forEach((b) => b.addEventListener("click", () => {
+        const v = b.dataset.page;
+        pageNo = v === "prev" ? pageNo - 1 : v === "next" ? pageNo + 1 : Number(v);
+        render();
+        window.scrollTo(0, 0);
+      }));
     }
 
     function bindHead() {
@@ -224,6 +264,40 @@ window.PAGES["anon"] = {
       });
     }
 
+    /* 下架/刪除/檢舉兩段式：第一次點原按鈕變紅底白字「確定？」，再點一次才執行；
+       4 秒沒點自動還原，避免誤觸後一直停在確定狀態。回傳 true 表示這次是確認執行。 */
+    function armConfirm(b) {
+      if (b.dataset.armed === "1") { b.dataset.armed = ""; return true; }
+      b.dataset.armed = "1";
+      b.dataset.origText = b.textContent;
+      b.textContent = "確定？";
+      b.classList.add("an-confirm");
+      clearTimeout(b._armTimer);
+      b._armTimer = setTimeout(() => {
+        if (b.dataset.armed === "1") {
+          b.dataset.armed = "";
+          b.textContent = b.dataset.origText;
+          b.classList.remove("an-confirm");
+        }
+      }, 4000);
+      return false;
+    }
+    /* 下架/刪除執行中：整篇變灰不可再點，原按鈕跑 loading；失敗還原 */
+    function setGreyLoading(b, label) {
+      const card = b.closest(".an-post");
+      if (card) card.classList.add("an-grey");
+      b.disabled = true;
+      b.classList.add("an-loading");
+      b.innerHTML = `<span class="an-spin"></span>${label}`;
+      return card;
+    }
+    function clearGreyLoading(b, card) {
+      if (card) card.classList.remove("an-grey");
+      b.disabled = false;
+      b.classList.remove("an-loading", "an-confirm");
+      b.textContent = b.dataset.origText || b.textContent;
+    }
+
     function bindPosts() {
       el().querySelectorAll("[data-open]").forEach((m) => m.addEventListener("click", () => {
         const p = data.posts.find((x) => x.id === m.dataset.open);
@@ -243,14 +317,27 @@ window.PAGES["anon"] = {
         catch (e) { alert(e.message); }
       }));
       el().querySelectorAll("[data-report]").forEach((b) => b.addEventListener("click", async () => {
-        if (!confirm(`檢舉這張照片（編號 #${b.dataset.code || ""}）？`)) return;
-        try { await cfApi(`/api/anon/${b.dataset.report}/report`, { method: "POST", auth: true, body: {} });
-          alert("已檢舉，管理者會處理。"); } catch (e) { alert(e.message); }
+        if (!armConfirm(b)) return;
+        b.disabled = true;
+        b.innerHTML = `<span class="an-spin"></span>檢舉中…`;
+        try {
+          await cfApi(`/api/anon/${b.dataset.report}/report`, { method: "POST", auth: true, body: {} });
+          reportedIds.add(b.dataset.report);
+          localStorage.setItem("anonReported:" + activityId, JSON.stringify([...reportedIds]));
+          b.classList.remove("an-confirm");
+          b.textContent = "已檢舉"; // 維持 disabled，不可再點
+        } catch (e) {
+          b.disabled = false;
+          b.classList.remove("an-confirm");
+          b.textContent = b.dataset.origText || "檢舉";
+          alert(e.message);
+        }
       }));
       el().querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async () => {
-        if (!confirm("刪除這張匿名照片？")) return;
+        if (!armConfirm(b)) return;
+        const card = setGreyLoading(b, "刪除中…");
         try { await cfApi(`/api/anon/${b.dataset.del}`, { method: "DELETE", auth: true }); load(); }
-        catch (e) { alert(e.message); }
+        catch (e) { clearGreyLoading(b, card); alert(e.message); }
       }));
       el().querySelectorAll("[data-approve]").forEach((b) => b.addEventListener("click", async () => {
         try { await cfApi(`/api/anon/${b.dataset.approve}/moderate`,
@@ -258,10 +345,11 @@ window.PAGES["anon"] = {
         catch (e) { alert(e.message); }
       }));
       el().querySelectorAll("[data-remove]").forEach((b) => b.addEventListener("click", async () => {
-        if (!confirm("下架這張照片？")) return;
+        if (!armConfirm(b)) return;
+        const card = setGreyLoading(b, "下架中…");
         try { await cfApi(`/api/anon/${b.dataset.remove}/moderate`,
           { method: "POST", auth: true, body: { action: "remove" } }); load(); }
-        catch (e) { alert(e.message); }
+        catch (e) { clearGreyLoading(b, card); alert(e.message); }
       }));
     }
 
@@ -401,12 +489,7 @@ window.PAGES["anon"] = {
       lb.innerHTML = `
         <div class="an-zoom" id="anLbZoom"><img class="main" id="anLbImg" src="${escHtml(p.largeUrl || p.thumbUrl || "")}" alt="" draggable="false"></div>
         <button class="btn an-lb-close" id="anLbClose">✕ 關閉</button>
-        <div class="an-lb-meta">
-          <h3>${escHtml(p.anonName)} <span style="color:#9fd8cf;font-size:.85rem;">#${escHtml(p.code || "")}</span></h3>
-          ${p.caption ? `<p>${escHtml(p.caption)}</p>` : ""}
-          <p style="color:#ddd;">❤️ ${p.likeCount}・24 小時後自動清除</p>
-          <p class="an-zoom-hint">雙指自由縮放・雙擊放大／還原・放大後拖曳移動</p>
-        </div>`;
+        `;
       root.appendChild(lb);
       setupZoom(lb.querySelector("#anLbZoom"), lb.querySelector("#anLbImg"));
       window.document.body.style.overflow = "hidden"; // lightbox 開啟時鎖住背景捲動
@@ -415,34 +498,20 @@ window.PAGES["anon"] = {
       });
     }
 
-    /* 沒輸入文字時，依本活動匿名名主題隨機產生一段當標題（說明文字與浮水印共用同一句）。 */
-    const ANON_RANDOM_CAPTIONS = {
-      animal: ["今天的我像隻好奇的小動物", "悄悄探頭，看看大家在做什麼", "尾巴搖一搖，心情就好了", "躲在角落觀察中", "毛茸茸的快樂來了"],
-      fruit: ["甜甜的一天，來顆水果吧", "酸酸甜甜就是今天", "清爽一下，心情大好", "多汁的回憶，慢慢品嚐", "今天也要像水果一樣新鮮"],
-      weather: ["今天的天空有點故事", "微風吹過，留下這一刻", "抬頭看看，雲在散步", "陽光正好，心情正好", "晚霞把今天染成溫柔的顏色"],
-      plant: ["慢慢長大，也是一種浪漫", "今天也要向著陽光", "葉子輕輕搖，心也靜下來", "花開的時候，記得微笑", "綠意盎然的一天"],
-      food: ["看到好吃的就忍不住分享", "今天的快樂是吃出來的", "香氣四溢，幸福滿滿", "這一口，值得被記住", "肚子餓的時候什麼都好吃"],
-      space: ["星星不說話，但我有話想說", "今晚的月亮特別圓", "把心事寄給銀河", "我們都是宇宙裡的小星球", "流星劃過，許個願吧"],
-      japan: ["櫻花落下的速度，剛剛好", "來杯抹茶，慢慢過今天", "溫泉的熱氣，療癒人心", "花火綻放的那一瞬間", "招財貓說今天會有好運"],
-      america: ["公路旅行，心在路上", "自由的風，吹向遠方", "今天也要勇敢出發", "大峽谷的風景，一生難忘", "陽光、海灘、好心情"],
-      cultivation: ["道友請留步，此地靈氣充沛", "今日修煉，略有小成", "劍光一閃，心境清明", "閉關多日，今日出關", "天道酬勤，慢慢來"],
-      anime: ["今天也要守護大家的笑容", "冒險即將開始，準備好了嗎", "魔法少女的日常碎片", "夥伴們，出發吧", "這一幕，像動畫一樣美好"],
-    };
-    // 亂數用 crypto（LIFF webview 的 Math.random 曾連續抽到同一角），
-    // 並避開上一次的結果，保證每次上傳角落與隨機句都換新。
+    /* 沒輸入文字時向後端領隨機標題：同活動同一天所有人不重覆
+       （後端句池分配並預留，浮水印與說明文字共用同一句）。 */
+    async function allocateRandomCaption() {
+      const r = await cfApi(`/api/activities/${encodeURIComponent(activityId)}/anon/random-caption`,
+        { method: "POST", auth: true, body: {} });
+      if (!r || !r.caption) throw new Error("隨機標題產生失敗，請自己輸入標題");
+      return r.caption;
+    }
+    // 亂數用 crypto（LIFF webview 的 Math.random 曾連續抽到同一角）
     function randInt(n) {
       if (window.crypto && crypto.getRandomValues) {
         const a = new Uint32Array(1); crypto.getRandomValues(a); return a[0] % n;
       }
       return Math.floor(Math.random() * n);
-    }
-    function randomCaption() {
-      const list = ANON_RANDOM_CAPTIONS[(data && data.theme) || "animal"] || ANON_RANDOM_CAPTIONS.animal;
-      let last = ""; try { last = localStorage.getItem("anonLastCaption") || ""; } catch (e) {}
-      const pool = list.length > 1 ? list.filter((s) => s !== last) : list;
-      const picked = pool[randInt(pool.length)];
-      try { localStorage.setItem("anonLastCaption", picked); } catch (e) {}
-      return picked;
     }
     function nextWatermarkCorners() {
       const pool = [0, 1, 2, 3];
@@ -529,8 +598,8 @@ window.PAGES["anon"] = {
           <h3 style="margin:0 0 8px;">上傳匿名照片</h3>
           <img class="an-up-preview" src="${previewUrl}" alt="">
           <p style="margin:8px 0 4px;">說明文字（不遮罩，會送 AI 審核，最多 100 字）</p>
-          <textarea class="an-in" id="anCaption" maxlength="100" rows="2" placeholder="想說什麼…（留空會依主題隨機產生一段）"></textarea>
-          <p style="font-size:.85rem;margin:6px 0;">照片全遮罩、24 小時後自動清除，並會印上「#編號 標題 by 你的匿名名 日期 時間」浮水印；沒輸入文字會依主題隨機產生標題。請勿散布色情、暴力、政治、詐騙等不當內容，照片與文字都會送 AI 審核。</p>
+          <textarea class="an-in" id="anCaption" maxlength="100" rows="2" placeholder="想說什麼…（留空由系統隨機產生，今日不重覆）"></textarea>
+          <p style="font-size:.85rem;margin:6px 0;">照片全遮罩、24 小時後自動清除，並會印上「#編號 標題 by 你的匿名名 日期 時間」浮水印；沒輸入文字會由系統隨機產生標題（同活動今日不重覆）。請勿散布色情、暴力、政治、詐騙等不當內容，照片與文字都會送 AI 審核。</p>
           <label style="display:flex;gap:8px;align-items:flex-start;">
             <input type="checkbox" id="anDecl" style="width:20px;height:20px;">
             <span>我已閱讀並同意以上宣告</span></label>
@@ -549,7 +618,7 @@ window.PAGES["anon"] = {
             // 說明文字與浮水印標題用同一句。
             let caption = modal.querySelector("#anCaption").value.trim();
             if (!caption) {
-              caption = randomCaption();
+              caption = await allocateRandomCaption();
               modal.querySelector("#anCaption").value = caption;
             }
             // 浮水印含標題，標題確定後才壓：縮圖不用預覽那張，重新壓並印字；
