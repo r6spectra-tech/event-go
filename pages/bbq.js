@@ -109,11 +109,12 @@ window.PAGES["bbq"] = {
         : `<button type="button" class="bbq-join" data-join="${t.id}" ${full || closed ? "disabled" : ""}>${full ? "已滿" : closed ? "停止招募" : `加入・剩${t.remaining}`}</button>`;
       return `<div class="bbq-card${t.isMine ? " mine" : ""}${full || closed ? " full" : ""}" data-team="${t.id}">
         <div class="bbq-row"><div><div class="bbq-tname">${t.seq ? `第 ${t.seq} 組・` : ""}${escHtml(t.name)}</div>
-        <div class="bbq-cap">隊長 ${escHtml(t.captainName)}${t.isCaptain ? "（你）" : ""}${t.isProxyCreated ? "・管理者代建" : ""}${t.tags.length ? "・" + t.tags.map(escHtml).join("・") : ""}${t.note ? "・" + escHtml(t.note) : ""}</div></div>${badge}</div>
+        <div class="bbq-cap">隊長 ${escHtml(t.captainName)}${t.isCaptain ? "（你）" : ""}${t.isProxyCreated ? "・管理者代建" : ""}${isBbq() && t.tags.length ? "・" + t.tags.map(escHtml).join("・") : ""}${t.note ? "・" + escHtml(t.note) : ""}</div></div>${badge}</div>
         <div class="bbq-bar"><i style="width:${Math.min(100, t.total / t.capacity * 100)}%"></i></div>
         <div class="bbq-row"><div class="bbq-avatars">${avatars}</div>${joinBtn}</div></div>`;
     }
     const gname = () => (data && data.groupName) || "烤肉";
+    const isBbq = () => gname() === "烤肉";
     function renderSetup() {
       el().innerHTML = header("👥 分組設定", "設定名稱後才開放分組組隊，例如填「烤肉」就開放「烤肉分組」")
         + `<div class="bbq-body">
@@ -211,7 +212,7 @@ window.PAGES["bbq"] = {
       if (exportBtn) exportBtn.addEventListener("click", async () => {
         const text = (data.teams || []).map((t) =>
           `【${t.seq ? `第 ${t.seq} 組・` : ""}${t.name}】${t.total}/${t.capacity} 隊長:${t.captainName}\n`
-          + t.members.map((m) => `- ${m.displayName}${m.qty > 1 ? ` +${m.qty - 1}${m.companionNote ? `(${m.companionNote})` : ""}` : ""}${m.isGrill ? " 🔥烤手" : ""}`).join("\n")
+          + t.members.map((m) => `- ${m.displayName}${m.qty > 1 ? ` +${m.qty - 1}${m.companionNote ? `(${m.companionNote})` : ""}` : ""}${isBbq() && m.isGrill ? " 🔥烤手" : ""}`).join("\n")
         ).join("\n\n") || "尚無隊伍";
         try { await navigator.clipboard.writeText(text); alert("名單已複製"); }
         catch { prompt("請手動複製名單：", text); }
@@ -278,16 +279,16 @@ window.PAGES["bbq"] = {
         <div class="bbq-stepper"><button type="button" id="bbqCapMinus">−</button>
           <b id="bbqCapVal">${isEdit ? team.capacity : 10} 人</b>
           <button type="button" id="bbqCapPlus">＋</button></div>
-        <p class="bbq-small">烤爐大小不同可調小${isEdit ? `；不能小於目前人數 ${team.total}` : "；建立後隊長可再改（不能小於目前人數）"}。</p>
+        <p class="bbq-small">${isBbq() ? "烤爐大小不同可調小" : "人數不同可調小"}${isEdit ? `；不能小於目前人數 ${team.total}` : "；建立後隊長可再改（不能小於目前人數）"}。</p>
         <span class="bbq-label">公開招募</span>
         <div class="bbq-toggle" id="bbqOpenToggle"><div><b>開放加入</b>
           <div class="bbq-small">群裡的人都能直接加入</div></div>
           <div class="bbq-sw${(!isEdit || team.isOpen) ? " on" : ""}" id="bbqOpenSw"><i></i></div></div>
-        <span class="bbq-label">備註標籤（可複選）</span>
+        ${isBbq() ? `<span class="bbq-label">備註標籤（可複選）</span>
         <div class="bbq-tagrow">${TAGS.map((t) =>
-          `<button type="button" class="bbq-tag${isEdit && team.tags.includes(t) ? " on" : ""}" data-tag="${t}">${t}</button>`).join("")}</div>
+          `<button type="button" class="bbq-tag${isEdit && team.tags.includes(t) ? " on" : ""}" data-tag="${t}">${t}</button>`).join("")}</div>` : ""}
         <span class="bbq-label">給隊員的話</span>
-        <input class="bbq-input" id="bbqNote" maxlength="200" placeholder="例如：集合時間、想烤什麼…" value="${escHtml(isEdit ? team.note : "")}">
+        <input class="bbq-input" id="bbqNote" maxlength="200" placeholder="例如：集合時間${isBbq() ? "、想烤什麼" : "、注意事項"}…" value="${escHtml(isEdit ? team.note : "")}">
         <p class="bbq-msg" id="bbqFormMsg"></p>
         <div class="bbq-btnrow">
           <button type="button" class="bbq-btn" id="bbqFormBack">返回</button>
@@ -348,7 +349,7 @@ window.PAGES["bbq"] = {
       const closed = !t.isOpen || t.locked || data.locked;
       el().innerHTML = `<a class="bbq-back" id="bbqBack">‹ 回隊伍列表</a>
         <div class="bbq-hd" style="margin-top:8px;"><h1>🍖 ${t.seq ? `第 ${t.seq} 組・` : ""}${escHtml(t.name)}</h1>
-          <p>隊長 ${escHtml(t.captainName)}${t.isProxyCreated ? "・管理者代建" : ""}${t.tags.length ? "・" + t.tags.map(escHtml).join("・") : ""}${t.note ? "・" + escHtml(t.note) : ""}</p>
+          <p>隊長 ${escHtml(t.captainName)}${t.isProxyCreated ? "・管理者代建" : ""}${isBbq() && t.tags.length ? "・" + t.tags.map(escHtml).join("・") : ""}${t.note ? "・" + escHtml(t.note) : ""}</p>
           <div class="bbq-stats">
             <div class="bbq-stat"><b>${t.total}/${t.capacity}</b><span>目前人數</span></div>
             <div class="bbq-stat"><b>${t.remaining}</b><span>剩餘名額</span></div>
@@ -357,8 +358,8 @@ window.PAGES["bbq"] = {
         <div class="bbq-body">
           ${t.members.map((m) => `<div class="bbq-member">
             <span class="bbq-av">${initial(m.displayName)}</span>
-            <span class="nm">${escHtml(m.displayName)}${m.isCaptain ? (String(m.userId).startsWith("bbq-placeholder-") ? " 👑 隊長（待本人加入）" : " 👑 隊長") : ""}${m.isGrill ? " 🔥 烤手" : ""}${m.qty > 1 ? ` ＋${m.qty - 1} 同行${m.companionNote ? `（${escHtml(m.companionNote)}）` : ""}` : ""}${m.isProxyAdded ? ` <span style="font-size:.72rem;color:#8a7f63;">管理者代加入</span>` : ""}</span>
-            ${(canManage || m.userId === profile.userId) && !data.locked
+            <span class="nm">${escHtml(m.displayName)}${m.isCaptain ? (String(m.userId).startsWith("bbq-placeholder-") ? " 👑 隊長（待本人加入）" : " 👑 隊長") : ""}${isBbq() && m.isGrill ? " 🔥 烤手" : ""}${m.qty > 1 ? ` ＋${m.qty - 1} 同行${m.companionNote ? `（${escHtml(m.companionNote)}）` : ""}` : ""}${m.isProxyAdded ? ` <span style="font-size:.72rem;color:#8a7f63;">管理者代加入</span>` : ""}</span>
+            ${isBbq() && (canManage || m.userId === profile.userId) && !data.locked
               ? `<button type="button" class="bbq-kick" data-grill="${escHtml(m.userId)}">${m.isGrill ? "取消烤手" : "標烤手"}</button>` : ""}
             ${canManage && !m.isCaptain && (!data.locked || data.isManager)
               ? `<button type="button" class="bbq-kick" data-transfer="${escHtml(m.userId)}" data-tname="${escHtml(m.displayName)}">設為隊長</button>` : ""}
@@ -440,7 +441,7 @@ window.PAGES["bbq"] = {
           { userId: b.dataset.grill, isGrill: !(m && m.isGrill) }));
       }));
       document.getElementById("bbqShareBtn").addEventListener("click", () =>
-        shareBbqTeam(activity || { id: activityId, title: "" }, t));
+        shareBbqTeam(activity || { id: activityId, title: "" }, t, gname()));
       const editBtn = document.getElementById("bbqEditBtn");
       if (editBtn) editBtn.addEventListener("click", () => { view = "edit"; render(); });
       const lockBtn = document.getElementById("bbqLockBtn");
@@ -542,11 +543,11 @@ window.PAGES["bbq"] = {
         <div class="bbq-toggle" id="bbqOpenToggle"><div><b>開放加入</b>
           <div class="bbq-small">群裡的人都能直接加入</div></div>
           <div class="bbq-sw on" id="bbqOpenSw"><i></i></div></div>
-        <span class="bbq-label">備註標籤（可複選）</span>
+        ${isBbq() ? `<span class="bbq-label">備註標籤（可複選）</span>
         <div class="bbq-tagrow">${TAGS.map((t) =>
-          `<button type="button" class="bbq-tag" data-tag="${t}">${t}</button>`).join("")}</div>
+          `<button type="button" class="bbq-tag" data-tag="${t}">${t}</button>`).join("")}</div>` : ""}
         <span class="bbq-label">給隊員的話</span>
-        <input class="bbq-input" id="bbqNote" maxlength="200" placeholder="例如：集合時間、想烤什麼…">
+        <input class="bbq-input" id="bbqNote" maxlength="200" placeholder="例如：集合時間${isBbq() ? "、想烤什麼" : "、注意事項"}…">
         <p class="bbq-msg" id="bbqFormMsg"></p>
         <div class="bbq-btnrow">
           <button type="button" class="bbq-btn" id="bbqFormBack">返回</button>

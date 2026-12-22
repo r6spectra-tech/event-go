@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-175";
+const ASSETS_VERSION = "20261222-176";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1401,17 +1401,18 @@ async function bbqApi(activityId, suffix, method, body) {
 // 烤肉名單匯出（v164，管理者）：資料經後端 /export 管理者驗證後，前端產生真 .xlsx
 // （OOXML zip store + inlineStr，無外部函式庫）與列印版 HTML（瀏覽器列印另存 PDF）。
 function bbqExportRows(data) {
+  const isBbq = (data.groupName || "烤肉") === "烤肉";
   const rows = [
     [`🔥 ${data.groupName || "烤肉"}分組名單｜${data.activity.title || ""}`],
     [`匯出時間：${data.exportedAt || ""}｜共 ${data.teamCount} 隊・${data.totalPeople} 人`],
     [],
-    ["組別", "隊名", "隊長", "人數/上限", "成員", "人數(含同行)", "同行者備註", "烤手", "備註標籤/給隊員的話"],
+    ["組別", "隊名", "隊長", "人數/上限", "成員", "人數(含同行)", "同行者備註", ...(isBbq ? ["烤手"] : []), "備註標籤/給隊員的話"],
   ];
   for (const team of data.teams || []) {
-    const teamNote = [...(team.tags || []), team.note || ""].filter(Boolean).join("・");
+    const teamNote = [...(isBbq ? (team.tags || []) : []), team.note || ""].filter(Boolean).join("・");
     if (!team.members.length) {
       rows.push([`第 ${team.seq} 組`, team.name, team.captainName,
-        `${team.total}/${team.capacity}`, "（無成員）", 0, "", "", teamNote]);
+        `${team.total}/${team.capacity}`, "（無成員）", 0, "", ...(isBbq ? [""] : []), teamNote]);
     }
     team.members.forEach((m, i) => {
       rows.push([
@@ -1419,7 +1420,7 @@ function bbqExportRows(data) {
         i === 0 ? team.captainName : "", i === 0 ? `${team.total}/${team.capacity}` : "",
         m.displayName + (m.isCaptain ? " 👑隊長" : "") + (m.isProxyAdded ? "（管理者代加入）" : ""),
         m.qty, m.qty > 1 ? `+${m.qty - 1}${m.companionNote ? " " + m.companionNote : ""}` : "",
-        m.isGrill ? "🔥 烤手" : "", i === 0 ? teamNote : "",
+        ...(isBbq ? [m.isGrill ? "🔥 烤手" : ""] : []), i === 0 ? teamNote : "",
       ]);
     });
   }
@@ -1479,16 +1480,17 @@ function bbqXlsxBlob(data) {
 }
 function bbqPrintHtml(data) {
   const esc = escHtml;
+  const isBbq = (data.groupName || "烤肉") === "烤肉";
   const teams = (data.teams || []).map((team) => `
     <section class="team">
       <h2>第 ${team.seq} 組・${esc(team.name)} <span>${team.total}/${team.capacity} 人・隊長 ${esc(team.captainName)}</span></h2>
-      ${[...(team.tags || []), team.note || ""].filter(Boolean).length
-        ? `<p class="note">${esc([...(team.tags || []), team.note || ""].filter(Boolean).join("・"))}</p>` : ""}
-      <table><thead><tr><th>#</th><th>成員</th><th>人數</th><th>同行者</th><th>烤手</th></tr></thead>
+      ${[...(isBbq ? (team.tags || []) : []), team.note || ""].filter(Boolean).length
+        ? `<p class="note">${esc([...(isBbq ? (team.tags || []) : []), team.note || ""].filter(Boolean).join("・"))}</p>` : ""}
+      <table><thead><tr><th>#</th><th>成員</th><th>人數</th><th>同行者</th>${isBbq ? "<th>烤手</th>" : ""}</tr></thead>
       <tbody>${team.members.map((m, i) => `<tr><td>${i + 1}</td>
         <td>${esc(m.displayName)}${m.isCaptain ? " 👑隊長" : ""}${m.isProxyAdded ? "（管理者代加入）" : ""}</td>
         <td>${m.qty}</td><td>${m.qty > 1 ? `+${m.qty - 1} ${esc(m.companionNote || "")}` : ""}</td>
-        <td>${m.isGrill ? "🔥 烤手" : ""}</td></tr>`).join("") || '<tr><td colspan="5">（無成員）</td></tr>'}
+        ${isBbq ? `<td>${m.isGrill ? "🔥 烤手" : ""}</td>` : ""}</tr>`).join("") || `<tr><td colspan="${isBbq ? 5 : 4}">（無成員）</td></tr>`}
       </tbody></table>
     </section>`).join("");
   return `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
@@ -1511,7 +1513,9 @@ function bbqExportFilename(data, ext) {
   return `分組名單-${title}-${date}.${ext}`;
 }
 // 分享招募卡到 LINE 群組/好友（Flex，點開直接進該隊詳情加入）
-async function shareBbqTeam(activity, team) {
+async function shareBbqTeam(activity, team, groupName) {
+  const gname = groupName || "烤肉";
+  const isBbq = gname === "烤肉";
   const ok = await ensureLiff();
   if (ok && reopenInLiffIfNeeded(`index.html?page=bbq&activityId=${encodeURIComponent(activity.id)}&teamId=${encodeURIComponent(team.id)}`)) return;
   if (!ok || !liff.isApiAvailable("shareTargetPicker")) {
@@ -1523,10 +1527,10 @@ async function shareBbqTeam(activity, team) {
     type: "bubble",
     body: { type: "box", layout: "vertical", spacing: "sm", contents: [
       { type: "text", text: flexText(activity && activity.title, "旅行活動", 100), size: "sm", color: "#8a8a8a", wrap: true },
-      { type: "text", text: `🔥 ${team.seq ? `第 ${team.seq} 組・` : ""}${flexText(team.name, "烤肉隊", 60)} 招募中`, weight: "bold", size: "lg", wrap: true },
+      { type: "text", text: `🔥 ${team.seq ? `第 ${team.seq} 組・` : ""}${flexText(team.name, "隊伍", 60)} 招募中`, weight: "bold", size: "lg", wrap: true },
       { type: "text", text: `${team.total}/${team.capacity}・剩 ${team.remaining} 位・隊長 ${flexText(team.captainName, "", 30)}`,
         size: "sm", color: "#b3541e", weight: "bold", margin: "md", wrap: true },
-      team.tags && team.tags.length
+      isBbq && team.tags && team.tags.length
         ? { type: "text", text: team.tags.join("・"), size: "xs", color: "#888888", wrap: true } : null,
       team.note ? { type: "text", text: flexText(team.note, "", 100), size: "sm", color: "#555555", wrap: true } : null,
     ].filter(Boolean) },
@@ -1537,7 +1541,7 @@ async function shareBbqTeam(activity, team) {
   };
   try {
     await liff.shareTargetPicker([
-      { type: "flex", altText: flexText(`【烤肉組隊】${team.name} 招募中，剩 ${team.remaining} 位`, "烤肉組隊", 400), contents: bubble },
+      { type: "flex", altText: flexText(`【${gname}分組】${team.name} 招募中，剩 ${team.remaining} 位`, `${gname}分組`, 400), contents: bubble },
     ]);
   } catch (e) { reportShareError(e); }
 }
@@ -1770,15 +1774,16 @@ function registerUrl(activityId, view, extra) {
 }
 
 // detail 匯款通知分享（v165）：與後端 /繳費 4 頁 carousel 同版面同內容
-// （總覽／匯款說明 clipboard 複製帳號／線上支付／主辦人功能，v171 第1頁移除主辦人提示卡縮高），
+// （總覽／匯款說明 clipboard 複製帳號／LINE Pay 轉帳／主辦人功能，v176 依參考圖改版：深色標題列＋頁碼膠囊），
 // 用 shareTargetPicker 分享給指定好友/群組；帳號會露給被分享者（Chuan 明確要求）。
 // 後端對應函式 repo/src/index.js paymentFlexCarousel，改版面兩邊一起改。
 function buildPaymentNoticeBubble(activity) {
   const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
   const title = String(activity.title || "旅行活動").slice(0, 100);
   const price = String(activity.price || "").trim();
-  const feeText = price ? `應付費用 NT$ ${price}` : "應付費用：尚未設定";
+  const subArea = activity.area, subDate = activity.date;
   const detail = detailUrl(activity);
+  const detailUrl2 = detail;
   const payFormUrl = registerUrl(activity.id, "payForm");
   const payAdminUrl = registerUrl(activity.id, "payAdmin");
   const payShareUrl = registerUrl(activity.id, "payShare");
@@ -1797,39 +1802,71 @@ function buildPaymentNoticeBubble(activity) {
   const organizerLineUrl = String(activity.organizerLineUrl || "").trim();
   const btn = (label, action, style, color) => ({ type: "button", style: style || "primary",
     ...(color ? { color } : {}), height: "sm", action });
-  const bubble = (contents, buttons) => ({ type: "bubble", size: "mega",
-    body: { type: "box", layout: "vertical", spacing: "sm", contents },
-    footer: { type: "box", layout: "vertical", spacing: "sm", contents: buttons } });
-  const wayBox = (head, sub) => ({ type: "box", layout: "vertical", margin: "md",
-    backgroundColor: "#F6F8FB", cornerRadius: "12px", paddingAll: "12px", contents: [
+  const pill = (text, bg) => ({ type: "box", layout: "vertical", backgroundColor: bg || "#2E3D5C",
+    cornerRadius: "999px", paddingStart: "10px", paddingEnd: "10px", paddingTop: "3px", paddingBottom: "3px",
+    contents: [txt(text, { size: "xs", color: "#FFFFFF", align: "center" })] });
+  const bubble = (headTitle, pageLabel, contents, buttons) => ({ type: "bubble", size: "mega",
+    header: { type: "box", layout: "horizontal", backgroundColor: "#17233D",
+      paddingAll: "14px", alignItems: "center", contents: [
+        txt(headTitle, { weight: "bold", size: "md", color: "#FFFFFF", flex: 1 }),
+        pill(pageLabel),
+      ] },
+    body: { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents },
+    ...(buttons && buttons.length ? { footer: { type: "box", layout: "vertical", spacing: "sm",
+      paddingAll: "16px", paddingTop: "0px", contents: buttons } } : {}),
+    styles: { header: { backgroundColor: "#17233D" },
+      body: { backgroundColor: "#FFFFFF" }, footer: { backgroundColor: "#FFFFFF" } } });
+  const greyBox = (contents) => ({ type: "box", layout: "vertical", spacing: "sm", margin: "md",
+    backgroundColor: "#F1F4F8", cornerRadius: "12px", paddingAll: "12px", contents });
+  const grouped = digits.replace(/(\d{4})(?=\d)/g, "$1 ");
+  // 第1頁 總覽
+  const sub = [subArea, subDate].filter(Boolean).join("｜");
+  const feeBox = { type: "box", layout: "horizontal", margin: "md", alignItems: "center",
+    backgroundColor: "#FFF3D6", borderColor: "#F2C94C", borderWidth: "1px",
+    cornerRadius: "12px", paddingAll: "12px", contents: [
+      { type: "box", layout: "vertical", flex: 1, contents: [
+        txt("應付費用", { size: "xs", color: "#8A5A00" }),
+        txt(price ? `NT$ ${price}` : "尚未設定",
+          { size: "xl", weight: "bold", color: "#8A5A00", margin: "xs" }),
+      ] },
+      price ? pill("未付款", "#F5A623") : null,
+    ].filter(Boolean) };
+  const wayCard = (head, subText) => ({ type: "box", layout: "vertical", flex: 1,
+    backgroundColor: "#F6F8FB", cornerRadius: "10px", paddingAll: "10px", contents: [
       txt(head, { size: "sm", weight: "bold", color: "#17233D" }),
-      txt(sub, { size: "xs", color: "#8a8a8a", margin: "xs" }),
+      txt(subText, { size: "xs", color: "#8a8a8a", margin: "xs" }),
     ] });
-  const sub = [activity.area, activity.date].filter(Boolean).join("｜");
-  const page1 = bubble([
-    txt("💰 繳費資訊", { weight: "bold", size: "lg", color: "#17233D" }),
+  const page1 = bubble("💰 繳費資訊", "1/4", [
     txt(title, { size: "md", weight: "bold" }),
-    sub ? txt(String(sub).slice(0, 100), { size: "sm", color: "#8a8a8a" }) : null,
-    txt(feeText, { size: "md", weight: "bold", color: "#17233D", margin: "md" }),
-    wayBox("🏦 匯款", "第 2 頁：帳號、複製、登記後 5 碼 →"),
-    wayBox("📱 線上支付", "第 3 頁：LINE Pay 轉帳給主辦人 →"),
-    txt("往右滑選擇繳費方式；第 4 頁為主辦人功能。", { size: "xs", color: "#8a8a8a", margin: "md" }),
-  ].filter(Boolean), [
-    btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"),
-    btn("✏️ 登記匯款後 5 碼", { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"),
-  ]);
+    sub ? txt(String(sub).slice(0, 100), { size: "xs", color: "#8a8a8a" }) : null,
+    feeBox,
+    txt("付款方式", { size: "sm", weight: "bold", color: "#17233D", margin: "md" }),
+    { type: "box", layout: "horizontal", spacing: "sm", margin: "sm", contents: [
+      wayCard("🏦 銀行匯款", "第 2 頁：複製帳號 →"),
+      wayCard("📱 線上支付", "第 3 頁：LINE Pay →"),
+    ] },
+    txt("往右滑選擇繳費方式；第 4 頁為主辦人專用", { size: "xs", color: "#8a8a8a", margin: "md" }),
+  ].filter(Boolean), []);
+  // 第2頁 匯款說明
   const bankLines = [];
   if (bankCode || bankName || bankAccount || bankHolder) {
     const bankTitle = [bankCode, bankName].filter(Boolean).join(" ");
-    if (bankTitle) bankLines.push(txt(bankTitle.slice(0, 60), { size: "sm", margin: "md" }));
-    if (bankAccount) bankLines.push(txt(bankAccount.slice(0, 40),
+    if (bankTitle) bankLines.push(txt(bankTitle.slice(0, 60), { size: "sm", color: "#555555" }));
+    if (digits) bankLines.push(txt(grouped.slice(0, 50),
+      { size: "lg", weight: "bold", color: "#111111", margin: "sm" }));
+    else if (bankAccount) bankLines.push(txt(bankAccount.slice(0, 40),
       { size: "lg", weight: "bold", color: "#111111", margin: "sm" }));
     if (bankHolder) bankLines.push(txt(`戶名：${bankHolder.slice(0, 40)}`, { size: "sm", margin: "sm" }));
   } else if (bankInfo) {
-    bankLines.push(txt(bankInfo.slice(0, 500), { size: "sm", margin: "md" }));
+    bankLines.push(txt(bankInfo.slice(0, 500), { size: "sm" }));
   } else {
     bankLines.push(txt("尚未設定匯款帳號，請管理者到活動編輯填寫「匯款銀行代號／名稱／帳號／戶名」。",
-      { size: "sm", color: "#8a8a8a", margin: "md" }));
+      { size: "sm", color: "#8a8a8a" }));
+  }
+  bankLines.push(txt("匯款後請登記帳號後 5 碼對帳", { size: "xs", color: "#8a8a8a", margin: "md" }));
+  if (!digits && (bankInfo || bankAccount)) {
+    bankLines.push(txt("複製帳號：點「登記匯款後 5 碼」進支付說明頁複製，或長按上方文字複製。",
+      { size: "xs", color: "#8a8a8a", margin: "sm" }));
   }
   const page2Buttons = [];
   if (digits) {
@@ -1838,47 +1875,40 @@ function buildPaymentNoticeBubble(activity) {
   }
   page2Buttons.push(btn("✏️ 登記匯款後 5 碼",
     { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"));
-  if (!digits) page2Buttons.push(btn("查看活動詳情",
-    { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"));
-  const page2 = bubble([
-    txt("🏦 匯款說明", { weight: "bold", size: "lg", color: "#17233D" }),
-    txt(title, { size: "sm", color: "#333333" }),
-    txt(feeText, { size: "xs", color: "#8a8a8a" }),
-    { type: "separator", margin: "md" },
-    ...bankLines,
-    txt("匯款後請登記帳號後 5 碼，方便對帳。", { size: "xs", color: "#8a8a8a", margin: "md" }),
-    !digits && (bankInfo || bankAccount)
-      ? txt("複製帳號：點「登記匯款後 5 碼」進支付說明頁複製，或長按上方文字複製。",
-          { size: "xs", color: "#8a8a8a", margin: "sm" }) : null,
-  ].filter(Boolean), page2Buttons);
-  const page3 = bubble([
-    txt("📱 線上支付", { weight: "bold", size: "lg", color: "#17233D" }),
-    txt(title, { size: "sm", color: "#333333" }),
-    txt(feeText, { size: "xs", color: "#8a8a8a" }),
-    { type: "separator", margin: "md" },
-    txt("LINE Pay 轉帳給主辦人", { size: "md", weight: "bold", color: "#17233D", margin: "md" }),
-    organizerLineUrl
-      ? txt("點下方按鈕前往主辦人 LINE，使用 LINE Pay 轉帳支付。", { size: "sm", margin: "sm" })
-      : txt("尚未設定主辦人 LINE 連結，請管理者到活動編輯填寫「主辦人 LINE 加好友連結」。",
-          { size: "sm", color: "#8a8a8a", margin: "sm" }),
-    txt("要先加主辦人 LINE 好友，才能進行轉帳。", { size: "xs", color: "#8a8a8a", margin: "md" }),
+  if (!digits) page2Buttons.push(btn("ℹ️ 查看活動詳情",
+    { type: "uri", label: "ℹ️ 查看活動詳情", uri: detailUrl2 }, "secondary"));
+  const page2 = bubble("🏦 匯款說明", "2/4", [
+    txt(title, { size: "sm", weight: "bold", color: "#333333" }),
+    greyBox(bankLines),
+  ], page2Buttons);
+  // 第3頁 LINE Pay 轉帳
+  const page3 = bubble("📱 LINE Pay 轉帳", "3/4", [
+    txt(title, { size: "sm", weight: "bold", color: "#333333" }),
+    greyBox(organizerLineUrl ? [
+      txt("1. 點擊按鈕前往主辦人 LINE", { size: "sm" }),
+      txt("2. 使用 LINE Pay 轉帳支付", { size: "sm" }),
+      txt("※ 需先加主辦人為好友才能轉帳", { size: "xs", color: "#8a8a8a", margin: "sm" }),
+    ] : [
+      txt("尚未設定主辦人 LINE 連結，請管理者到活動編輯填寫「主辦人 LINE 加好友連結」。",
+        { size: "sm", color: "#8a8a8a" }),
+      txt("※ 需先加主辦人為好友才能轉帳", { size: "xs", color: "#8a8a8a", margin: "sm" }),
+    ]),
   ], organizerLineUrl ? [
-    btn("主辦人 LINE（LINE Pay）",
-      { type: "uri", label: "主辦人 LINE（LINE Pay）", uri: organizerLineUrl }, "primary", "#06C755"),
-    btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"),
+    btn("💬 主辦人 LINE（LINE Pay 轉帳）",
+      { type: "uri", label: "💬 主辦人 LINE（LINE Pay 轉帳）", uri: organizerLineUrl }, "primary", "#06C755"),
+    btn("ℹ️ 查看活動詳情", { type: "uri", label: "ℹ️ 查看活動詳情", uri: detailUrl2 }, "secondary"),
   ] : [
-    btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"),
+    btn("ℹ️ 查看活動詳情", { type: "uri", label: "ℹ️ 查看活動詳情", uri: detailUrl2 }, "secondary"),
     btn("✏️ 登記匯款後 5 碼", { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"),
   ]);
-  const page4 = bubble([
-    txt("👤 主辦人功能", { weight: "bold", size: "lg", color: "#17233D" }),
-    txt(title, { size: "sm", color: "#333333" }),
-    txt(feeText, { size: "xs", color: "#8a8a8a" }),
-    wayBox("🧾 查看繳費名單", "管理者查看已登記繳費名單與後 5 碼"),
-    wayBox("📣 再分享匯款通知", "分享這份繳費卡給指定好友／群組"),
+  // 第4頁 主辦人功能：查看繳費名單（payAdmin，管理者限定）＋再分享匯款通知（payShare）
+  const page4 = bubble("👤 主辦人功能", "管理員專區 4/4", [
+    txt(title, { size: "sm", weight: "bold", color: "#333333" }),
+    greyBox([txt("※ 此頁僅供主辦人／管理員對帳及分享使用，團員請勿操作",
+      { size: "sm", color: "#555555" })]),
   ], [
-    btn("🧾 查看繳費名單", { type: "uri", label: "🧾 查看繳費名單", uri: payAdminUrl }, "primary", "#17233D"),
-    btn("📣 再分享匯款通知", { type: "uri", label: "📣 再分享匯款通知", uri: payShareUrl }, "secondary"),
+    btn("🧾 查看繳費名單（含後 5 碼）", { type: "uri", label: "🧾 查看繳費名單（含後 5 碼）", uri: payAdminUrl }, "primary", "#17233D"),
+    btn("📣 再分享匯款通知（轉發群組）", { type: "uri", label: "📣 再分享匯款通知（轉發群組）", uri: payShareUrl }, "secondary"),
   ]);
   return { type: "carousel", contents: [page1, page2, page3, page4] };
 }
