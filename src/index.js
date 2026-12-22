@@ -1617,16 +1617,21 @@ function commandListBubble(env) {
         action: { type: "uri", label: "查看我的活動", uri: liffUrl(env, "page=me") } },
     ] } };
 }
-function unboundGroupFlexBubble(env, cmdLabel) {
+// 未綁定卡記住原指令（如 /行程2）帶進 LIFF 綁定頁；綁定完成提示回群組再打一次
+// （不推播：群組推播按成員數計費）。cmdText 含斜線。
+function unboundGroupFlexBubble(env, cmdText) {
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+  const cmd = s(cmdText).trim();
+  const uri = `https://liff.line.me/${liffId}/admin/group-log.html` +
+    (cmd ? `?cmd=${encodeURIComponent(cmd)}` : "");
   return entryFlexBubble(env, { title: "⚠️ 此群組尚未綁定", hero: false,
-    desc: `「/${cmdLabel}」指令無法使用。\n請管理員點「綁定群組」按鈕，將此群組綁定到活動後再試。`,
-    buttons: [{ label: "綁定群組", uri: `https://liff.line.me/${liffId}/admin/group-log.html` }] });
+    desc: `「${cmd}」指令無法使用。\n請管理員點「綁定群組」按鈕，將此群組綁定到活動後，回群組再打一次「${cmd}」。`,
+    buttons: [{ label: "綁定群組", uri }] });
 }
-async function replyUnboundGroup(env, replyToken, cmdLabel) {
+async function replyUnboundGroup(env, replyToken, cmdText) {
   await replyFlexOrText(env, replyToken, "此群組尚未綁定",
-    unboundGroupFlexBubble(env, cmdLabel),
-    `⚠️ 此群組尚未綁定，「/${cmdLabel}」指令無法使用。請管理員點「綁定群組」按鈕，將此群組綁定到活動後再試。`);
+    unboundGroupFlexBubble(env, cmdText),
+    `⚠️ 此群組尚未綁定，「${cmdText}」指令無法使用。請管理員點「綁定群組」按鈕，將此群組綁定到活動後，回群組再打一次「${cmdText}」。`);
 }
 async function latestCheckinRound(env, activityId) {
   try {
@@ -2149,7 +2154,7 @@ async function handleLineWebhook(request, env, ctx) {
         try {
           boundAct = await effectiveBoundActivity(env, ev);
           if (!boundAct) {
-            await replyUnboundGroup(env, ev.replyToken, "行程");
+            await replyUnboundGroup(env, ev.replyToken, cmd);
           } else {
             const totalDays = activityDayCount(boundAct);
             const day = dayCmd[1] ? Number(dayCmd[1]) : currentDayNumber(boundAct);
@@ -2178,7 +2183,7 @@ async function handleLineWebhook(request, env, ctx) {
         try {
           boundAct = await effectiveBoundActivity(env, ev);
           if (!boundAct) {
-            await replyUnboundGroup(env, ev.replyToken, "分組");
+            await replyUnboundGroup(env, ev.replyToken, cmd);
           } else {
             const data = await bbqCommandData(env, boundAct);
             if (!data.groupEnabled) {
@@ -2217,7 +2222,7 @@ async function handleLineWebhook(request, env, ctx) {
         try {
           boundAct = await effectiveBoundActivity(env, ev);
           if (!boundAct) {
-            await replyUnboundGroup(env, ev.replyToken, "繳費");
+            await replyUnboundGroup(env, ev.replyToken, "/繳費");
           } else {
             await ensureActivityBankColumns(env).catch(() => {});
             const act = (await getActivityRow(env, boundAct.id)) || boundAct;
@@ -2239,7 +2244,7 @@ async function handleLineWebhook(request, env, ctx) {
             commandListText());
         } else if (["調查","點歌"].includes(cmdName) && !boundAct) {
           // 限定綁定活動使用：未綁定（含一對一）不列活動輪播，回未綁定 Flex
-          await replyUnboundGroup(env, ev.replyToken, cmdName);
+          await replyUnboundGroup(env, ev.replyToken, "/" + cmdName);
         } else if (cmdName === "我的活動") {
           await replyFlexOrText(env, ev.replyToken, "我的活動",
             entryFlexBubble(env, { title: "👤 我的活動", hero: false,
