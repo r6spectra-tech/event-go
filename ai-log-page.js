@@ -47,6 +47,15 @@ function statsTable(rows, withDate) {
       <td style="padding:6px 4px;font-weight:800;">${r.success + r.quota + r.error}</td></tr>`).join("")}
   </table></div>`;
 }
+function quotaBar(label, used, limit) {
+  const pct = limit ? Math.min(100, Math.round(used / limit * 100)) : 0;
+  const full = used >= limit;
+  return `<div style="margin:10px 0;">
+    <div style="display:flex;justify-content:space-between;font-size:.9rem;">
+      <span>${label}</span><strong style="${full ? "color:#D8572A;" : ""}">${used} / ${limit}${full ? "（已達上限）" : ""}</strong></div>
+    <div style="height:10px;border-radius:5px;background:rgba(23,35,61,.12);margin-top:4px;overflow:hidden;">
+      <div style="height:100%;width:${pct}%;border-radius:5px;background:${full ? "#D8572A" : "#2F7A72"};"></div></div></div>`;
+}
 function renderAiLog(data) {
   const app = document.getElementById("app");
   const featureOptions = ["", ...Object.keys(AI_FEATURE_LABEL)].map((f) =>
@@ -66,6 +75,10 @@ function renderAiLog(data) {
         查歌手用主 key（GEMINI_API_KEY）；照片/匿名審核與名單 OCR 用照片 key（GEMINI_API_KEY_PHOTO）：
         ${data.photoKeySet ? "<strong>已設定，額度分開計算</strong>" : "<strong style='color:#D8572A;'>尚未設定，目前退回主 key 共用額度</strong>"}。</p>
     </div>
+    ${data.quota ? `<div class="panel"><p class="panel-title">今日額度用量（太平洋日，台北 16:00 重置）</p>
+      ${quotaBar("🖼️ 照片審查（照片＋匿名）", data.quota.reviewUsed, data.quota.reviewLimit)}
+      ${quotaBar("📷 名單 OCR", data.quota.ocrUsed, data.quota.ocrLimit)}
+      <p style="font-size:.85rem;color:#666;margin:6px 0 0;">緩衝 ${data.quota.buffer} 次保留不用滿（合計 ${data.quota.reviewLimit + data.quota.ocrLimit + data.quota.buffer} / 約 ${data.quota.total} 次）；達上限後審查改人工、OCR 改手動貼上。</p></div>` : ""}
     <div class="panel"><p class="panel-title">今日（${escHtml(data.today)}）各功能次數</p>
       ${statsTable(data.todayStats || [], false)}</div>
     <div class="panel"><p class="panel-title">近 7 日統計</p>

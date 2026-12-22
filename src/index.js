@@ -3955,14 +3955,45 @@ function geminiPhotoKey(env) {
     ? { key: env.GEMINI_API_KEY_PHOTO, label: "photo" }
     : { key: env.GEMINI_API_KEY, label: "main" };
 }
+// 每日額度分配（Chuan 2026-12-22 定案）：3.1 Flash-Lite 免費約500次/日，
+// 照片審查（照片+匿名合計）400、名單OCR 50、緩衝50 不用滿。上限集中在此改。
+const AI_DAILY_LIMITS = { review: 400, rosterOcr: 50, buffer: 50, total: 500 };
+const AI_REVIEW_FEATURES = ["photo_review", "anon_review"];
+// Gemini 免費額度以太平洋午夜重置（台北冬令16:00、夏令15:00）。
+function pacificDayStartIso(now = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles",
+    year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(now);
+  const get = (t) => Number(parts.find((p) => p.type === t).value);
+  let guess = Date.UTC(get("year"), get("month") - 1, get("day"), 8); // 先以 PST(UTC-8) 估
+  for (let i = 0; i < 2; i++) {
+    const la = new Date(new Date(guess).toLocaleString("en-US", { timeZone: "America/Los_Angeles" }));
+    guess += Date.UTC(get("year"), get("month") - 1, get("day")) -
+      Date.UTC(la.getFullYear(), la.getMonth(), la.getDate(), la.getHours(), la.getMinutes(), la.getSeconds());
+  }
+  return new Date(guess).toISOString();
+}
+async function ensureAiLogTable(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ai_request_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, feature TEXT NOT NULL,
+    model TEXT DEFAULT '', status TEXT NOT NULL, http_status INTEGER,
+    duration_ms INTEGER, input_images INTEGER DEFAULT 0, input_chars INTEGER DEFAULT 0,
+    error TEXT DEFAULT '', key_label TEXT DEFAULT 'main')`).run();
+  try { await env.DB.prepare("ALTER TABLE ai_request_log ADD COLUMN key_label TEXT DEFAULT 'main'").run(); } catch {}
+}
+// 今日（太平洋日）指定功能已打 API 次數；計數失敗回 0 不誤擋（fail open）。
+async function aiQuotaUsed(env, features) {
+  try {
+    await ensureAiLogTable(env);
+    const marks = features.map(() => "?").join(",");
+    const row = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM ai_request_log WHERE created_at>=? AND feature IN (${marks})`)
+      .bind(pacificDayStartIso(), ...features).first();
+    return Number(row && row.n) || 0;
+  } catch (e) { console.log("ai quota count failed", String(e && e.message || e)); return 0; }
+}
 async function logAiRequest(env, feature, model, status, httpStatus, startedAt, parts, error, keyLabel = "main") {
   try {
-    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ai_request_log (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, feature TEXT NOT NULL,
-      model TEXT DEFAULT '', status TEXT NOT NULL, http_status INTEGER,
-      duration_ms INTEGER, input_images INTEGER DEFAULT 0, input_chars INTEGER DEFAULT 0,
-      error TEXT DEFAULT '', key_label TEXT DEFAULT 'main')`).run();
-    try { await env.DB.prepare("ALTER TABLE ai_request_log ADD COLUMN key_label TEXT DEFAULT 'main'").run(); } catch {}
+    await ensureAiLogTable(env);
     const arr = Array.isArray(parts) ? parts : [];
     await env.DB.prepare(`INSERT INTO ai_request_log
       (created_at,feature,model,status,http_status,duration_ms,input_images,input_chars,error,key_label)
@@ -3976,6 +4007,9 @@ async function logAiRequest(env, feature, model, status, httpStatus, startedAt, 
 async function geminiReview(env,parts,feature="photo_review"){
   const apiKey=geminiPhotoKey(env);
   if(!apiKey.key) return {status:"skipped",flagged:false};
+  // 每日審查額度上限：達400不打API，fail open 走人工（呼叫端 TG 註明未AI審查）
+  if(await aiQuotaUsed(env,AI_REVIEW_FEATURES)>=AI_DAILY_LIMITS.review)
+    return {status:"quota",flagged:false,quotaExceeded:true};
   const model=env.GEMINI_MODEL||"gemini-3.1-flash-lite"; // 3.1/3.5 Flash-Lite 免費約500/日；2.5-flash-lite 新制僅約20/日，勿用
   const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),15000);
   const startedAt=Date.now();
@@ -4069,6 +4103,9 @@ async function geminiSongLookup(env,no){
 async function geminiJson(env, parts, maxOutputTokens = 4000, feature = "roster_ocr") {
   const apiKey = geminiPhotoKey(env);
   if (!apiKey.key) throw new ApiError(503, "AI 辨識尚未啟用（未設定 GEMINI_API_KEY），請用複製描述詞給外部 Gemini 或手動貼上匯入");
+  // 每日名單OCR額度上限：達50不打API，明確提示改手動
+  if (await aiQuotaUsed(env, ["roster_ocr"]) >= AI_DAILY_LIMITS.rosterOcr)
+    throw new ApiError(429, `今日名單 OCR 額度 ${AI_DAILY_LIMITS.rosterOcr} 次已用完（台北16:00重置），請改用手動貼上匯入，或複製描述詞給外部 Gemini 辨識後貼回`);
   const models = [...new Set([env.GEMINI_MODEL, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"].filter(Boolean))]; // Lite 新模型免費約500/日；不用 Flash(20/日) 也不用 2.5-flash-lite(20/日)
   let lastStatus = 0, sawQuota = false;
   for (const model of models) {
@@ -4357,6 +4394,7 @@ async function handlePhotoUpload(request,env,ctx,activityId){
     .bind(hash,"ai_flagged",nowIso()).run().catch(()=>{});
   await recordPhotoUsage(ctx,env,thumbBytes.byteLength+largeBytes.byteLength);
   if(ai.flagged)notifyTelegram(ctx,env,`📷 照片 AI 標記：活動 ${s(act.title)}，上傳者 ${user.displayName||user.userId}，已強制遮罩，管理者可至 photos 頁下架或不處理。`);
+  else if(ai.status==="quota")notifyTelegram(ctx,env,`📷 照片未 AI 審查：活動 ${s(act.title)}，上傳者 ${user.displayName||user.userId}。今日審查額度已達 ${AI_DAILY_LIMITS.review} 次，未 AI 審查，請人工留意。`);
   const row=await getPhotoRow(env,id);
   return json({ok:true,photo:await photoToObj(env,row),aiFlagged:ai.flagged});
 }
@@ -4616,7 +4654,7 @@ async function handleAnonUpload(request,env,ctx,activityId){
   await recordPhotoUsage(ctx,env,thumbBytes.byteLength+largeBytes.byteLength);
   notifyTelegram(ctx,env,flagged
     ? `🕶️ 匿名牆 AI 標記：活動「${s(act.title)}」，編號 #${code}，匿名名 ${anonName}，標題「${caption||"（無標題）"}」，貼文已先不上牆。請至匿名照片牆管理區下架或放行。`
-    : `🕶️ 有人發匿名照片：活動「${s(act.title)}」，編號 #${code}，匿名名 ${anonName}，標題「${caption||"（無標題）"}」${ai.status==="error"?"（AI 審查未完成，請人工留意）":""}。`);
+    : `🕶️ 有人發匿名照片：活動「${s(act.title)}」，編號 #${code}，匿名名 ${anonName}，標題「${caption||"（無標題）"}」${ai.status==="quota"?`（今日審查額度已達 ${AI_DAILY_LIMITS.review} 次，未 AI 審查，請人工留意）`:ai.status==="error"?"（AI 審查未完成，請人工留意）":""}。`);
   return json({ok:true,id,code,anonName,flagged,
     message:flagged?"內容經 AI 標記，暫不上牆，管理者確認後才會顯示":"已上傳，24 小時後自動清除"});
 }
@@ -6253,6 +6291,8 @@ export default {
           const settings = await anonSettings(env, row.activity_id);
           const anonName = await ensureAnonName(env, row.activity_id, user.userId, settings.theme);
           const ai = await aiReviewText(env, text);
+          if (ai.status === "quota")
+            notifyTelegram(ctx, env, `🕶️ 匿名牆留言未 AI 審查：編號 #${anonPostCode(row.id)}，匿名名 ${anonName}。今日審查額度已達 ${AI_DAILY_LIMITS.review} 次，未 AI 審查，請人工留意。`);
           if (ai.flagged) {
             notifyTelegram(ctx, env, `🕶️ 匿名牆留言 AI 標記：編號 #${anonPostCode(row.id)}，匿名名 ${anonName}，留言未顯示，請管理者留意。`);
             throw new ApiError(409, "留言經 AI 標記可能不符合規定，未送出");
@@ -6542,8 +6582,14 @@ export default {
           env.DB.prepare(`SELECT * FROM ai_request_log${whereSql} ORDER BY id DESC LIMIT 200`)
             .bind(...binds).all(),
         ]);
+        const [reviewUsed, ocrUsed] = await Promise.all([
+          aiQuotaUsed(env, AI_REVIEW_FEATURES), aiQuotaUsed(env, ["roster_ocr"])]);
         return json({
           today, photoKeySet: Boolean(env.GEMINI_API_KEY_PHOTO),
+          quota: { reviewUsed, reviewLimit: AI_DAILY_LIMITS.review,
+            ocrUsed, ocrLimit: AI_DAILY_LIMITS.rosterOcr,
+            buffer: AI_DAILY_LIMITS.buffer, total: AI_DAILY_LIMITS.total,
+            dayStart: pacificDayStartIso() },
           todayStats: todayRows.results.map((r) => ({ feature: r.feature, status: r.status, count: Number(r.n) })),
           weekStats: weekRows.results.map((r) => ({ date: r.d, feature: r.feature, status: r.status, count: Number(r.n) })),
           records: recent.results.map((r) => ({

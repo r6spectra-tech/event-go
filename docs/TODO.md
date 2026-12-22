@@ -6,7 +6,7 @@
 > 安全規則：不寫任何密鑰、token、個人資料；SQL 是否已跑不確定時寫「未確認」，不猜。
 
 - 正式站：https://event-go.r6spectra.workers.dev
-- 目前版號：20261222-167（Gemini 額度修：審核/OCR 改 3.1-flash-lite、查歌手快取＋429不連打）
+- 目前版號：20261222-170（Gemini 每日額度分配：審查400/OCR50/緩衝50）
 - Repo：r6spectra-tech/event-go（private）
 - 架構：Cloudflare Worker + D1 + R2 + LIFF；點歌佇列仍在 GAS + gviz，暫停／拍手／計時狀態在 D1
 
@@ -24,6 +24,8 @@
 - [ ] Telegram 是否拆管理員／參加者兩個群組：已評估，未決定。
 
 ## 待實機驗證
+
+- [ ] v170 Gemini 每日額度分配：AI 請求記錄頁看今日用量條（照片審查 x/400、名單OCR x/50、緩衝50）；台北16:00後用量歸零。
 
 - [ ] v169 第二把 Gemini key：AI Studio 建新專案→建 API key→Cloudflare Worker secret GEMINI_API_KEY_PHOTO（新專案才有獨立額度，同專案多 key 共用）；填好後測照片審核/OCR 記錄顯示「照片key」、查歌手顯示「主key」。
 - [ ] v168 AI 請求記錄＋群組記錄瘦身：detail 管理區「👥 群組記錄」直達綁定群組自動展開、清單頁開啟速度（先概要、展開才載明細）、「🤖 AI 請求記錄」今日/近7日統計與篩選（查歌手/OCR/審核後應各有記錄，429 紅字）。

@@ -6,6 +6,8 @@
 
 ### Added
 
+- v170 Gemini 每日額度分配（Chuan 定案）：3.1 Flash-Lite 約500次/日中，照片審查（照片＋匿名合計）上限400、名單OCR上限50、緩衝50保留不用滿；上限常數 AI_DAILY_LIMITS 集中管理。以 ai_request_log 依太平洋日（台北16:00重置，夏令15:00）計數；審查達400不打API、fail open 走人工，TG 通知註明「今日審查額度已達400次，未AI審查」（照片牆/匿名牆/匿名留言皆然，ai_status 記 quota）；OCR達50不打API，回429明確提示額度用完、台北16:00重置、可改手動貼上/複製描述詞。AI 請求記錄頁新增今日額度用量條（照片審查 x/400、名單OCR x/50、緩衝50說明），ai-log API 回 quota 物件。計數含失敗/429嘗試（保守不超用）；計數查詢失敗 fail open 不誤擋。mock 8項驗證：跨重置日舊記錄不計、OCR滿50擋下不打API、審查滿400上傳照常且不打API/TG註明/ai_status=quota、用量計數正確。
+
 - v169 第二把 Gemini key：新增 secret GEMINI_API_KEY_PHOTO，照片審核／匿名審核／名單 OCR 改用第二把，查歌手維持 GEMINI_API_KEY；未設定第二把自動退回主 key 不影響現況。AI 請求記錄加 key_label 欄（主key/照片key，不記 key 值），AI 記錄頁標示每筆用哪把 key 與照片 key 是否已設定。提醒：額度算專案不算 key，新專案建 key 才有獨立額度，同專案多 key 共用。
 
 - v168 AI 請求記錄頁＋群組記錄瘦身：新建 D1 表 ai_request_log（自動建立免跑 SQL），每次 Gemini 呼叫一筆（時間、功能 查歌手/照片審核/匿名審核/名單OCR、模型、成功/429/失敗、HTTP、耗時、輸入圖數/字數、錯誤摘要；不記 key/圖片/prompt，查歌手快取命中不打 API 不記錄）。管理者頁 admin/ai-log.html：今日各功能次數、近 7 日統計、最近 200 筆記錄可篩功能/狀態；入口在群組記錄頂部與 detail 管理區（🤖 AI 請求記錄）。群組記錄拆 summary/detail：`GET /api/admin/group-log?summary=1` 只回群組清單概要（名稱/綁定活動/人數/已取得 ID，不撈成員/事件/名單明細、不打 LINE API），`?groupId=` 或 `?activityId=` 只撈該群組明細（成員/事件/綁LINE名單/不搭車/token 點擊皆以該群組過濾），無參數維持舊全量相容。前端清單先全收合、展開才載明細；detail 管理區新增「👥 群組記錄」直達該活動綁定群組並自動展開（未綁定提示先綁定）。mock 量測（160 人群＋40 人群＋100 事件＋160 綁名單＋100 點擊）：全量 96,139B/98ms → summary 1,051B/5ms（1.1%），單群明細 88,925B。權限管理者限定（ai-log 與 group-log 非管理者 403）。
