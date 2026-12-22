@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-163";
+const ASSETS_VERSION = "20261222-164";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1365,6 +1365,119 @@ async function bbqApi(activityId, suffix, method, body) {
   const m = method || "POST";
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/bbq-teams${suffix || ""}`,
     { method: m, auth: true, body: m === "GET" ? undefined : (body || {}) });
+}
+
+// 烤肉名單匯出（v164，管理者）：資料經後端 /export 管理者驗證後，前端產生真 .xlsx
+// （OOXML zip store + inlineStr，無外部函式庫）與列印版 HTML（瀏覽器列印另存 PDF）。
+function bbqExportRows(data) {
+  const rows = [
+    [`🔥 烤肉組隊名單｜${data.activity.title || ""}`],
+    [`匯出時間：${data.exportedAt || ""}｜共 ${data.teamCount} 隊・${data.totalPeople} 人`],
+    [],
+    ["組別", "隊名", "隊長", "人數/上限", "成員", "人數(含同行)", "同行者備註", "烤手", "備註標籤/給隊員的話"],
+  ];
+  for (const team of data.teams || []) {
+    const teamNote = [...(team.tags || []), team.note || ""].filter(Boolean).join("・");
+    if (!team.members.length) {
+      rows.push([`第 ${team.seq} 組`, team.name, team.captainName,
+        `${team.total}/${team.capacity}`, "（無成員）", 0, "", "", teamNote]);
+    }
+    team.members.forEach((m, i) => {
+      rows.push([
+        i === 0 ? `第 ${team.seq} 組` : "", i === 0 ? team.name : "",
+        i === 0 ? team.captainName : "", i === 0 ? `${team.total}/${team.capacity}` : "",
+        m.displayName + (m.isCaptain ? " 👑隊長" : "") + (m.isProxyAdded ? "（管理者代加入）" : ""),
+        m.qty, m.qty > 1 ? `+${m.qty - 1}${m.companionNote ? " " + m.companionNote : ""}` : "",
+        m.isGrill ? "🔥 烤手" : "", i === 0 ? teamNote : "",
+      ]);
+    });
+  }
+  return rows;
+}
+function bbqXlsxBlob(data) {
+  const esc = (v) => String(v == null ? "" : v)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const colName = (i) => { let n = i + 1, s = ""; while (n > 0) { const r = (n - 1) % 26; s = String.fromCharCode(65 + r) + s; n = Math.floor((n - 1) / 26); } return s; };
+  const rows = bbqExportRows(data);
+  const sheetRows = rows.map((row, ri) => `<row r="${ri + 1}">` + row.map((v, ci) => {
+    if (v === "" || v == null) return "";
+    const ref = colName(ci) + (ri + 1);
+    return typeof v === "number"
+      ? `<c r="${ref}"><v>${v}</v></c>`
+      : `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${esc(v)}</t></is></c>`;
+  }).join("") + "</row>").join("");
+  const widths = [10, 22, 16, 12, 30, 13, 22, 10, 30];
+  const sheet = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("")}</cols><sheetData>${sheetRows}</sheetData></worksheet>`;
+  const files = [
+    ["[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`],
+    ["_rels/.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+    ["xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="烤肉名單" sheetId="1" r:id="rId1"/></sheets></workbook>`],
+    ["xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`],
+    ["xl/worksheets/sheet1.xml", sheet],
+  ];
+  const enc = new TextEncoder();
+  const crcTable = [];
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; crcTable[n] = c >>> 0; }
+  const crc32 = (bytes) => { let c = 0xFFFFFFFF; for (const b of bytes) c = crcTable[(c ^ b) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  const chunks = [], central = [];
+  let offset = 0;
+  for (const [name, content] of files) {
+    const nameBytes = enc.encode(name), dataBytes = enc.encode(content), crc = crc32(dataBytes);
+    const head = new DataView(new ArrayBuffer(30));
+    head.setUint32(0, 0x04034b50, true); head.setUint16(4, 20, true);
+    head.setUint16(6, 0x0800, true); head.setUint32(14, crc, true);
+    head.setUint32(18, dataBytes.length, true); head.setUint32(22, dataBytes.length, true);
+    head.setUint16(26, nameBytes.length, true);
+    chunks.push(new Uint8Array(head.buffer), nameBytes, dataBytes);
+    const cen = new DataView(new ArrayBuffer(46));
+    cen.setUint32(0, 0x02014b50, true); cen.setUint16(4, 20, true); cen.setUint16(6, 20, true);
+    cen.setUint16(8, 0x0800, true); cen.setUint32(16, crc, true);
+    cen.setUint32(20, dataBytes.length, true); cen.setUint32(24, dataBytes.length, true);
+    cen.setUint16(28, nameBytes.length, true); cen.setUint32(42, offset, true);
+    central.push(new Uint8Array(cen.buffer), nameBytes);
+    offset += 30 + nameBytes.length + dataBytes.length;
+  }
+  const centralSize = central.reduce((a, c) => a + c.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, centralSize, true); end.setUint32(16, offset, true);
+  return new Blob([...chunks, ...central, new Uint8Array(end.buffer)],
+    { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+}
+function bbqPrintHtml(data) {
+  const esc = escHtml;
+  const teams = (data.teams || []).map((team) => `
+    <section class="team">
+      <h2>第 ${team.seq} 組・${esc(team.name)} <span>${team.total}/${team.capacity} 人・隊長 ${esc(team.captainName)}</span></h2>
+      ${[...(team.tags || []), team.note || ""].filter(Boolean).length
+        ? `<p class="note">${esc([...(team.tags || []), team.note || ""].filter(Boolean).join("・"))}</p>` : ""}
+      <table><thead><tr><th>#</th><th>成員</th><th>人數</th><th>同行者</th><th>烤手</th></tr></thead>
+      <tbody>${team.members.map((m, i) => `<tr><td>${i + 1}</td>
+        <td>${esc(m.displayName)}${m.isCaptain ? " 👑隊長" : ""}${m.isProxyAdded ? "（管理者代加入）" : ""}</td>
+        <td>${m.qty}</td><td>${m.qty > 1 ? `+${m.qty - 1} ${esc(m.companionNote || "")}` : ""}</td>
+        <td>${m.isGrill ? "🔥 烤手" : ""}</td></tr>`).join("") || '<tr><td colspan="5">（無成員）</td></tr>'}
+      </tbody></table>
+    </section>`).join("");
+  return `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+<title>烤肉組隊名單｜${esc(data.activity.title || "")}</title>
+<style>@page{size:A4;margin:14mm}body{font-family:-apple-system,"PingFang TC","Noto Sans TC",sans-serif;color:#222;margin:0}
+h1{font-size:20px;margin:0 0 4px}.meta{color:#666;font-size:12px;margin-bottom:14px}
+.team{break-inside:avoid;margin-bottom:18px}h2{font-size:16px;margin:0 0 4px;color:#16283f}
+h2 span{font-size:12px;color:#b3541e}.note{font-size:12px;color:#777;margin:0 0 6px}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{border:1px solid #ddd;padding:6px 8px;text-align:left}
+th{background:#f6f0df}@media print{.noprint{display:none}}</style></head><body>
+<h1>🔥 烤肉組隊名單｜${esc(data.activity.title || "")}</h1>
+<p class="meta">匯出時間：${esc(data.exportedAt || "")}｜共 ${data.teamCount} 隊・${data.totalPeople} 人</p>
+${teams || "<p>目前沒有隊伍。</p>"}
+<p class="noprint"><button onclick="window.print()" style="padding:12px 22px;font-size:16px">列印／另存 PDF</button></p>
+</body></html>`;
+}
+function bbqExportFilename(data, ext) {
+  const date = String(data.exportedAt || "").slice(0, 10).replace(/\//g, "-") || "export";
+  const title = String(data.activity.title || "活動").replace(/[\\/:*?"<>|]/g, "").slice(0, 40);
+  return `烤肉名單-${title}-${date}.${ext}`;
 }
 // 分享招募卡到 LINE 群組/好友（Flex，點開直接進該隊詳情加入）
 async function shareBbqTeam(activity, team) {

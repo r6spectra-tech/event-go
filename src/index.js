@@ -2557,6 +2557,28 @@ async function handleBbq(request, env, activityId, seg, method, body) {
 
   if (method === "GET" && seg.length === 4) return json(await bbqState(env, activityId, user));
 
+  // 管理者匯出名單（Excel/PDF 前端產生，資料先經此 API 管理者驗證）
+  if (method === "GET" && teamId === "export" && seg.length === 5) {
+    if (!mgr) throw new ApiError(403, "只有管理者可以匯出烤肉名單");
+    const state = await bbqState(env, activityId, user);
+    const teams = [...state.teams].sort((a, b) => (a.seq || 999) - (b.seq || 999));
+    return json({
+      ok: true,
+      activity: { id: act.id, title: s(act.title), area: s(act.area), dateText: s(act.date_text) },
+      exportedAt: formatTaipei(nowIso()),
+      totalPeople: state.totalPeople, teamCount: state.teamCount, locked: state.locked,
+      teams: teams.map((team) => ({
+        seq: team.seq, name: team.name, captainName: team.captainName,
+        total: team.total, capacity: team.capacity, remaining: team.remaining,
+        tags: team.tags, note: team.note,
+        members: team.members.map((m) => ({
+          displayName: m.displayName, qty: m.qty, companionNote: m.companionNote,
+          isCaptain: m.isCaptain, isGrill: m.isGrill, isProxyAdded: m.isProxyAdded,
+        })),
+      })),
+    });
+  }
+
   // 建立隊伍（已在某隊先擋下；條件式 INSERT 防併發重複組隊）
   if (method === "POST" && seg.length === 4) {
     assertUnlocked();

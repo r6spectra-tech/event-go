@@ -150,6 +150,8 @@ window.PAGES["bbq"] = {
         <div class="bbq-btnrow">
           <button type="button" class="bbq-btn primary" id="bbqProxyBtn">＋ 代建隊伍</button>
           <button type="button" class="bbq-btn" id="bbqExportBtn">複製名單</button>
+          <button type="button" class="bbq-btn" id="bbqExcelBtn">⬇ 匯出 Excel</button>
+          <button type="button" class="bbq-btn" id="bbqPdfBtn">⬇ 匯出 PDF</button>
           <button type="button" class="bbq-btn dark" id="bbqAdminLockBtn">${data.locked ? "🔓 解鎖組隊" : "🔒 鎖定組隊"}</button>
         </div>
         <p class="bbq-small">鎖定後不能再組隊／加入／退出／換隊，只有管理者能調整。沒組隊的人不列名單。</p>`;
@@ -186,6 +188,43 @@ window.PAGES["bbq"] = {
         ).join("\n\n") || "尚無隊伍";
         try { await navigator.clipboard.writeText(text); alert("名單已複製"); }
         catch { prompt("請手動複製名單：", text); }
+      });
+      const fetchExport = async () => bbqApi(activityId, "/export", "GET");
+      const excelBtn = document.getElementById("bbqExcelBtn");
+      if (excelBtn) excelBtn.addEventListener("click", async () => {
+        excelBtn.disabled = true;
+        try {
+          const exp = await fetchExport();
+          const blob = bbqXlsxBlob(exp);
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url; a.download = bbqExportFilename(exp, "xlsx");
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 4000);
+        } catch (e) { alert("匯出 Excel 失敗：" + (e.message || e)); }
+        excelBtn.disabled = false;
+      });
+      const pdfBtn = document.getElementById("bbqPdfBtn");
+      if (pdfBtn) pdfBtn.addEventListener("click", async () => {
+        pdfBtn.disabled = true;
+        try {
+          const exp = await fetchExport();
+          const html = bbqPrintHtml(exp);
+          const win = window.open("", "_blank");
+          if (win) {
+            win.document.open(); win.document.write(html); win.document.close();
+            setTimeout(() => { try { win.focus(); win.print(); } catch {} }, 400);
+          } else {
+            const blob = new Blob([html], { type: "text/html" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url; a.download = bbqExportFilename(exp, "html");
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 4000);
+            alert("此環境無法開列印視窗，已下載列印版 HTML，開啟後按「列印／另存 PDF」。");
+          }
+        } catch (e) { alert("匯出 PDF 失敗：" + (e.message || e)); }
+        pdfBtn.disabled = false;
       });
       document.querySelectorAll("[data-merge]").forEach((b) =>
         b.addEventListener("click", () => {
