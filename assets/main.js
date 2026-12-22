@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-165";
+const ASSETS_VERSION = "20261222-166";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -72,7 +72,8 @@ async function cfApi(path, opts = {}) {
   }
   let res;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15000); // 弱網掛住時 15 秒明確失敗，不無限轉圈
+  const timeoutMs = opts.timeoutMs || 15000;
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs); // 弱網掛住時明確失敗，不無限轉圈（OCR 等長請求可調）
   try {
     res = await fetch(path, {
       method: opts.method || "GET",
@@ -82,7 +83,7 @@ async function cfApi(path, opts = {}) {
     });
   } catch (e) {
     throw new Error(e && e.name === "AbortError"
-      ? "連線逾時（15 秒），請確認網路後再試"
+      ? `連線逾時（${Math.round(timeoutMs / 1000)} 秒），請確認網路後再試`
       : "網路連線失敗，請稍後再試");
   } finally {
     clearTimeout(timer);
@@ -1029,6 +1030,18 @@ async function removeBusMember(id) {
 async function confirmBusMember(id, userId) {
   return cfApi(`/api/admin/group-count/bus-members/${encodeURIComponent(id)}/confirm`,
     { method: "POST", auth: true, body: { userId } });
+}
+async function updateBusMember(id, rosterName, lineName) {
+  return cfApi(`/api/admin/group-count/bus-members/${encodeURIComponent(id)}`,
+    { method: "PUT", auth: true, body: { rosterName, lineName } });
+}
+async function ocrBusRoster(activityId, groupImages, rosterImages) {
+  return cfApi("/api/admin/group-count/bus-members/ocr",
+    { method: "POST", auth: true, timeoutMs: 180000, body: { activityId, groupImages, rosterImages } });
+}
+async function importBusEntries(activityId, entries) {
+  return cfApi("/api/admin/group-count/bus-members/import",
+    { method: "POST", auth: true, body: { activityId, entries } });
 }
 // 車長申請：非管理成員點「管理」可申請；管理者審核待審清單
 async function fetchCheckinGate(activityId) {

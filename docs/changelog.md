@@ -6,6 +6,8 @@
 
 ### Added
 
+- v166 群組記錄「乘車名單」改名「🔗 綁 LINE 名單」＋多圖 Gemini 配對匯入：頂部已綁定／待發言綁定／同名待確認三格統計，名單搜尋與狀態篩選，✏️ 編輯 LINE 名稱（已綁定保留 userId 不丟綁定，未綁定改名立即重配）。新增截圖辨識匯入：分兩區上傳「LINE 群組成員截圖（可多張）」與「乘車名單截圖（可多張）」（每區最多 12 張、合計 20 張，前端壓縮至長邊 1400px JPEG），後端用既有 GEMINI_API_KEY 分批（每批 4 張）抽名字合併去重、再文字配對成 [{roster_name,line_name,confidence}]；截圖送 Gemini 免費 API，UI 已註明。辨識結果進確認清單逐列可編輯稱呼／LINE 名稱與刪除，confidence low 與未配對橘底標示，管理者確認後才匯入 activity_bus_members（重複略過、匯入後立即配對已見成員）；部分批次失敗回 warnings 不假成功，額度 429 明確提示改用複製描述詞。手動貼上保留並支援 Gemini 配對 JSON 與「稱呼|LINE名稱」；複製描述詞按鈕供外部 Gemini。160 人調整：匯入上限 200→500、開頁自動重配由前 100 筆改跑完（上限 500）。權限管理者限定（後端 requireManager，非管理者 OCR 回 403）。
+
 - v164 烤肉名單匯出 Excel／PDF：管理者在烤肉列表管理區新增「⬇ 匯出 Excel」「⬇ 匯出 PDF」。資料先經後端 `GET /api/activities/:id/bbq-teams/export` 管理者驗證（非管理者 403），回活動名／匯出時間（台北）／總人數隊數／每隊第N組・隊名・隊長・人數上限・成員（含 +N 同行者與備註、烤手標記、代加入標示），依組別排序。Excel 為前端產生的真 .xlsx（OOXML zip + inlineStr，無外部函式庫，openpyxl 驗證可讀），檔名「烤肉名單-{活動名}-{日期}.xlsx」；PDF 為 A4 列印版 HTML 開新視窗列印另存 PDF（每隊表格不跨頁切版），LIFF 內開不了視窗時下載列印版 HTML 並提示。
 
 - v162–v163 `/繳費` 改 4 頁 Flex carousel（照預覽 payment-command-v4，v163 加第 4 頁）：第 1 頁繳費資訊總覽（活動名／地區日期／應付費用／兩方式提示／查看活動詳情），第 2 頁匯款說明（銀行／帳號／戶名、註明登記後 5 碼、「📋 複製匯款帳號」clipboard action 直接複製純數字帳號、「✏️ 登記匯款後 5 碼」開 payForm LIFF），第 3 頁線上支付（LINE Pay 轉帳給主辦人、註明要先加主辦人 LINE 好友、主辦人 LINE 按鈕用 organizer_line_url，未設定顯示尚未設定）；第 4 頁主辦人選單（主辦人名稱／加 LINE 好友按鈕用 organizer_name／organizer_line_url，同 detail 主辦人卡來源；社群按鈕無專用欄位，從活動 youtube_links／map_links 連結欄位辨識 FB／IG／🧵脆／YT 並用行首說明當標籤，有設定才顯示、最多 6 顆，🧵脆標籤維持現況；查看活動詳情按鈕）。活動新增結構化欄位 bank_name／bank_account／bank_holder（自動加欄免跑 SQL，活動編輯／新增表單可填，不進公開物件）；舊 bank_info 自由文字保留相容，新欄位有值優先顯示／複製，沒值時第 2 頁顯示 bank_info 全文、複製按鈕解析最長數字串（>=8 碼），解析不到隱藏複製按鈕並提示進支付說明頁複製。綁定群組專用、/測試 一對一可用、未綁定不露繳費內容照舊。

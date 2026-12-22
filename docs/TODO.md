@@ -6,7 +6,7 @@
 > 安全規則：不寫任何密鑰、token、個人資料；SQL 是否已跑不確定時寫「未確認」，不猜。
 
 - 正式站：https://event-go.r6spectra.workers.dev
-- 目前版號：20261222-165（/繳費 4 頁＋後 5 碼＋烤肉匯出＋detail 匯款通知分享同版，待部署驗證）
+- 目前版號：20261222-166（群組記錄綁 LINE 名單多圖 Gemini 配對匯入，待部署驗證）
 - Repo：r6spectra-tech/event-go（private）
 - 架構：Cloudflare Worker + D1 + R2 + LIFF；點歌佇列仍在 GAS + gviz，暫停／拍手／計時狀態在 D1
 
@@ -24,6 +24,8 @@
 - [ ] Telegram 是否拆管理員／參加者兩個群組：已評估，未決定。
 
 ## 待實機驗證
+
+- [ ] v166 綁 LINE 名單多圖辨識：群組記錄「🔗 綁 LINE 名單」兩區各選多張截圖（群組成員＋乘車名單）→ Gemini 辨識配對 → 確認清單修正 low/null → 匯入後已見成員立即綁定；搜尋/狀態篩選、✏️ 編輯 LINE 名稱不丟綁定、複製描述詞與手動 JSON 匯入。
 
 - [ ] v165 detail 匯款通知分享同版：detail 管理區「💰 匯款通知」→「📣 分享匯款通知（選好友／群組）」，shareTargetPicker 選指定好友或群組，收到與 /繳費 相同的 4 頁 carousel（複製帳號 clipboard、登記後 5 碼、主辦人選單）；帳號會露給被分享者（Chuan 明確要求）。
 

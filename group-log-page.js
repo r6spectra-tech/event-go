@@ -172,16 +172,24 @@ function bindCountHandlers(data) {
   app.querySelectorAll("[data-bus-import]").forEach((btn) => btn.addEventListener("click", async () => {
     const ta = document.getElementById("busImport-" + btn.dataset.busImport);
     const text = ta && ta.value.trim();
-    if (!text) { alert("請貼上乘車名單（每行一位，格式：稱呼|LINE名稱）"); return; }
+    if (!text) { alert("請貼上名單（每行一位「稱呼|LINE名稱」，或 Gemini 配對 JSON）"); return; }
     btn.disabled = true;
     try {
-      const r = await importBusMembers(btn.dataset.busImport, text);
-      alert(`匯入完成：新增 ${r.added} 人（已配對 ${r.matched}、待發言 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
+      let r;
+      if (text.startsWith("[")) {
+        const arr = JSON.parse(text);
+        r = await importBusEntries(btn.dataset.busImport, arr.map((e) => ({
+          rosterName: e.roster_name || e.rosterName || "",
+          lineName: e.line_name || e.lineName || "" })));
+      } else {
+        r = await importBusMembers(btn.dataset.busImport, text);
+      }
+      alert(`匯入完成：新增 ${r.added} 人（已綁定 ${r.matched}、待發言綁定 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
       await load();
     } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; }
   }));
   app.querySelectorAll("[data-bus-remove]").forEach((btn) => btn.addEventListener("click", async () => {
-    if (!confirm("從乘車名單移除這位？")) return;
+    if (!confirm("從綁 LINE 名單移除這位？")) return;
     btn.disabled = true;
     try { await removeBusMember(btn.dataset.busRemove); await load(); }
     catch (e) { alert("移除失敗：" + (e.message || e)); btn.disabled = false; }
@@ -191,6 +199,76 @@ function bindCountHandlers(data) {
     btn.disabled = true;
     try { await confirmBusMember(id, userId); await load(); }
     catch (e) { alert("確認失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
+
+  app.querySelectorAll("[data-bus-edit]").forEach((btn) => btn.addEventListener("click", async () => {
+    const [id, rosterName, lineName] = btn.dataset.busEdit.split("|");
+    const newLine = prompt(`編輯「${rosterName}」的 LINE 名稱（已綁定不會丟綁定）：`, lineName || rosterName);
+    if (newLine == null || !newLine.trim()) return;
+    btn.disabled = true;
+    try { await updateBusMember(id, rosterName, newLine.trim()); await load(); }
+    catch (e) { alert("編輯失敗：" + (e.message || e)); btn.disabled = false; }
+  }));
+  app.querySelectorAll("[data-bus-search]").forEach((input) => {
+    const apply = () => {
+      const box = document.getElementById("busList-" + input.dataset.busSearch);
+      const sel = document.getElementById("busFilter-" + input.dataset.busSearch);
+      const q = input.value.trim().toLowerCase();
+      const st = sel ? sel.value : "";
+      if (!box) return;
+      box.querySelectorAll("[data-bus-row]").forEach((row) => {
+        const okQ = !q || row.dataset.busRow.toLowerCase().includes(q);
+        const okS = !st || row.dataset.busStatus === st;
+        row.style.display = okQ && okS ? "" : "none";
+      });
+    };
+    input.addEventListener("input", apply);
+    const sel = document.getElementById("busFilter-" + input.dataset.busSearch);
+    if (sel) sel.addEventListener("change", apply);
+  });
+  app.querySelectorAll("[data-bus-copy-prompt]").forEach((btn) => btn.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(BUS_OCR_PROMPT); alert("描述詞已複製，貼給 Gemini 並附上群組成員截圖＋乘車名單截圖（可多張），再把回傳 JSON 貼回下方匯入"); }
+    catch (e) { prompt("請手動複製描述詞：", BUS_OCR_PROMPT); }
+  }));
+  app.querySelectorAll("[data-bus-ocr]").forEach((btn) => btn.addEventListener("click", async () => {
+    const activityId = btn.dataset.busOcr;
+    const gFiles = [...(document.getElementById("busOcrGroup-" + activityId)?.files || [])];
+    const rFiles = [...(document.getElementById("busOcrRoster-" + activityId)?.files || [])];
+    if (!gFiles.length || !rFiles.length) { alert("請兩區都選截圖：LINE 群組成員截圖與乘車名單截圖（各可多張）"); return; }
+    if (gFiles.length > 12 || rFiles.length > 12 || gFiles.length + rFiles.length > 20) {
+      alert("一次最多：每區 12 張、合計 20 張，請分批辨識"); return;
+    }
+    btn.disabled = true; btn.textContent = "辨識中…（圖多會久一點）";
+    try {
+      const [groupImages, rosterImages] = await Promise.all([
+        Promise.all(gFiles.map(compressOcrImage)), Promise.all(rFiles.map(compressOcrImage))]);
+      const r = await ocrBusRoster(activityId, groupImages, rosterImages);
+      ocrState[activityId] = { entries: r.entries || [], warnings: r.warnings || [] };
+      alert(`辨識完成：乘車名單 ${r.rosterNameCount} 人、群組成員 ${r.lineNameCount} 人，請在下方確認清單修正後按匯入`);
+      await load();
+    } catch (e) {
+      alert("辨識失敗：" + (e.message || e) + "\n可重試，或用「複製描述詞」給外部 Gemini 後手動貼上匯入");
+      btn.disabled = false; btn.textContent = "🤖 Gemini 辨識配對";
+    }
+  }));
+  app.querySelectorAll("[data-ocr-del]").forEach((btn) => btn.addEventListener("click", () => {
+    btn.closest("[data-ocr-row]")?.remove();
+  }));
+  app.querySelectorAll("[data-bus-ocr-import]").forEach((btn) => btn.addEventListener("click", async () => {
+    const activityId = btn.dataset.busOcrImport;
+    const box = document.getElementById("busOcrConfirm-" + activityId);
+    const entries = [...box.querySelectorAll("[data-ocr-row]")].map((row) => ({
+      rosterName: row.querySelector("[data-ocr-roster]").value.trim(),
+      lineName: row.querySelector("[data-ocr-line]").value.trim(),
+    })).filter((e) => e.rosterName);
+    if (!entries.length) { alert("確認清單是空的"); return; }
+    btn.disabled = true;
+    try {
+      const r = await importBusEntries(activityId, entries);
+      delete ocrState[activityId];
+      alert(`匯入完成：新增 ${r.added} 人（已綁定 ${r.matched}、待發言綁定 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
+      await load();
+    } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; }
   }));
   app.querySelectorAll("[data-override]").forEach((btn) => btn.addEventListener("click", async () => {
     const [activityId, override] = btn.dataset.override.split("|");
@@ -208,34 +286,102 @@ const SEAT_STATE_LABEL = {
   open: "報名開放中（自動判斷）", auto_full: "已自動關閉報名（轉候補）",
   manual_open: "手動強制開放中", full: "網頁已報名額滿",
 };
-const NO_BUS_STATUS_LABEL = { matched: "已配對", pending: "待發言", ambiguous: "同名待確認" };
+const NO_BUS_STATUS_LABEL = { matched: "已綁定", pending: "待發言綁定", ambiguous: "同名待確認" };
 function stepperHtml(kind, key, value) {
   return `<span style="display:inline-flex;gap:6px;align-items:center;">
     <button class="btn btn-ghost" data-step="${kind}|${escHtml(key)}|-1" style="padding:4px 14px;">−</button>
     <strong style="min-width:2em;text-align:center;">${value}</strong>
     <button class="btn btn-ghost" data-step="${kind}|${escHtml(key)}|1" style="padding:4px 14px;">＋</button></span>`;
 }
+
+const ocrState = {};
+const BUS_OCR_PROMPT = "附圖：LINE 群組成員名單截圖＋乘車名單截圖（可能多張、內容有重疊）。請把乘車表每個人配對到群組名單的 LINE 名稱，只輸出 JSON 陣列不要說明：[{\"roster_name\":\"乘車表稱呼\",\"line_name\":\"LINE名稱或null\",\"confidence\":\"high或low\"}]。每個乘車表的人都要一筆、重複出現只留一筆；配不到 line_name 給 null；不確定給 low 不要硬配；不要編造圖上沒有的人。";
+async function compressOcrImage(file) {
+  const bmp = await createImageBitmap(file).catch(() => null);
+  const img = bmp || await new Promise((res, rej) => {
+    const i = new Image(); i.onload = () => res(i); i.onerror = rej;
+    i.src = URL.createObjectURL(file);
+  });
+  const scale = Math.min(1, 1400 / Math.max(img.width, img.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
+  canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+  let dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+  if (dataUrl.length > 900000) dataUrl = canvas.toDataURL("image/jpeg", 0.6);
+  return { mimeType: "image/jpeg", data: dataUrl.split(",")[1] };
+}
+function ocrConfirmHtml(activityId) {
+  const st = ocrState[activityId];
+  if (!st) return "";
+  const rows = st.entries.map((e) => {
+    const warn = !e.line_name || e.confidence !== "high";
+    return `<div data-ocr-row style="display:flex;gap:6px;align-items:center;padding:5px 6px;border-radius:8px;${warn ? "background:#fff4e5;border:1px solid #f0c36d;" : ""}">
+      <input data-ocr-roster value="${escHtml(e.roster_name)}" style="flex:1 1 0;width:0;min-width:0;padding:6px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;">
+      <span style="color:#999;">→</span>
+      <input data-ocr-line value="${escHtml(e.line_name || "")}" placeholder="未配對，請補 LINE 名稱" style="flex:1 1 0;width:0;min-width:0;padding:6px;border:1.5px solid ${warn ? "#e8a33d" : "rgba(23,35,61,.25)"};border-radius:8px;">
+      ${warn ? `<span class="tag" style="color:#b54708;font-weight:800;white-space:nowrap;">${e.line_name ? "不確定" : "未配對"}</span>` : ""}
+      <button class="btn btn-ghost" data-ocr-del style="flex:none;padding:1px 7px;font-size:.72rem;">✕</button>
+    </div>`;
+  }).join("");
+  return `<div id="busOcrConfirm-${escHtml(activityId)}" style="margin-top:10px;border:2px solid #2e8b6e;border-radius:12px;padding:10px;">
+    <p style="font-weight:800;margin:0 0 4px;">辨識確認清單（${st.entries.length} 人）</p>
+    <p style="color:#999;font-size:.82rem;margin:0 0 8px;">橘底＝不確定或未配對，請修正 LINE 名稱或刪除；確認後才匯入。</p>
+    ${(st.warnings || []).map((w) => `<p style="color:#b54708;font-size:.85rem;margin:0 0 6px;">⚠️ ${escHtml(w)}</p>`).join("")}
+    <div style="display:grid;gap:6px;">${rows}</div>
+    <button class="btn btn-primary" data-bus-ocr-import="${escHtml(activityId)}" style="margin-top:10px;">確認匯入綁 LINE 名單</button>
+  </div>`;
+}
 function busActivityHtml(b) {
 const busList = b.busMembers || [];
-const busMatched = busList.filter((m) => m.status === "matched").length;
+const nMatched = busList.filter((m) => m.status === "matched").length;
+const nPending = busList.filter((m) => m.status === "pending").length;
+const nAmbiguous = busList.filter((m) => m.status === "ambiguous").length;
 const busRows = busList.length ? busList.map((m, i) => `
-  <div style="display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.9rem;flex-wrap:wrap;">
+  <div data-bus-row="${escHtml(m.rosterName + " " + (m.lineName || "") + " " + (m.displayName || ""))}" data-bus-status="${escHtml(m.status)}"
+    style="display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.9rem;flex-wrap:wrap;">
     <span style="flex:1;">${i + 1}. ${escHtml(m.rosterName)}${m.displayName && m.displayName !== m.rosterName ? ` <span style="color:#555;">（${escHtml(m.displayName)}）</span>` : ""}
       ${statusTagHtml(m.status)}
 </span>
     ${(m.candidates || []).length ? m.candidates.map((c) =>
       `<button class="btn btn-ghost" data-bus-confirm="${m.id}|${escHtml(c.userId)}" style="padding:3px 10px;font-size:.8rem;">確認 ${escHtml(c.userMasked)}</button>`).join("") : ""}
+    <button class="btn btn-ghost" data-bus-edit="${m.id}|${escHtml(m.rosterName)}|${escHtml(m.lineName || "")}" style="flex:none;padding:1px 7px;font-size:.72rem;line-height:1.3;">✏️</button>
     <button class="btn btn-ghost" data-bus-remove="${m.id}" style="flex:none;padding:1px 7px;font-size:.72rem;line-height:1.3;">✕</button>
-  </div>`).join("") : `<p style="color:#999;font-size:.88rem;margin:6px 0;">尚無乘車名單，可在下方整批匯入預建。</p>`;
-return b.busSchemaReady === false
-  ? `<p style="font-size:.88rem;color:#D8572A;margin-top:12px;">乘車名單資料表尚未建立，請先在 D1 執行 import-bus-roster SQL。</p>`
-  : `<div>
-      <p style="color:#999;font-size:.82rem;margin:6px 0;">顯示以 userId 抓到的名稱為主，括號內為該名稱；同名多人（例如兩位 Jeff）才需要用不同稱呼區分並按確認。</p>
-      ${busRows}
+  </div>`).join("") : `<p style="color:#999;font-size:.88rem;margin:6px 0;">尚無綁 LINE 名單，可用下方截圖辨識或整批匯入預建。</p>`;
+if (b.busSchemaReady === false)
+  return `<p style="font-size:.88rem;color:#D8572A;margin-top:12px;">綁 LINE 名單資料表尚未建立，請先在 D1 執行 import-bus-roster SQL。</p>`;
+return `<div>
+      <div style="display:flex;gap:8px;text-align:center;margin:6px 0;">
+        <div style="flex:1;background:#e6f4ec;border-radius:10px;padding:8px;"><strong style="font-size:1.1rem;color:#1d7a4f;">${nMatched}</strong><br><span style="font-size:.8rem;">已綁定</span></div>
+        <div style="flex:1;background:#fdecec;border-radius:10px;padding:8px;"><strong style="font-size:1.1rem;color:#d92d20;">${nPending}</strong><br><span style="font-size:.8rem;">待發言綁定</span></div>
+        <div style="flex:1;background:#fff4e5;border-radius:10px;padding:8px;"><strong style="font-size:1.1rem;color:#b54708;">${nAmbiguous}</strong><br><span style="font-size:.8rem;">同名待確認</span></div>
+      </div>
+      <p style="color:#999;font-size:.82rem;margin:6px 0;">預建稱呼與 LINE 名稱，成員在群組發言就自動綁定；同名多人（例如兩位 Jeff）才需要按確認。✏️ 可編輯 LINE 名稱，已綁定不會丟綁定。</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <input data-bus-search="${escHtml(b.activityId)}" placeholder="搜尋稱呼／LINE 名稱…"
+          style="flex:1;min-width:150px;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;">
+        <select id="busFilter-${escHtml(b.activityId)}" style="padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;background:#fff;">
+          <option value="">全部狀態</option><option value="matched">已綁定</option>
+          <option value="pending">待發言綁定</option><option value="ambiguous">同名待確認</option>
+        </select>
+      </div>
+      <div id="busList-${escHtml(b.activityId)}">${busRows}</div>
+      <div style="margin-top:14px;border-top:1px solid rgba(23,35,61,.12);padding-top:10px;">
+        <p style="font-weight:800;margin:0 0 4px;">📷 截圖辨識匯入（Gemini）</p>
+        <p style="color:#999;font-size:.82rem;margin:0 0 8px;">兩區都可多張（每區最多 12 張、合計 20 張，160 人捲動截圖分段上傳即可）。截圖會送 Gemini 免費 API 辨識，結果先進確認清單、不直接匯入。</p>
+        <label style="display:block;font-size:.9rem;font-weight:700;margin:6px 0 2px;">LINE 群組成員截圖（可多張）
+          <input type="file" id="busOcrGroup-${escHtml(b.activityId)}" accept="image/*" multiple style="display:block;margin-top:4px;"></label>
+        <label style="display:block;font-size:.9rem;font-weight:700;margin:8px 0 2px;">乘車名單截圖（可多張）
+          <input type="file" id="busOcrRoster-${escHtml(b.activityId)}" accept="image/*" multiple style="display:block;margin-top:4px;"></label>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+          <button class="btn btn-primary" data-bus-ocr="${escHtml(b.activityId)}">🤖 Gemini 辨識配對</button>
+          <button class="btn btn-ghost" data-bus-copy-prompt>複製描述詞（外部 Gemini 用）</button>
+        </div>
+        ${ocrConfirmHtml(b.activityId)}
+      </div>
       <textarea id="busImport-${escHtml(b.activityId)}" rows="4"
-        placeholder="整批匯入：每行一位，格式「稱呼|LINE名稱」，只寫名稱也可以"
-        style="width:100%;box-sizing:border-box;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;margin-top:8px;"></textarea>
-      <button class="btn btn-primary" data-bus-import="${escHtml(b.activityId)}" style="margin-top:6px;">匯入乘車名單</button>
+        placeholder="手動匯入：每行一位「稱呼|LINE名稱」，或貼上 Gemini 配對 JSON"
+        style="width:100%;box-sizing:border-box;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;margin-top:12px;"></textarea>
+      <button class="btn btn-primary" data-bus-import="${escHtml(b.activityId)}" style="margin-top:6px;">匯入綁 LINE 名單</button>
     </div>`;
 }
 function countSettingsHtml(g, schemaReady, bindHtmlStr) {
@@ -421,8 +567,8 @@ function render(data) {
           estimate != null ? `推估 ${estimate} 人` : "",
           countSettingsHtml(g, data.countSchemaReady,
             g.boundActivities.length ? bindControlsHtml(data, g, gi) : ""))}
-        ${g.boundActivities.length ? sectionHtml(`${g.groupId}|bus`, "🚌 乘車名單",
-          `${busTotal} 人｜已配對 ${busMatched}`,
+        ${g.boundActivities.length ? sectionHtml(`${g.groupId}|bus`, "🔗 綁 LINE 名單",
+          `${busTotal} 人｜已綁定 ${busMatched}`,
           g.boundActivities.map((b) => `
             ${g.boundActivities.length > 1 ? `<p style="font-weight:800;margin:8px 0 4px;">${escHtml(activityLabel(b.activityId, b.activityTitle))}</p>` : ""}
             ${busActivityHtml(b)}`).join("")) : ""}

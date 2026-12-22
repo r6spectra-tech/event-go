@@ -4018,6 +4018,110 @@ async function geminiSongLookup(env,no){
   if(lastStatus===503) throw new ApiError(503,"AI 服務忙碌中，請稍後再試");
   throw new ApiError(502,"AI 查詢失敗（HTTP "+lastStatus+(lastDetail?"："+lastDetail:"")+"）");
 }
+
+// 綁 LINE 名單多圖辨識：群組成員截圖＋乘車名單截圖（各可多張）分批送 Gemini
+// 抽名字、合併去重，再文字配對成 [{roster_name,line_name,confidence}]。
+// 只回辨識結果給管理者確認，不直接匯入；429/失敗明確報錯或回部分結果＋warnings。
+async function geminiJson(env, parts, maxOutputTokens = 4000) {
+  if (!env.GEMINI_API_KEY) throw new ApiError(503, "AI 辨識尚未啟用（未設定 GEMINI_API_KEY），請用複製描述詞給外部 Gemini 或手動貼上匯入");
+  const models = [...new Set([env.GEMINI_MODEL, "gemini-2.5-flash-lite", "gemini-2.5-flash"].filter(Boolean))];
+  let lastStatus = 0, sawQuota = false;
+  for (const model of models) {
+    const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 60000);
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: "POST", signal: ctrl.signal,
+        headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+        body: JSON.stringify({ contents: [{ parts }],
+          generationConfig: { temperature: 0, maxOutputTokens, responseMimeType: "application/json" } }) });
+      if (!res.ok) {
+        lastStatus = res.status;
+        const errText = await res.text().catch(() => "");
+        console.log("gemini roster http", model, res.status, errText.slice(0, 160));
+        if (res.status === 429) sawQuota = true;
+        if ([400, 404, 429, 503].includes(res.status)) continue;
+        throw new ApiError(502, "AI 辨識失敗（HTTP " + res.status + "），請稍後重試或用複製描述詞手動匯入");
+      }
+      const r = await res.json();
+      const cand = (r.candidates || [])[0];
+      const text = ((cand && cand.content && cand.content.parts) || []).map((x) => x.text || "").join("");
+      const m = text.match(/[\[{][\s\S]*[\]}]/);
+      if (!m) throw new ApiError(502, "AI 沒有回傳可用的辨識結果，請換清楚一點的截圖重試");
+      return JSON.parse(m[0]);
+    } catch (e) {
+      if (e instanceof ApiError) throw e;
+      console.log("gemini roster failed", model, String(e && e.message || e));
+      throw new ApiError(502, "AI 辨識失敗或逾時，請稍後重試或用複製描述詞手動匯入");
+    } finally { clearTimeout(timer); }
+  }
+  if (sawQuota) throw new ApiError(429, "AI 免費額度暫時用完，請稍後再試，或用複製描述詞給外部 Gemini 後手動貼上匯入");
+  throw new ApiError(502, "AI 辨識失敗（HTTP " + lastStatus + "），請稍後重試");
+}
+function cleanOcrImages(list, label) {
+  const arr = Array.isArray(list) ? list : [];
+  if (arr.length > 12) throw new ApiError(400, `${label}一次最多 12 張，請分批上傳`);
+  return arr.map((im, i) => {
+    const mimeType = s(im && im.mimeType).trim().toLowerCase();
+    const data = s(im && im.data).replace(/^data:[^;]+;base64,/, "").trim();
+    if (!["image/jpeg", "image/png", "image/webp"].includes(mimeType) || !data)
+      throw new ApiError(400, `${label}第 ${i + 1} 張格式不支援，請用 JPG／PNG 截圖`);
+    if (data.length > 2000000) throw new ApiError(400, `${label}第 ${i + 1} 張太大，請重新選擇（系統會自動壓縮，仍過大代表原圖異常）`);
+    return { mimeType, data };
+  });
+}
+async function geminiExtractNames(env, images, kindLabel, prompt, warnings) {
+  const names = [], seen = new Set();
+  for (let i = 0; i < images.length; i += 4) {
+    const batch = images.slice(i, i + 4);
+    try {
+      const out = await geminiJson(env, [{ text: prompt },
+        ...batch.map((im) => ({ inlineData: { mimeType: im.mimeType, data: im.data } }))], 4000);
+      const list = Array.isArray(out) ? out : (Array.isArray(out.names) ? out.names : []);
+      for (const n of list) {
+        const name = s(n).trim().slice(0, 100);
+        if (name && !seen.has(name)) { seen.add(name); names.push(name); }
+      }
+    } catch (e) {
+      if (images.length <= 4) throw e;
+      warnings.push(`${kindLabel}第 ${i + 1}～${i + batch.length} 張辨識失敗（${e.message || e}），其餘先回傳，可補傳這幾張重試`);
+    }
+  }
+  return names.slice(0, 500);
+}
+async function geminiRosterMatch(env, groupImages, rosterImages) {
+  const warnings = [];
+  const lineNames = await geminiExtractNames(env, groupImages, "群組成員截圖",
+    "這些是 LINE 群組成員名單截圖（可能多張、內容有重疊）。只輸出 JSON：{\"names\":[\"LINE名稱\",...]}。逐一列出截圖中所有成員的 LINE 顯示名稱，看不清照原字輸出不要猜，不要編造沒有的人，不要列群組名稱/人數/按鈕文字。", warnings);
+  const rosterNames = await geminiExtractNames(env, rosterImages, "乘車名單截圖",
+    "這些是乘車名單截圖（可能多張、內容有重疊）。只輸出 JSON：{\"names\":[\"稱呼\",...]}。逐一列出名單上每個人的稱呼/姓名，不要列項次、車號、房號、標題；看不清照原字輸出不要猜，不要編造沒有的人。", warnings);
+  if (!rosterNames.length) throw new ApiError(422, "乘車名單截圖辨識不到名字，請換清楚一點的截圖重試");
+  let entries;
+  if (!lineNames.length) {
+    warnings.push("群組成員截圖辨識不到 LINE 名稱，先全部列為未配對，請在確認清單手動補 LINE 名稱");
+    entries = rosterNames.map((n) => ({ roster_name: n, line_name: null, confidence: "low" }));
+  } else {
+    const out = await geminiJson(env, [{ text:
+      "把乘車名單每個人配對到 LINE 群組成員名稱。只輸出 JSON 陣列，不要說明：" +
+      "[{\"roster_name\":\"乘車表稱呼\",\"line_name\":\"LINE名稱或null\",\"confidence\":\"high或low\"}]。" +
+      "每個乘車表的人都要一筆、照乘車表順序；配不到 line_name 給 null；不確定給 low 不要硬配；" +
+      "line_name 只能用群組成員名單裡有的名稱，不要編造。\n乘車名單：" + JSON.stringify(rosterNames) +
+      "\nLINE 群組成員：" + JSON.stringify(lineNames) }], 8000);
+    const arr = Array.isArray(out) ? out : (Array.isArray(out.entries) ? out.entries : []);
+    const lineSet = new Set(lineNames);
+    const byRoster = new Map();
+    for (const e of arr) {
+      const roster = s(e && e.roster_name).trim();
+      if (!roster || byRoster.has(roster)) continue;
+      let line = e && e.line_name ? s(e.line_name).trim() : null;
+      if (line && !lineSet.has(line)) line = null;
+      byRoster.set(roster, { roster_name: roster, line_name: line,
+        confidence: line && e.confidence === "high" ? "high" : "low" });
+    }
+    entries = rosterNames.map((n) => byRoster.get(n) ||
+      { roster_name: n, line_name: null, confidence: "low" });
+  }
+  return { entries, lineNameCount: lineNames.length, rosterNameCount: rosterNames.length, warnings };
+}
 const AI_REVIEW_RULE="你是活動照片牆的內容審查員。判斷內容是否含：色情/裸露/性暗示、暴力血腥、政治煽動、詐騙、仇恨或騷擾、未成年不當內容。泳裝/溫泉/一般旅遊照片不算違規。只回 JSON：{\"flagged\":true或false,\"reason\":\"簡短原因，沒違規填空字串\"}";
 async function aiReviewPhoto(env,bytes){
   return geminiReview(env,[{text:AI_REVIEW_RULE+"\n審查這張照片。"},
@@ -6483,7 +6587,7 @@ export default {
           }
           // 種子/匯入後已取得 ID 者開頁自動配對（不必等發言）
           if (busSchemaReady && busRows.some((r) => r.status !== "matched")) {
-            for (const r of busRows.filter((x) => x.status !== "matched").slice(0, 100)) {
+            for (const r of busRows.filter((x) => x.status !== "matched").slice(0, 500)) {
               await matchBusEntry(env, r).catch(() => {});
             }
             busRows = (await env.DB.prepare(
@@ -6799,12 +6903,33 @@ export default {
               { id, activity_id: activityId, roster_name: rosterName, line_name: lineName });
             return { id, status };
           };
+          if (method === "POST" && path === "/api/admin/group-count/bus-members/ocr") {
+            const activityId = s(body.activityId).trim();
+            if (!activityId) throw new ApiError(400, "缺少 activityId");
+            const act = await getActivityRow(env, activityId);
+            if (!act) throw new ApiError(404, "找不到這個活動");
+            const groupImages = cleanOcrImages(body.groupImages, "群組成員截圖");
+            const rosterImages = cleanOcrImages(body.rosterImages, "乘車名單截圖");
+            if (!groupImages.length || !rosterImages.length)
+              throw new ApiError(400, "請兩區都上傳截圖：LINE 群組成員截圖與乘車名單截圖（各可多張）");
+            if (groupImages.length + rosterImages.length > 20)
+              throw new ApiError(400, "一次最多 20 張截圖，請分批辨識");
+            const r = await geminiRosterMatch(env, groupImages, rosterImages);
+            return json({ ok: true, activityId, ...r });
+          }
           if (method === "POST" && path === "/api/admin/group-count/bus-members/import") {
             const activityId = s(body.activityId).trim();
             if (!activityId) throw new ApiError(400, "缺少 activityId");
             const act = await getActivityRow(env, activityId);
             if (!act) throw new ApiError(404, "找不到這個活動");
-            const lines = s(body.text).split(/\r?\n/).map((x) => x.trim()).filter(Boolean).slice(0, 200);
+            const entryLines = Array.isArray(body.entries)
+              ? body.entries.map((e) => {
+                  const rn = s(e && (e.rosterName || e.roster_name)).trim();
+                  const ln = s(e && (e.lineName || e.line_name)).trim();
+                  return rn ? rn + "|" + (ln || rn) : "";
+                }).filter(Boolean)
+              : s(body.text).split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+            const lines = entryLines.slice(0, 500);
             if (!lines.length) throw new ApiError(400, "沒有可匯入的名單");
             const summary = { added: 0, skipped: 0, matched: 0, pending: 0, ambiguous: 0 };
             for (const line of lines) {
@@ -6849,7 +6974,29 @@ export default {
             ctx.waitUntil(purgeActivityCache(request, activityId));
             return json({ ok: true, ...r, rosterName, lineName });
           }
-          const busIdMatch = path.match(/^\/api\/admin\/group-count\/bus-members\/(\d+)(\/confirm)?$/);
+                    const busIdMatch = path.match(/^\/api\/admin\/group-count\/bus-members\/(\d+)(\/confirm)?$/);
+          if (busIdMatch && method === "PUT" && !busIdMatch[2]) {
+            const row = await env.DB.prepare("SELECT * FROM activity_bus_members WHERE id=?")
+              .bind(Number(busIdMatch[1])).first();
+            if (!row) throw new ApiError(404, "找不到這筆綁 LINE 名單");
+            const rosterName = (s(body.rosterName).trim() || s(row.roster_name)).slice(0, 100);
+            const lineName = (s(body.lineName).trim() || rosterName).slice(0, 100);
+            const dup = await env.DB.prepare(
+              "SELECT id FROM activity_bus_members WHERE activity_id=? AND roster_name=? AND line_name=? AND id<>?"
+            ).bind(row.activity_id, rosterName, lineName, row.id).first();
+            if (dup) throw new ApiError(409, "已有相同稱呼與 LINE 名稱的另一筆");
+            await env.DB.prepare(
+              "UPDATE activity_bus_members SET roster_name=?,line_name=? WHERE id=?"
+            ).bind(rosterName, lineName, row.id).run();
+            // 已綁定不丟綁定（成員改名也保留 userId）；未綁定改名後立即重配
+            let status = s(row.status) || "pending";
+            if (status !== "matched") {
+              status = await matchBusEntry(env,
+                { id: row.id, activity_id: row.activity_id, roster_name: rosterName, line_name: lineName });
+            }
+            ctx.waitUntil(purgeActivityCache(request, row.activity_id));
+            return json({ ok: true, id: Number(row.id), rosterName, lineName, status });
+          }
           if (busIdMatch && method === "DELETE" && !busIdMatch[2]) {
             const row = await env.DB.prepare("SELECT activity_id FROM activity_bus_members WHERE id=?")
               .bind(Number(busIdMatch[1])).first();
