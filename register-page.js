@@ -17,7 +17,7 @@ function copyText(e) {
 }
 function renderPayInfo() {
   const e = document.getElementById("app"),
-    bankText = [activity.bankName, activity.bankAccount, activity.bankHolder ? "戶名：" + activity.bankHolder : ""].filter(Boolean).join("\n") || activity.bankInfo,
+    bankText = [[activity.bankCode, activity.bankName].filter(Boolean).join(" "), activity.bankAccount, activity.bankHolder ? "戶名：" + activity.bankHolder : ""].filter(Boolean).join("\n") || activity.bankInfo,
     t = bankText
       ? `<div class="field mt-2">\n         <div class="copy-field">\n           <span class="copy-text">${bankText}</span>\n           <button type="button" class="btn btn-ghost" id="copyBankBtn" style="padding: 8px 12px;">📋 複製帳號</button>\n         </div>\n         <div class="notice-box">\n           ⭐ 匯款後請記得點下方按鈕進行「已支付登記」並填寫帳號後 5 碼。\n         </div>\n       </div>`
       : '<div class="text-small" style="color:#999;">主辦人尚未設定匯款帳號資訊。</div>',

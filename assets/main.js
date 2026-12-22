@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-171";
+const ASSETS_VERSION = "20261222-172";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -238,6 +238,7 @@ async function mergePrivateActivityFields(list) {
     try {
       const r = await cfApi(`/api/activities/${encodeURIComponent(a.id)}/payment`, { auth: true });
       a.bankInfo = r.bankInfo || "";
+      a.bankCode = r.bankCode || "";
       a.bankName = r.bankName || "";
       a.bankAccount = r.bankAccount || "";
       a.bankHolder = r.bankHolder || "";
@@ -316,6 +317,7 @@ function normalizeActivity(raw) {
     organizerLineUrl: raw.organizerLineUrl || raw.organizer_line_url || "",
     groupUrl: raw.groupUrl || raw.group_url || "",
     bankInfo: raw.bankInfo || raw.bank_info || "",
+    bankCode: raw.bankCode || raw.bank_code || "",
     bankName: raw.bankName || raw.bank_name || "",
     bankAccount: raw.bankAccount || raw.bank_account || "",
     bankHolder: raw.bankHolder || raw.bank_holder || "",
@@ -1737,6 +1739,7 @@ async function fillPaymentInfo(activity) {
   try {
     const r = await cfApi(`/api/activities/${encodeURIComponent(activity.id)}/payment`, { auth: true });
     activity.bankInfo = r.bankInfo || "";
+    activity.bankCode = r.bankCode || "";
     activity.bankName = r.bankName || "";
     activity.bankAccount = r.bankAccount || "";
     activity.bankHolder = r.bankHolder || "";
@@ -1776,6 +1779,7 @@ function buildPaymentNoticeBubble(activity) {
   const payFormUrl = registerUrl(activity.id, "payForm");
   const payAdminUrl = registerUrl(activity.id, "payAdmin");
   const payShareUrl = registerUrl(activity.id, "payShare");
+  const bankCode = String(activity.bankCode || "").trim();
   const bankName = String(activity.bankName || "").trim();
   const bankAccount = String(activity.bankAccount || "").trim();
   const bankHolder = String(activity.bankHolder || "").trim();
@@ -1812,15 +1816,16 @@ function buildPaymentNoticeBubble(activity) {
     btn("✏️ 登記匯款後 5 碼", { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"),
   ]);
   const bankLines = [];
-  if (bankName || bankAccount || bankHolder) {
-    if (bankName) bankLines.push(txt(bankName.slice(0, 60), { size: "sm", margin: "md" }));
+  if (bankCode || bankName || bankAccount || bankHolder) {
+    const bankTitle = [bankCode, bankName].filter(Boolean).join(" ");
+    if (bankTitle) bankLines.push(txt(bankTitle.slice(0, 60), { size: "sm", margin: "md" }));
     if (bankAccount) bankLines.push(txt(bankAccount.slice(0, 40),
       { size: "lg", weight: "bold", color: "#111111", margin: "sm" }));
     if (bankHolder) bankLines.push(txt(`戶名：${bankHolder.slice(0, 40)}`, { size: "sm", margin: "sm" }));
   } else if (bankInfo) {
     bankLines.push(txt(bankInfo.slice(0, 500), { size: "sm", margin: "md" }));
   } else {
-    bankLines.push(txt("尚未設定匯款帳號，請管理者到活動編輯填寫「匯款銀行／帳號／戶名」。",
+    bankLines.push(txt("尚未設定匯款帳號，請管理者到活動編輯填寫「匯款銀行代號／名稱／帳號／戶名」。",
       { size: "sm", color: "#8a8a8a", margin: "md" }));
   }
   const page2Buttons = [];
@@ -1881,7 +1886,7 @@ async function sharePaymentNotice(activity) {
     alert("目前環境不支援 LINE 分享");
     return;
   }
-  await fillPaymentInfo(activity); // 補 bank_name/account/holder/bank_info（公開物件不含）
+  await fillPaymentInfo(activity); // 補 bank_code/name/account/holder/bank_info（公開物件不含）
   try {
     await liff.shareTargetPicker([
       { type: "flex", altText: `【匯款通知】${activity.title}`, contents: buildPaymentNoticeBubble(activity) },

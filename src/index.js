@@ -166,12 +166,12 @@ const ACTIVITY_SELECT = `SELECT a.*,
 async function getActivityRow(env, id) {
   return env.DB.prepare(`${ACTIVITY_SELECT} WHERE a.id=?`).bind(id).first();
 }
-// 匯款結構化欄位（v162）：bank_name/bank_account/bank_holder，自動加欄免跑 SQL；
+// 匯款結構化欄位（v162、v172 加 bank_code）：bank_code/bank_name/bank_account/bank_holder，自動加欄免跑 SQL；
 // bank_info 自由文字保留相容，新欄位有值優先。公開物件仍不含這些私密欄位。
 async function ensureActivityBankColumns(env) {
   const cols = await env.DB.prepare("PRAGMA table_info(activities)").all();
   const names = new Set((cols.results || []).map((c) => c.name));
-  for (const col of ["bank_name", "bank_account", "bank_holder"]) {
+  for (const col of ["bank_code", "bank_name", "bank_account", "bank_holder"]) {
     if (!names.has(col)) {
       await env.DB.prepare(`ALTER TABLE activities ADD COLUMN ${col} TEXT DEFAULT ''`).run();
     }
@@ -189,6 +189,7 @@ const FIELD_MAP = {
   organizerName: "organizer_name", organizer_name: "organizer_name",
   organizerLineUrl: "organizer_line_url", organizer_line_url: "organizer_line_url",
   groupUrl: "group_url", group_url: "group_url", bankInfo: "bank_info", bank_info: "bank_info",
+  bankCode: "bank_code", bank_code: "bank_code",
   bankName: "bank_name", bank_name: "bank_name",
   bankAccount: "bank_account", bank_account: "bank_account",
   bankHolder: "bank_holder", bank_holder: "bank_holder",
@@ -1387,6 +1388,7 @@ function paymentFlexCarousel(env, act) {
   const payFormUrl = `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=payForm`;
   const payAdminUrl = `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=payAdmin`;
   const payShareUrl = `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=payShare`;
+  const bankCode = s(act.bank_code).trim();
   const bankName = s(act.bank_name).trim();
   const bankAccount = s(act.bank_account).trim();
   const bankHolder = s(act.bank_holder).trim();
@@ -1419,15 +1421,16 @@ function paymentFlexCarousel(env, act) {
   ]);
   // 第2頁 匯款說明
   const bankLines = [];
-  if (bankName || bankAccount || bankHolder) {
-    if (bankName) bankLines.push(txt(bankName.slice(0, 60), { size: "sm", margin: "md" }));
+  if (bankCode || bankName || bankAccount || bankHolder) {
+    const bankTitle = [bankCode, bankName].filter(Boolean).join(" ");
+    if (bankTitle) bankLines.push(txt(bankTitle.slice(0, 60), { size: "sm", margin: "md" }));
     if (bankAccount) bankLines.push(txt(bankAccount.slice(0, 40),
       { size: "lg", weight: "bold", color: "#111111", margin: "sm" }));
     if (bankHolder) bankLines.push(txt(`戶名：${bankHolder.slice(0, 40)}`, { size: "sm", margin: "sm" }));
   } else if (bankInfo) {
     bankLines.push(txt(bankInfo.slice(0, 500), { size: "sm", margin: "md" }));
   } else {
-    bankLines.push(txt("尚未設定匯款帳號，請管理者到活動編輯填寫「匯款銀行／帳號／戶名」。",
+    bankLines.push(txt("尚未設定匯款帳號，請管理者到活動編輯填寫「匯款銀行代號／名稱／帳號／戶名」。",
       { size: "sm", color: "#8a8a8a", margin: "md" }));
   }
   const page2Buttons = [];
@@ -1486,7 +1489,7 @@ function paymentFlexCarousel(env, act) {
 }
 function paymentCommandText(env, act) {
   const price = s(act.price).trim();
-  const structured = [s(act.bank_name).trim(), s(act.bank_account).trim(),
+  const structured = [[s(act.bank_code).trim(), s(act.bank_name).trim()].filter(Boolean).join(" "), s(act.bank_account).trim(),
     s(act.bank_holder).trim() ? `戶名：${s(act.bank_holder).trim()}` : ""].filter(Boolean).join("\n");
   const bank = structured || s(act.bank_info).trim();
   return `💰 ${s(act.title)}\n${price ? `應付費用 NT$ ${price}\n` : ""}` +
@@ -5245,7 +5248,7 @@ export default {
             createdAt: formatTaipei(p.created_at), updatedAt: formatTaipei(p.updated_at),
           } : null,
           bankInfo: s(act.bank_info), groupUrl: s(act.group_url),
-          bankName: s(act.bank_name), bankAccount: s(act.bank_account), bankHolder: s(act.bank_holder),
+          bankCode: s(act.bank_code), bankName: s(act.bank_name), bankAccount: s(act.bank_account), bankHolder: s(act.bank_holder),
         });
       }
       if (method === "POST" && path === "/api/visits") {
