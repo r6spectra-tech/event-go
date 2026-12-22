@@ -291,7 +291,7 @@ window.PAGES["bbq"] = {
         <div class="bbq-body">
           ${t.members.map((m) => `<div class="bbq-member">
             <span class="bbq-av">${initial(m.displayName)}</span>
-            <span class="nm">${escHtml(m.displayName)}${m.isCaptain ? (String(m.userId).startsWith("bbq-placeholder-") ? " 👑 隊長（待本人加入）" : " 👑 隊長") : ""}${m.isGrill ? " 🔥 烤手" : ""}${m.qty > 1 ? ` ＋${m.qty - 1} 同行${m.companionNote ? `（${escHtml(m.companionNote)}）` : ""}` : ""}</span>
+            <span class="nm">${escHtml(m.displayName)}${m.isCaptain ? (String(m.userId).startsWith("bbq-placeholder-") ? " 👑 隊長（待本人加入）" : " 👑 隊長") : ""}${m.isGrill ? " 🔥 烤手" : ""}${m.qty > 1 ? ` ＋${m.qty - 1} 同行${m.companionNote ? `（${escHtml(m.companionNote)}）` : ""}` : ""}${m.isProxyAdded ? ` <span style="font-size:.72rem;color:#8a7f63;">管理者代加入</span>` : ""}</span>
             ${(canManage || m.userId === profile.userId) && !data.locked
               ? `<button type="button" class="bbq-kick" data-grill="${escHtml(m.userId)}">${m.isGrill ? "取消烤手" : "標烤手"}</button>` : ""}
             ${canManage && !m.isCaptain && (!data.locked || data.isManager)
@@ -320,6 +320,9 @@ window.PAGES["bbq"] = {
             <button type="button" class="bbq-btn" id="bbqLockBtn">${t.locked ? "🔓 解鎖招募" : "🔒 鎖隊（停止招募）"}</button>
             <button type="button" class="bbq-btn" id="bbqDissolveBtn">解散隊伍</button>
           </div>` : ""}
+          ${data.isManager ? `<div class="bbq-btnrow">
+            <button type="button" class="bbq-btn dark" id="bbqProxyJoinBtn">＋ 代加入成員（管理者）</button>
+          </div><div id="bbqProxyJoinPanel"></div>` : ""}
         </div>`;
       document.getElementById("bbqBack").addEventListener("click", () => { view = "list"; render(); });
       const qtyVal = document.getElementById("bbqQtyVal");
@@ -377,6 +380,72 @@ window.PAGES["bbq"] = {
       const lockBtn = document.getElementById("bbqLockBtn");
       if (lockBtn) lockBtn.addEventListener("click", () =>
         act(() => bbqApi(activityId, "/" + encodeURIComponent(t.id) + "/lock", "POST", { locked: !t.locked })));
+      const proxyJoinBtn = document.getElementById("bbqProxyJoinBtn");
+      if (proxyJoinBtn) proxyJoinBtn.addEventListener("click", () => {
+        const panel = document.getElementById("bbqProxyJoinPanel");
+        if (panel.innerHTML) { panel.innerHTML = ""; return; }
+        let selected = null, pqty = 1, timer = null;
+        panel.innerHTML = `<div class="bbq-merge" style="margin-top:12px;">
+          <b>代加入成員到這隊</b>
+          <p class="bbq-small">搜尋報名者／群組成員／已知使用者；已在其他隊的人不能代加入（不自動換隊）。找不到人可只填名字佔位。</p>
+          <input class="bbq-search" id="bbqPjSearch" type="search" placeholder="🔍 搜尋名字">
+          <div id="bbqPjList" style="margin-top:10px;"><p class="bbq-note">讀取候選名單中…</p></div>
+          <input class="bbq-input" id="bbqPjPlaceholder" maxlength="50" placeholder="或只填名字佔位加入">
+          <span class="bbq-label">同行者（整組加入）</span>
+          <div class="bbq-stepper"><button type="button" id="bbqPjMinus">−</button>
+            <b id="bbqPjQtyVal">1 人</b><button type="button" id="bbqPjPlus">＋</button></div>
+          <input class="bbq-input" id="bbqPjCompanion" maxlength="100" style="margin-top:10px;" placeholder="同行者名字（選填）">
+          <p class="bbq-msg" id="bbqPjMsg"></p>
+          <div class="bbq-btnrow"><button type="button" class="bbq-btn primary" id="bbqPjSubmit">代加入這隊</button></div>
+        </div>`;
+        const listEl = document.getElementById("bbqPjList");
+        async function loadCands(q) {
+          try {
+            const r = await bbqApi(activityId, "/candidates" + (q ? "?q=" + encodeURIComponent(q) : ""), "GET", null);
+            const list = r.candidates || [];
+            listEl.innerHTML = list.length ? list.map((c) =>
+              `<button type="button" class="bbq-cand" data-pjcand="${escHtml(c.userId)}" data-name="${escHtml(c.displayName)}" ${c.inTeamName ? "disabled" : ""}>
+                <span class="bbq-av">${initial(c.displayName)}</span><span>${escHtml(c.displayName)}</span>
+                <span class="src">${c.inTeamName ? `已在第 ${c.inTeamSeq} 組` : c.sources.map(escHtml).join("・")}</span></button>`).join("")
+              : `<p class="bbq-note">找不到這個人，可在下方只填名字佔位加入。</p>`;
+            listEl.querySelectorAll("[data-pjcand]").forEach((b) => b.addEventListener("click", () => {
+              selected = { userId: b.dataset.pjcand, displayName: b.dataset.name };
+              document.getElementById("bbqPjPlaceholder").value = "";
+              listEl.querySelectorAll("[data-pjcand]").forEach((x) => x.classList.toggle("on", x === b));
+            }));
+          } catch (e) { listEl.innerHTML = `<p class="bbq-note">候選名單讀取失敗：${escHtml(e.message || e)}</p>`; }
+        }
+        loadCands("");
+        document.getElementById("bbqPjSearch").addEventListener("input", (e) => {
+          clearTimeout(timer); timer = setTimeout(() => loadCands(e.target.value.trim()), 300);
+        });
+        document.getElementById("bbqPjPlaceholder").addEventListener("input", (e) => {
+          if (e.target.value.trim()) { selected = null;
+            listEl.querySelectorAll("[data-pjcand]").forEach((x) => x.classList.remove("on")); }
+        });
+        const qtyVal2 = document.getElementById("bbqPjQtyVal");
+        document.getElementById("bbqPjMinus").addEventListener("click", () => {
+          pqty = Math.max(1, pqty - 1); qtyVal2.textContent = pqty + " 人"; });
+        document.getElementById("bbqPjPlus").addEventListener("click", () => {
+          pqty = Math.min(4, pqty + 1); qtyVal2.textContent = pqty + " 人"; });
+        document.getElementById("bbqPjSubmit").addEventListener("click", async (e) => {
+          const ph = document.getElementById("bbqPjPlaceholder").value.trim();
+          const msg = document.getElementById("bbqPjMsg");
+          if (!selected && !ph) { msg.textContent = "請先選擇成員，或填名字佔位加入"; return; }
+          e.target.disabled = true;
+          try {
+            data = await bbqApi(activityId, "/" + encodeURIComponent(t.id) + "/proxy-join", "POST", {
+              userId: selected ? selected.userId : "",
+              displayName: selected ? selected.displayName : ph,
+              qty: pqty,
+              companionNote: document.getElementById("bbqPjCompanion").value.trim(),
+              managerName: profile.displayName,
+            });
+            render();
+          } catch (err) { msg.textContent = err.message || String(err); e.target.disabled = false; }
+        });
+        panel.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
       const dissolveBtn = document.getElementById("bbqDissolveBtn");
       if (dissolveBtn) dissolveBtn.addEventListener("click", () => {
         if (!confirm("解散這隊？全員會被移出。")) return;
