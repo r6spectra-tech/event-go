@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-160";
+const ASSETS_VERSION = "20261222-161";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1348,7 +1348,7 @@ async function sharePoll(activity, poll) {
 }
 
 
-// ---------- 烤肉組隊（自由參加、開隊招募、每隊上限 10 人） ----------
+// ---------- 烤肉組隊（自由參加、開隊招募、上限預設 10 人、隊長可調至 12 人） ----------
 function bbqUrl(activityId, teamId) {
   return `https://liff.line.me/${RUNTIME.liffId}/index.html?page=bbq&activityId=${encodeURIComponent(activityId)}${teamId ? `&teamId=${encodeURIComponent(teamId)}` : ""}`;
 }

@@ -1,5 +1,5 @@
 /* 頁面：bbq（烤肉組隊）?page=bbq&activityId=xx[&teamId=yy]
-   自由參加：點「我要組隊」開隊當隊長，其他人點「加入」，每隊上限 10 人。
+   自由參加：點「我要組隊」開隊當隊長，其他人點「加入」，上限預設 10 人、隊長可調至 12 人。
    直接加入不用批准、隊長可踢人、+N 同行者整組綁定（後端原子檢查容量）。 */
 window.PAGES = window.PAGES || {};
 window.PAGES["bbq"] = {
@@ -91,7 +91,7 @@ window.PAGES["bbq"] = {
         <div class="bbq-stats">
           <div class="bbq-stat"><b>${data.totalPeople}</b><span>已組隊人數</span></div>
           <div class="bbq-stat"><b>${data.teamCount}</b><span>隊伍</span></div>
-          <div class="bbq-stat"><b>10</b><span>每隊上限</span></div>
+          <div class="bbq-stat"><b>12</b><span>每隊上限（隊長決定）</span></div>
         </div></div>`;
     }
     function teamCard(t) {
@@ -208,7 +208,7 @@ window.PAGES["bbq"] = {
       <div class="bbq-body">
         <span class="bbq-label">隊名</span>
         <input class="bbq-input" id="bbqName" maxlength="40" value="${escHtml(isEdit ? team.name : ((profile.displayName || "我") + "的烤肉隊"))}">
-        <span class="bbq-label">每隊上限（最多 10 人）</span>
+        <span class="bbq-label">每隊上限（預設 10 人，隊長可調至 12 人）</span>
         <div class="bbq-stepper"><button type="button" id="bbqCapMinus">−</button>
           <b id="bbqCapVal">${isEdit ? team.capacity : 10} 人</b>
           <button type="button" id="bbqCapPlus">＋</button></div>
@@ -238,7 +238,7 @@ window.PAGES["bbq"] = {
         capacity = Math.max(team ? team.total : 1, capacity - 1); capVal.textContent = capacity + " 人";
       });
       document.getElementById("bbqCapPlus").addEventListener("click", () => {
-        capacity = Math.min(10, capacity + 1); capVal.textContent = capacity + " 人";
+        capacity = Math.min(12, capacity + 1); capVal.textContent = capacity + " 人";
       });
       document.getElementById("bbqOpenToggle").addEventListener("click", () => {
         isOpen = !isOpen;
@@ -469,7 +469,7 @@ window.PAGES["bbq"] = {
         <input class="bbq-input" id="bbqPlaceholderName" maxlength="50" placeholder="例如：阿清（還沒登入過系統）">
         <span class="bbq-label">隊名</span>
         <input class="bbq-input" id="bbqName" maxlength="40" placeholder="選隊長後自動帶入">
-        <span class="bbq-label">每隊上限（最多 10 人）</span>
+        <span class="bbq-label">每隊上限（預設 10 人，隊長可調至 12 人）</span>
         <div class="bbq-stepper"><button type="button" id="bbqCapMinus">−</button>
           <b id="bbqCapVal">10 人</b><button type="button" id="bbqCapPlus">＋</button></div>
         <span class="bbq-label">公開招募</span>
@@ -534,7 +534,7 @@ window.PAGES["bbq"] = {
         capacity = Math.max(1, capacity - 1); capVal.textContent = capacity + " 人";
       });
       document.getElementById("bbqCapPlus").addEventListener("click", () => {
-        capacity = Math.min(10, capacity + 1); capVal.textContent = capacity + " 人";
+        capacity = Math.min(12, capacity + 1); capVal.textContent = capacity + " 人";
       });
       document.getElementById("bbqOpenToggle").addEventListener("click", () => {
         isOpen = !isOpen;

@@ -1272,7 +1272,7 @@ function bbqOverviewFlex(env, act, data) {
       action: { type: "uri", label: "查看隊伍／我要組隊", uri: bbqListUrl(env, act) } } ] };
   if (!data.teams.length) {
     return entryFlexBubble(env, { title: "🔥 烤肉組隊", act, hero: false,
-      desc: "目前還沒有隊伍。自由參加，想烤的點下面開第一隊，其他人再點加入（每隊上限 10 人）。",
+      desc: "目前還沒有隊伍。自由參加，想烤的點下面開第一隊，其他人再點加入（上限預設 10 人、隊長可調至 12 人）。",
       buttons: [{ label: "我要組隊", color: "#EF6C2A", uri: bbqListUrl(env, act) }] });
   }
   const perPage = 8;
@@ -1287,7 +1287,7 @@ function bbqOverviewFlex(env, act, data) {
     if (p === 0) {
       contents.push(txt((s(act.title) || "旅行活動").slice(0, 100),
         { size: "md", weight: "bold" }));
-      contents.push(txt(`已組隊 ${data.totalPeople} 人・${data.teams.length} 隊（自由參加，每隊上限 10 人）${data.locked ? "・🔒 組隊已鎖定" : ""}`,
+      contents.push(txt(`已組隊 ${data.totalPeople} 人・${data.teams.length} 隊（自由參加，上限預設 10 人、隊長可調至 12 人）${data.locked ? "・🔒 組隊已鎖定" : ""}`,
         { size: "sm", color: "#B3541E", weight: "bold" }));
       contents.push(txt("輸入 /烤肉1 看第 1 組成員（數字換組別）",
         { size: "xs", color: "#8a8a8a" }));
@@ -2239,7 +2239,7 @@ async function handleLineWebhook(request, env, ctx) {
 
 
 
-// ---------- 烤肉組隊（自由參加、開隊招募、每隊上限 10 人） ----------
+// ---------- 烤肉組隊（自由參加、開隊招募、上限預設 10 人、隊長可調至 12 人） ----------
 // 一人同時只能在一隊（bbq_members UNIQUE(activity_id,user_id)）；
 // +N 同行者整組綁定（qty=含自己人數），加入/換隊用單一條件式 INSERT/UPDATE
 // 原子檢查容量，兩人搶最後一位不會超額。表自動建立，免跑 SQL。
@@ -2368,7 +2368,8 @@ function bbqNormTags(raw) {
 function bbqNormCapacity(raw, fallback) {
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n)) return fallback;
-  return Math.max(1, Math.min(10, n));
+  if (n > 12) throw new ApiError(400, "每隊上限最多 12 人");
+  return Math.max(1, n);
 }
 async function handleBbq(request, env, activityId, seg, method, body) {
   const user = await authenticate(request, env);
