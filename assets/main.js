@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-161";
+const ASSETS_VERSION = "20261222-162";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -237,6 +237,9 @@ async function mergePrivateActivityFields(list) {
     try {
       const r = await cfApi(`/api/activities/${encodeURIComponent(a.id)}/payment`, { auth: true });
       a.bankInfo = r.bankInfo || "";
+      a.bankName = r.bankName || "";
+      a.bankAccount = r.bankAccount || "";
+      a.bankHolder = r.bankHolder || "";
       a.groupUrl = r.groupUrl || "";
     } catch (e) { /* 補不到就留空，編輯頁存檔前使用者看得到 */ }
   }));
@@ -312,6 +315,9 @@ function normalizeActivity(raw) {
     organizerLineUrl: raw.organizerLineUrl || raw.organizer_line_url || "",
     groupUrl: raw.groupUrl || raw.group_url || "",
     bankInfo: raw.bankInfo || raw.bank_info || "",
+    bankName: raw.bankName || raw.bank_name || "",
+    bankAccount: raw.bankAccount || raw.bank_account || "",
+    bankHolder: raw.bankHolder || raw.bank_holder || "",
   };
 }
 
@@ -1589,6 +1595,9 @@ async function fillPaymentInfo(activity) {
   try {
     const r = await cfApi(`/api/activities/${encodeURIComponent(activity.id)}/payment`, { auth: true });
     activity.bankInfo = r.bankInfo || "";
+    activity.bankName = r.bankName || "";
+    activity.bankAccount = r.bankAccount || "";
+    activity.bankHolder = r.bankHolder || "";
     activity.groupUrl = r.groupUrl || "";
   } catch (e) { console.warn("讀取匯款資訊失敗", e); }
   return activity;
@@ -1598,9 +1607,9 @@ async function apiGetPayments(requestedBy, activityId) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/payments`, { auth: true });
 }
 
-async function apiSubmitPayment(activityId, userId, displayName, method, last4) {
+async function apiSubmitPayment(activityId, userId, displayName, method, last5) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/payment`,
-    { method: "PUT", auth: true, body: { displayName, method, last4 } });
+    { method: "PUT", auth: true, body: { displayName, method, last5, last4: last5 } });
 }
 
 // register.html 用，跟 detailUrl() 同樣邏輯（liff.line.me 帶路徑格式，已經實測過可以正常運作）

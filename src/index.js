@@ -166,6 +166,17 @@ const ACTIVITY_SELECT = `SELECT a.*,
 async function getActivityRow(env, id) {
   return env.DB.prepare(`${ACTIVITY_SELECT} WHERE a.id=?`).bind(id).first();
 }
+// 匯款結構化欄位（v162）：bank_name/bank_account/bank_holder，自動加欄免跑 SQL；
+// bank_info 自由文字保留相容，新欄位有值優先。公開物件仍不含這些私密欄位。
+async function ensureActivityBankColumns(env) {
+  const cols = await env.DB.prepare("PRAGMA table_info(activities)").all();
+  const names = new Set((cols.results || []).map((c) => c.name));
+  for (const col of ["bank_name", "bank_account", "bank_holder"]) {
+    if (!names.has(col)) {
+      await env.DB.prepare(`ALTER TABLE activities ADD COLUMN ${col} TEXT DEFAULT ''`).run();
+    }
+  }
+}
 
 // 前端/GAS 兩種欄名都接受：camelCase（前端物件）與 snake_case（Sheet 表頭）
 const FIELD_MAP = {
@@ -178,6 +189,9 @@ const FIELD_MAP = {
   organizerName: "organizer_name", organizer_name: "organizer_name",
   organizerLineUrl: "organizer_line_url", organizer_line_url: "organizer_line_url",
   groupUrl: "group_url", group_url: "group_url", bankInfo: "bank_info", bank_info: "bank_info",
+  bankName: "bank_name", bank_name: "bank_name",
+  bankAccount: "bank_account", bank_account: "bank_account",
+  bankHolder: "bank_holder", bank_holder: "bank_holder",
   baselineJoined: "baseline_joined", baseline_joined: "baseline_joined",
 };
 function activityFieldsFromBody(body) {
@@ -1350,6 +1364,117 @@ function bbqTeamText(env, act, t) {
   return `🍖 第 ${t.seq} 組・${s(t.name)}\n隊長 ${s(t.captainName)}・${t.total}/${t.capacity}・${bbqTeamStatus(t)}\n${members}\n` +
     liffUrl(env, `page=bbq&activityId=${encodeURIComponent(act.id)}&teamId=${encodeURIComponent(t.id)}`);
 }
+
+// /繳費 3 頁 carousel（v162）：總覽／匯款說明（clipboard 複製帳號）／線上支付。
+// 只在綁定群組或 /測試 一對一回覆，未綁定不露繳費內容（呼叫端已擋）。
+function paymentAccountDigits(act) {
+  const structured = s(act.bank_account).replace(/\D/g, "");
+  if (structured) return structured;
+  // fallback：bank_info 自由文字解析最長數字串（去掉分隔符後 >=8 碼才當帳號）
+  const runs = s(act.bank_info).match(/\d[\d\s-]*\d|\d/g) || [];
+  const digits = runs.map((x) => x.replace(/\D/g, "")).filter((x) => x.length >= 8)
+    .sort((a, b) => b.length - a.length);
+  return digits[0] || "";
+}
+function paymentFlexCarousel(env, act) {
+  const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
+  const title = (s(act.title) || "旅行活動").slice(0, 100);
+  const price = s(act.price).trim();
+  const feeText = price ? `應付費用 NT$ ${price}` : "應付費用：尚未設定";
+  const detailUrl = liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`);
+  const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+  const payFormUrl = `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=payForm`;
+  const bankName = s(act.bank_name).trim();
+  const bankAccount = s(act.bank_account).trim();
+  const bankHolder = s(act.bank_holder).trim();
+  const bankInfo = s(act.bank_info).trim();
+  const digits = paymentAccountDigits(act);
+  const organizerLineUrl = s(act.organizer_line_url).trim();
+  const btn = (label, action, style, color) => ({ type: "button", style: style || "primary",
+    ...(color ? { color } : {}), height: "sm", action });
+  const bubble = (contents, buttons) => ({ type: "bubble", size: "mega",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: buttons } });
+  const wayBox = (head, sub) => ({ type: "box", layout: "vertical", margin: "md",
+    backgroundColor: "#F6F8FB", cornerRadius: "12px", paddingAll: "12px", contents: [
+      txt(head, { size: "sm", weight: "bold", color: "#17233D" }),
+      txt(sub, { size: "xs", color: "#8a8a8a", margin: "xs" }),
+    ] });
+  // 第1頁 總覽
+  const sub = [s(act.area), s(act.date_text)].filter(Boolean).join("｜");
+  const page1 = bubble([
+    txt("💰 繳費資訊", { weight: "bold", size: "lg", color: "#17233D" }),
+    txt(title, { size: "md", weight: "bold" }),
+    sub ? txt(sub.slice(0, 100), { size: "sm", color: "#8a8a8a" }) : null,
+    txt(feeText, { size: "md", weight: "bold", color: "#17233D", margin: "md" }),
+    wayBox("🏦 匯款", "第 2 頁：帳號、複製、登記後 5 碼 →"),
+    wayBox("📱 線上支付", "第 3 頁：LINE Pay 轉帳給主辦人 →"),
+    txt("往右滑選擇繳費方式。", { size: "xs", color: "#8a8a8a", margin: "md" }),
+  ].filter(Boolean), [
+    btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detailUrl }, "secondary"),
+  ]);
+  // 第2頁 匯款說明
+  const bankLines = [];
+  if (bankName || bankAccount || bankHolder) {
+    if (bankName) bankLines.push(txt(bankName.slice(0, 60), { size: "sm", margin: "md" }));
+    if (bankAccount) bankLines.push(txt(bankAccount.slice(0, 40),
+      { size: "lg", weight: "bold", color: "#111111", margin: "sm" }));
+    if (bankHolder) bankLines.push(txt(`戶名：${bankHolder.slice(0, 40)}`, { size: "sm", margin: "sm" }));
+  } else if (bankInfo) {
+    bankLines.push(txt(bankInfo.slice(0, 500), { size: "sm", margin: "md" }));
+  } else {
+    bankLines.push(txt("尚未設定匯款帳號，請管理者到活動編輯填寫「匯款銀行／帳號／戶名」。",
+      { size: "sm", color: "#8a8a8a", margin: "md" }));
+  }
+  const page2Buttons = [];
+  if (digits) {
+    page2Buttons.push(btn("📋 複製匯款帳號",
+      { type: "clipboard", label: "📋 複製匯款帳號", clipboardText: digits }, "primary", "#17233D"));
+  }
+  page2Buttons.push(btn("✏️ 登記匯款後 5 碼",
+    { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"));
+  const page2 = bubble([
+    txt("🏦 匯款說明", { weight: "bold", size: "lg", color: "#17233D" }),
+    txt(title, { size: "sm", color: "#333333" }),
+    txt(feeText, { size: "xs", color: "#8a8a8a" }),
+    { type: "separator", margin: "md" },
+    ...bankLines,
+    txt("匯款後請登記帳號後 5 碼，方便對帳。", { size: "xs", color: "#8a8a8a", margin: "md" }),
+    !digits && (bankInfo || bankAccount)
+      ? txt("複製帳號：點「登記匯款後 5 碼」進支付說明頁複製，或長按上方文字複製。",
+          { size: "xs", color: "#8a8a8a", margin: "sm" }) : null,
+  ].filter(Boolean), page2Buttons);
+  // 第3頁 線上支付
+  const page3 = bubble([
+    txt("📱 線上支付", { weight: "bold", size: "lg", color: "#17233D" }),
+    txt(title, { size: "sm", color: "#333333" }),
+    txt(feeText, { size: "xs", color: "#8a8a8a" }),
+    { type: "separator", margin: "md" },
+    txt("LINE Pay 轉帳給主辦人", { size: "md", weight: "bold", color: "#17233D", margin: "md" }),
+    organizerLineUrl
+      ? txt("點下方按鈕前往主辦人 LINE，使用 LINE Pay 轉帳支付。", { size: "sm", margin: "sm" })
+      : txt("尚未設定主辦人 LINE 連結，請管理者到活動編輯填寫「主辦人 LINE 加好友連結」。",
+          { size: "sm", color: "#8a8a8a", margin: "sm" }),
+    txt("要先加主辦人 LINE 好友，才能進行轉帳。", { size: "xs", color: "#8a8a8a", margin: "md" }),
+  ], organizerLineUrl ? [
+    btn("主辦人 LINE（LINE Pay）",
+      { type: "uri", label: "主辦人 LINE（LINE Pay）", uri: organizerLineUrl }, "primary", "#06C755"),
+  ] : [
+    btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detailUrl }, "secondary"),
+  ]);
+  return { type: "carousel", contents: [page1, page2, page3] };
+}
+function paymentCommandText(env, act) {
+  const price = s(act.price).trim();
+  const structured = [s(act.bank_name).trim(), s(act.bank_account).trim(),
+    s(act.bank_holder).trim() ? `戶名：${s(act.bank_holder).trim()}` : ""].filter(Boolean).join("\n");
+  const bank = structured || s(act.bank_info).trim();
+  return `💰 ${s(act.title)}\n${price ? `應付費用 NT$ ${price}\n` : ""}` +
+    (bank ? `匯款說明：\n${bank}\n匯款後請登記帳號後 5 碼。\n` : "匯款帳號尚未設定。\n") +
+    (s(act.organizer_line_url).trim()
+      ? `線上支付：LINE Pay 轉帳給主辦人（要先加主辦人 LINE 好友）${s(act.organizer_line_url).trim()}\n` : "") +
+    liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`);
+}
 function checkinEntryBubble(env, act, round) {
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
   return entryFlexBubble(env, { title: "🚌 上車報到", act,
@@ -2024,8 +2149,8 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      // /繳費：綁定活動群組專用（/測試 模式一對一可用）；繳費資訊用既有私密欄位
-      // bank_info（活動編輯「匯款銀行／帳號」）＋ price，未綁定不回任何繳費內容。
+      // /繳費：綁定活動群組專用（/測試 模式一對一可用）；回 3 頁 carousel
+      // （總覽／匯款說明含 clipboard 複製帳號／線上支付），未綁定不回任何繳費內容。
       if (cmd === "/繳費") {
         let boundAct = null;
         try {
@@ -2033,26 +2158,10 @@ async function handleLineWebhook(request, env, ctx) {
           if (!boundAct) {
             await replyUnboundGroup(env, ev.replyToken, "繳費");
           } else {
-            const price = s(boundAct.price).trim();
-            const bankInfo = s(boundAct.bank_info).trim();
-            const detailUrl = liffUrl(env, `page=detail&id=${encodeURIComponent(boundAct.id)}`);
-            if (!price && !bankInfo) {
-              await replyFlexOrText(env, ev.replyToken, "繳費資訊尚未設定",
-                entryFlexBubble(env, { title: "💰 繳費資訊", act: boundAct, hero: false,
-                  desc: "尚未設定繳費資訊。請管理者到活動編輯填寫「費用」與「匯款銀行／帳號」後再輸入 /繳費。",
-                  buttons: [{ label: "查看活動詳情", uri: detailUrl }] }),
-                `💰 ${s(boundAct.title)}\n尚未設定繳費資訊，請管理者到活動編輯填寫後再輸入 /繳費。\n${detailUrl}`);
-            } else {
-              const lines = [
-                price ? `費用：NT$ ${price}` : "",
-                bankInfo ? `繳費資訊：\n${bankInfo}` : "繳費資訊：尚未設定（請管理者到活動編輯填寫「匯款銀行／帳號」）",
-              ].filter(Boolean).join("\n\n");
-              await replyFlexOrText(env, ev.replyToken, "繳費資訊",
-                entryFlexBubble(env, { title: "💰 繳費資訊", act: boundAct, hero: false,
-                  desc: lines.slice(0, 2000),
-                  buttons: [{ label: "查看活動詳情", uri: detailUrl }] }),
-                `💰 ${s(boundAct.title)}\n${lines}\n${detailUrl}`);
-            }
+            await ensureActivityBankColumns(env).catch(() => {});
+            const act = (await getActivityRow(env, boundAct.id)) || boundAct;
+            await replyFlexOrText(env, ev.replyToken, "繳費資訊",
+              paymentFlexCarousel(env, act), paymentCommandText(env, act));
           }
         } catch (e) {
           console.error("payment command failed", String(e && e.message || e));
@@ -4843,6 +4952,12 @@ export default {
         if (!act) throw new ApiError(404, "找不到這個活動");
         if (method === "PUT") {
           if (!body.method) throw new ApiError(400, "缺少必要欄位");
+          // v162 登記改後 5 碼：欄位仍存 payments.last4（舊 4 碼資料照原值顯示），
+          // 新送出 transfer 必須 5 位數字；body.last5 優先、last4 相容舊前端。
+          const last5 = s(body.last5 !== undefined ? body.last5 : body.last4).trim();
+          if (s(body.method) === "transfer" && !/^\d{5}$/.test(last5)) {
+            throw new ApiError(400, "請輸入正確的銀行帳號後 5 碼（5 位數字）");
+          }
           const existing = await env.DB.prepare("SELECT 1 AS x FROM payments WHERE activity_id=? AND user_id=?")
             .bind(id, user.userId).first();
           await env.DB.prepare(
@@ -4850,7 +4965,8 @@ export default {
              VALUES (?,?,?,?,?,?,?)
              ON CONFLICT(activity_id,user_id) DO UPDATE SET display_name=excluded.display_name,
                method=excluded.method,last4=excluded.last4,updated_at=excluded.updated_at`
-          ).bind(id, user.userId, displayName, s(body.method), s(body.last4), nowIso(), nowIso()).run();
+          ).bind(id, user.userId, displayName, s(body.method),
+            s(body.method) === "transfer" ? last5 : "", nowIso(), nowIso()).run();
           return json({ ok: true, already: Boolean(existing) });
         }
         const p = await env.DB.prepare("SELECT * FROM payments WHERE activity_id=? AND user_id=?")
@@ -4859,10 +4975,11 @@ export default {
           ok: true,
           payment: p ? {
             activityId: p.activity_id, userId: p.user_id, displayName: s(p.display_name),
-            method: p.method, last4: s(p.last4),
+            method: p.method, last4: s(p.last4), last5: s(p.last4),
             createdAt: formatTaipei(p.created_at), updatedAt: formatTaipei(p.updated_at),
           } : null,
           bankInfo: s(act.bank_info), groupUrl: s(act.group_url),
+          bankName: s(act.bank_name), bankAccount: s(act.bank_account), bankHolder: s(act.bank_holder),
         });
       }
       if (method === "POST" && path === "/api/visits") {
@@ -6836,6 +6953,7 @@ export default {
         return json({ id: `trip${String(max + 1).padStart(3, "0")}` });
       }
       if (method === "POST" && path === "/api/activities") {
+        await ensureActivityBankColumns(env).catch(() => {});
         const newId = s(body.id).trim();
         if (!newId) throw new ApiError(400, "缺少活動代碼 id");
         const fields = activityFieldsFromBody(body);
@@ -6888,6 +7006,7 @@ export default {
         return json({ ok: true, dayNumber, format: "legacy" });
       }
       if (method === "PATCH" && id && seg.length === 3) {
+        await ensureActivityBankColumns(env).catch(() => {});
         const fields = activityFieldsFromBody(body);
         await applyJoinedTotal(env, body, fields, id);
         const keys = Object.keys(fields);
@@ -7050,7 +7169,7 @@ export default {
         ).bind(id).all();
         return json(results.map((r) => ({
           activityId: r.activity_id, userId: r.user_id, displayName: s(r.display_name),
-          method: r.method, last4: s(r.last4),
+          method: r.method, last4: s(r.last4), last5: s(r.last4),
           createdAt: formatTaipei(r.created_at), updatedAt: formatTaipei(r.updated_at),
         })));
       }

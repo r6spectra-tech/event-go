@@ -17,17 +17,19 @@ function copyText(e) {
 }
 function renderPayInfo() {
   const e = document.getElementById("app"),
-    t = activity.bankInfo
-      ? `<div class="field mt-2">\n         <div class="copy-field">\n           <span class="copy-text">${activity.bankInfo}</span>\n           <button type="button" class="btn btn-ghost" id="copyBankBtn" style="padding: 8px 12px;">📋 複製</button>\n         </div>\n         <div class="notice-box">\n           ⭐ 匯款後請記得點下方按鈕進行「已支付登記」並填寫帳號末四碼。\n         </div>\n       </div>`
+    bankText = [activity.bankName, activity.bankAccount, activity.bankHolder ? "戶名：" + activity.bankHolder : ""].filter(Boolean).join("\n") || activity.bankInfo,
+    t = bankText
+      ? `<div class="field mt-2">\n         <div class="copy-field">\n           <span class="copy-text">${bankText}</span>\n           <button type="button" class="btn btn-ghost" id="copyBankBtn" style="padding: 8px 12px;">📋 複製帳號</button>\n         </div>\n         <div class="notice-box">\n           ⭐ 匯款後請記得點下方按鈕進行「已支付登記」並填寫帳號後 5 碼。\n         </div>\n       </div>`
       : '<div class="text-small" style="color:#999;">主辦人尚未設定匯款帳號資訊。</div>',
     n = activity.organizerLineUrl
       ? `<div class="field">\n         <a class="btn btn-teal btn-block" href="${activity.organizerLineUrl}" target="_blank" rel="noopener">\n           <span style="font-weight:900; margin-right:8px;">LINE Pay</span> 前往轉帳\n         </a>\n         <p class="text-small mt-2" style="text-align:center;">請先加主辦人 LINE 好友，再進行轉帳</p>\n       </div>`
       : '<p class="text-small" style="color:#999;">主辦人尚未設定 LINE Pay 連結。</p>';
-  ((e.innerHTML = `\n    <div class="activity-header">\n        <span class="eyebrow">${activity.date}</span>\n        <h2 class="panel-title" style="border:none; padding:0; margin-top:4px;">${activity.title}</h2>\n        <p style="font-size:1.2rem; font-weight:900; margin:10px 0 0 0;">應付費用：NT$ ${activity.price || "-"}</p>\n    </div>\n\n    <div class="panel">\n      <h3 class="panel-title" style="display:flex; align-items:center; gap:6px;">\n        <span>💳</span> 請選擇以下<strong>其中一種方式</strong>完成付款\n      </h3>\n      <p class="text-small" style="color:var(--text-secondary); margin-bottom: 16px;">完成付款後，別忘了點擊下方按鈕回報登記。</p>\n\n      \x3c!-- 方式一：轉帳匯款 --\x3e\n      <div style="border: 2px solid var(--border); border-radius: var(--radius-md); padding: 16px; margin-bottom: 14px; background: #fafafa;">\n        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">\n          <span style="font-weight: 700; font-size: 0.95rem;">選項 A：轉帳匯款</span>\n          <span style="font-size: 0.75rem; background: #e0e0e0; padding: 2px 8px; border-radius: 10px;">ATM / 網銀</span>\n        </div>\n        <div class="text-small" style="margin-bottom: 4px;">匯款銀行與帳號：</div>\n        ${t}\n      </div>\n\n      \x3c!-- 分隔提示 --\x3e\n      <div style="text-align: center; margin: 10px 0; position: relative;">\n        <span style="background: white; padding: 0 12px; font-size: 0.8rem; color: #999; position: relative; z-index: 1;">或者</span>\n        <div style="position: absolute; top: 50%; left: 0; right: 0; height: 1px; background: var(--border); z-index: 0;"></div>\n      </div>\n\n      \x3c!-- 方式二：LINE Pay --\x3e\n      <div style="border: 2px solid var(--border); border-radius: var(--radius-md); padding: 16px; margin-top: 14px; background: #fafafa;">\n        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">\n          <span style="font-weight: 700; font-size: 0.95rem;">選項 B：LINE Pay 轉帳</span>\n          <span style="font-size: 0.75rem; background: #e0f2f1; color: var(--teal); padding: 2px 8px; border-radius: 10px;">線上支付</span>\n        </div>\n        ${n}\n      </div>\n    </div>\n\n    <div style="margin-top: 20px;">\n      <a class="btn btn-primary btn-block" id="goFormBtn" style="margin-bottom: 10px; padding: 14px;">✏️ 我已付款，前往登記帳號末四碼</a>\n      <a class="btn btn-ghost btn-block" id="goDetailBtn">📄 返回活動詳情</a>\n    </div>\n  `),
-    activity.bankInfo &&
+  ((e.innerHTML = `\n    <div class="activity-header">\n        <span class="eyebrow">${activity.date}</span>\n        <h2 class="panel-title" style="border:none; padding:0; margin-top:4px;">${activity.title}</h2>\n        <p style="font-size:1.2rem; font-weight:900; margin:10px 0 0 0;">應付費用：NT$ ${activity.price || "-"}</p>\n    </div>\n\n    <div class="panel">\n      <h3 class="panel-title" style="display:flex; align-items:center; gap:6px;">\n        <span>💳</span> 請選擇以下<strong>其中一種方式</strong>完成付款\n      </h3>\n      <p class="text-small" style="color:var(--text-secondary); margin-bottom: 16px;">完成付款後，別忘了點擊下方按鈕回報登記。</p>\n\n      \x3c!-- 方式一：轉帳匯款 --\x3e\n      <div style="border: 2px solid var(--border); border-radius: var(--radius-md); padding: 16px; margin-bottom: 14px; background: #fafafa;">\n        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">\n          <span style="font-weight: 700; font-size: 0.95rem;">選項 A：轉帳匯款</span>\n          <span style="font-size: 0.75rem; background: #e0e0e0; padding: 2px 8px; border-radius: 10px;">ATM / 網銀</span>\n        </div>\n        <div class="text-small" style="margin-bottom: 4px;">匯款銀行與帳號：</div>\n        ${t}\n      </div>\n\n      \x3c!-- 分隔提示 --\x3e\n      <div style="text-align: center; margin: 10px 0; position: relative;">\n        <span style="background: white; padding: 0 12px; font-size: 0.8rem; color: #999; position: relative; z-index: 1;">或者</span>\n        <div style="position: absolute; top: 50%; left: 0; right: 0; height: 1px; background: var(--border); z-index: 0;"></div>\n      </div>\n\n      \x3c!-- 方式二：LINE Pay --\x3e\n      <div style="border: 2px solid var(--border); border-radius: var(--radius-md); padding: 16px; margin-top: 14px; background: #fafafa;">\n        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">\n          <span style="font-weight: 700; font-size: 0.95rem;">選項 B：LINE Pay 轉帳</span>\n          <span style="font-size: 0.75rem; background: #e0f2f1; color: var(--teal); padding: 2px 8px; border-radius: 10px;">線上支付</span>\n        </div>\n        ${n}\n      </div>\n    </div>\n\n    <div style="margin-top: 20px;">\n      <a class="btn btn-primary btn-block" id="goFormBtn" style="margin-bottom: 10px; padding: 14px;">✏️ 我已付款，前往登記帳號後 5 碼</a>\n      <a class="btn btn-ghost btn-block" id="goDetailBtn">📄 返回活動詳情</a>\n    </div>\n  `),
+    bankText &&
       document
         .getElementById("copyBankBtn")
-        .addEventListener("click", () => copyText(activity.bankInfo)),
+        .addEventListener("click", () =>
+          copyText(String(activity.bankAccount || bankText).replace(/\D/g, "") || bankText)),
     document.getElementById("goFormBtn").addEventListener("click", () => {
       location.href = `register.html?activityId=${encodeURIComponent(activityId)}&view=payForm`;
     }),
@@ -43,7 +45,7 @@ async function renderPayForm() {
   } catch (e) {
     console.warn(e);
   }
-  e.innerHTML = `\n    <div class="activity-header">\n        <span class="eyebrow">Payment Form</span>\n        <h2 class="panel-title" style="border:none; padding:0; margin-top:4px;">已支付登記</h2>\n    </div>\n\n    <div class="panel">\n      <div class="text-small" style="margin-bottom: 16px;">活動：${activity.date}｜${activity.title}</div>\n\n      <div class="field">\n        <label class="field-label">請選擇支付方式</label>\n        <select id="method">\n          <option value="transfer">轉帳匯款</option>\n          <option value="linepay">LINE PAY</option>\n          <option value="cash">現金</option>\n        </select>\n      </div>\n      <div class="field" id="last4Field">\n        <label class="field-label">轉帳（匯款）銀行帳號末 4 碼</label>\n        <input type="text" id="last4" maxlength="4" inputmode="numeric" placeholder="例如 1234">\n      </div>\n      <div class="field">\n        <label class="field-label">匯款人姓名</label>\n        <input type="text" id="payerName" value="${profile.displayName || ""}">\n      </div>\n\n      <button class="btn btn-primary btn-block mt-4" id="submitBtn">送出登記</button>\n      <p id="msg" class="text-small mt-2" style="text-align:center; color:var(--stamp);"></p>\n    </div>\n  `;
+  e.innerHTML = `\n    <div class="activity-header">\n        <span class="eyebrow">Payment Form</span>\n        <h2 class="panel-title" style="border:none; padding:0; margin-top:4px;">已支付登記</h2>\n    </div>\n\n    <div class="panel">\n      <div class="text-small" style="margin-bottom: 16px;">活動：${activity.date}｜${activity.title}</div>\n\n      <div class="field">\n        <label class="field-label">請選擇支付方式</label>\n        <select id="method">\n          <option value="transfer">轉帳匯款</option>\n          <option value="linepay">LINE PAY</option>\n          <option value="cash">現金</option>\n        </select>\n      </div>\n      <div class="field" id="last4Field">\n        <label class="field-label">轉帳（匯款）銀行帳號後 5 碼</label>\n        <input type="text" id="last4" maxlength="5" inputmode="numeric" placeholder="例如 12345">\n      </div>\n      <div class="field">\n        <label class="field-label">匯款人姓名</label>\n        <input type="text" id="payerName" value="${profile.displayName || ""}">\n      </div>\n\n      <button class="btn btn-primary btn-block mt-4" id="submitBtn">送出登記</button>\n      <p id="msg" class="text-small mt-2" style="text-align:center; color:var(--stamp);"></p>\n    </div>\n  `;
   const n = document.getElementById("method"),
     i = document.getElementById("last4Field");
   function a() {
@@ -63,8 +65,8 @@ async function renderPayForm() {
       const t = n.value,
         i = document.getElementById("last4").value.trim(),
         a = document.getElementById("payerName").value.trim();
-      if ("transfer" === t && !/^\d{4}$/.test(i))
-        return void alert("請輸入正確的銀行帳號末 4 碼（4 位數字）");
+      if ("transfer" === t && !/^\d{5}$/.test(i))
+        return void alert("請輸入正確的銀行帳號後 5 碼（5 位數字）");
       const s = document.getElementById("submitBtn");
       ((s.disabled = !0), (s.textContent = "送出中…"));
       try {
@@ -92,7 +94,7 @@ function paintRegistrationList(e) {
         e
           .map(
             (e) =>
-              `\n    <div class="waitlist-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">\n      <div>\n        <div class="name">${resolveDisplayName(e, regListNameMap)}${groupCheckBadgeHtml(e.groupCheck || (e.inGroup ? "member" : null))}</div>\n        <div class="meta">報名時間：${e.joinedAt}</div>${e.delay ? `<div class="meta" style="color:#e08a00;">🚶 第 ${e.delay.roundNumber} 次報到｜${e.delay.busLabel} 車項次${e.delay.rosterNumber}｜${(delayTimeParts(e.delay) || {}).hhmm || ""} 回報晚到約 ${e.delay.delayMinutes} 分鐘</div>` : ""}\n      </div>${delayBadgeHtml(e.delay)}\n    </div>\n  `,
+              `\n    <div class="waitlist-row" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">\n      <div>\n        <div class="name">${shortNameHtml(resolveDisplayName(e, regListNameMap))}${groupCheckBadgeHtml(e.groupCheck || (e.inGroup ? "member" : null), e.memberSource)}</div>\n        <div class="meta">報名時間：${e.joinedAt}</div>${e.delay ? `<div class="meta" style="color:#e08a00;">🚶 第 ${e.delay.roundNumber} 次報到｜${e.delay.busLabel} 車項次${e.delay.rosterNumber}｜${(delayTimeParts(e.delay) || {}).hhmm || ""} 回報晚到約 ${e.delay.delayMinutes} 分鐘</div>` : ""}\n      </div>${delayBadgeHtml(e.delay)}\n    </div>\n  `,
           )
           .join(""))
     : (t.innerHTML =
@@ -144,7 +146,7 @@ function paintPaymentList(e) {
         e
           .map(
             (e) =>
-              `\n    <div class="waitlist-row">\n      <div>\n        <div class="name">${resolveDisplayName(e, payListNameMap)}</div>\n        <div class="meta">${methodLabel(e.method)}${e.last4 ? "／末 4 碼 <span style='font-family:monospace; font-weight:bold; color:#333;'>" + e.last4 + "</span>" : ""}｜${e.updatedAt}</div>\n      </div>\n    </div>\n  `,
+              `\n    <div class="waitlist-row">\n      <div>\n        <div class="name">${resolveDisplayName(e, payListNameMap)}</div>\n        <div class="meta">${methodLabel(e.method)}${e.last4 ? "／" + (String(e.last4).length === 4 ? "末 4 碼（舊）" : "後 5 碼") + " <span style='font-family:monospace; font-weight:bold; color:#333;'>" + e.last4 + "</span>" : ""}｜${e.updatedAt}</div>\n      </div>\n    </div>\n  `,
           )
           .join(""))
     : (t.innerHTML =
@@ -413,6 +415,41 @@ async function renderCheckin() {
   const e = document.getElementById("app"),
     t = params.get("round"),
     n = params.get("bus") || "";
+  if (params.get("gate") === "leader") {
+    let gate = null;
+    try { gate = await fetchCheckinGate(activityId); } catch (err) {
+      e.innerHTML = `<div class="panel" style="text-align:center; padding:32px 20px;">
+        <p style="font-weight:800; font-size:1.1rem;">🔒 本頁面僅限管理者跟車長</p>
+        <p class="text-small" style="margin:10px 0 16px;">身分確認失敗：${err.message || err}</p>
+        <button type="button" class="btn btn-primary btn-block" onclick="location.reload()">重新確認</button></div>`;
+      return;
+    }
+    if (!gate || !gate.canManage) {
+      const st = gate && gate.myApplicationStatus;
+      e.innerHTML = `<div class="panel" style="text-align:center; padding:32px 20px;">
+        <div style="font-size:2.4rem;">🔒</div>
+        <p style="font-weight:800; font-size:1.15rem; margin:10px 0;">本頁面僅限管理者跟車長</p>
+        <p class="text-small" style="margin-bottom:18px;">一般乘客請用車長分享的報到卡報到。</p>
+        ${st === "pending"
+          ? '<p class="text-small">你已申請為本次活動車長，待管理者審核。</p>'
+          : `<button type="button" class="btn btn-primary btn-block" id="applyLeaderBtn">申請車長</button>
+             <p class="text-small" id="applyLeaderMsg" style="margin-top:10px;">${st === "rejected" ? "上次申請未核准，可重新申請。" : ""}</p>`}
+      </div>`;
+      const btn = document.getElementById("applyLeaderBtn");
+      if (btn) btn.addEventListener("click", async () => {
+        btn.disabled = true; btn.textContent = "申請中…";
+        try {
+          await applyLeader(activityId, profile.displayName);
+          btn.textContent = "已申請，待管理者審核";
+          document.getElementById("applyLeaderMsg").textContent = "管理者核准後，再點「/報到」即可進入。";
+        } catch (err) {
+          btn.disabled = false; btn.textContent = "申請車長";
+          document.getElementById("applyLeaderMsg").textContent = "申請失敗：" + (err.message || err);
+        }
+      });
+      return;
+    }
+  }
   if (!t)
     return void (e.innerHTML = '<div class="empty">❌ 缺少報到次別參數</div>');
   function i(i) {
@@ -1233,7 +1270,7 @@ async function main() {
       checkinStatus: "報到調查情形",
       registrations: "報名名單",
     };
-    ((document.getElementById("pageTitle").textContent = t[view] || "支付登記"),
+    (((document.getElementById("pageTitle")||{}).textContent = t[view] || "支付登記"),
       (e = "顯示頁面（" + (t[view] || view || "支付說明") + "）"),
       "payAdmin" === view
         ? await renderPayAdmin()
