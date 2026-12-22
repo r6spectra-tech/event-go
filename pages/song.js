@@ -52,8 +52,8 @@ window.PAGES["song"] = {
     .song-list-edit { padding:8px 10px 12px; border-bottom:1px solid #f0f0f0; }
     .song-badge.missing-no { background:#eeeeee; color:#666; }
     .song-ai-msg { font-size:.82rem; color:#555; margin-top:6px; line-height:1.5; }
-    .song-main-tabs { display:flex; gap:6px; margin-top:14px; position:sticky; top:8px; z-index:4; }
-    .song-main-tabs button { flex:1; padding:12px 4px; font-size:1rem; font-weight:700; border-radius:12px; box-shadow:0 6px 16px rgba(23,35,61,.08); }
+    .song-main-tabs { display:flex; gap:6px; margin-top:14px; position:sticky; top:8px; z-index:4; background:var(--paper); padding:6px 0; }
+    .song-main-tabs button { flex:1; padding:12px 4px; font-size:1rem; font-weight:700; border-radius:12px; box-shadow:0 6px 16px rgba(23,35,61,.08); background:#fff; color:var(--ink); }
     .song-main-tabs button.on { background:var(--ink); color:var(--paper); border-color:var(--ink); }
     .song-panel[hidden] { display:none; }
     .song-subtabs { display:flex; gap:6px; margin-bottom:10px; }
@@ -379,7 +379,7 @@ window.PAGES["song"] = {
           ? `⚠️ 編號 ${no} 先前查過：無此歌曲。請確認編號有沒有打錯。` : "";
       });
       document.getElementById("fPaste").addEventListener("input", onPaste);
-      document.querySelectorAll(".song-tabs button").forEach(b => b.addEventListener("click", () => { listTab = b.dataset.tab; renderLists(); }));
+      document.querySelectorAll(".song-tabs button").forEach(b => b.addEventListener("click", () => { listTab = b.dataset.tab; b.blur(); renderLists(true); }));
       renderKey();
       setTab(activeTab);
     }
@@ -601,13 +601,23 @@ window.PAGES["song"] = {
         } catch (e) { alert("記錄失敗：" + e.message); markBtn.disabled = false; markBtn.textContent = "✕ 無此歌曲"; }
       });
     }
-    function renderLists() {
+    function renderLists(keepScroll) {
       const box = document.getElementById("songLists");
       if (!box) return;
+      // 切換我的歌單/大家常點時，清單高度改變會讓 iOS 把畫面拉回上方；
+      // 記住切換按鈕在畫面中的位置，重畫後補回位移，讓區塊停在原處（圖2的位置）。
+      const tabsEl = document.querySelector(".song-tabs");
+      const anchorTop = keepScroll && tabsEl ? tabsEl.getBoundingClientRect().top : null;
+      const restoreAnchor = () => {
+        if (anchorTop == null || !tabsEl) return;
+        const adjust = () => { const d = tabsEl.getBoundingClientRect().top - anchorTop; if (Math.abs(d) > 1) window.scrollBy(0, d); };
+        adjust(); requestAnimationFrame(adjust);
+      };
       document.querySelectorAll(".song-tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === listTab));
       const list = applyCatalog(listTab === "mine" ? mySongs : popular.filter(s => !missingNos.has(String(s.no)))); // 無此歌曲不列大家常點
       if (!list.length) {
         box.innerHTML = `<div class="text-small">${listTab === "mine" ? "你還沒點過歌，點過的歌會留在這裡，下次一鍵再點" : "還沒有人點過歌"}</div>`;
+        restoreAnchor();
         return;
       }
       box.innerHTML = list.map(s => {
@@ -679,6 +689,7 @@ window.PAGES["song"] = {
           ? `⚠️ 編號 ${c.dataset.no} 先前查過：無此歌曲。請確認編號有沒有打錯。` : "";
         document.getElementById("fNo").scrollIntoView({ behavior: "smooth", block: "center" });
       }));
+      restoreAnchor();
     }
 
     // ---------- 遙控器 ----------
