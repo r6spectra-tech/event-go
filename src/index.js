@@ -1365,7 +1365,7 @@ function bbqTeamText(env, act, t) {
     liffUrl(env, `page=bbq&activityId=${encodeURIComponent(act.id)}&teamId=${encodeURIComponent(t.id)}`);
 }
 
-// /繳費 3 頁 carousel（v162）：總覽／匯款說明（clipboard 複製帳號）／線上支付。
+// /繳費 4 頁 carousel（v162–v163）：總覽／匯款說明（clipboard 複製帳號）／線上支付／主辦人選單。
 // 只在綁定群組或 /測試 一對一回覆，未綁定不露繳費內容（呼叫端已擋）。
 function paymentAccountDigits(act) {
   const structured = s(act.bank_account).replace(/\D/g, "");
@@ -1409,6 +1409,7 @@ function paymentFlexCarousel(env, act) {
     txt(feeText, { size: "md", weight: "bold", color: "#17233D", margin: "md" }),
     wayBox("🏦 匯款", "第 2 頁：帳號、複製、登記後 5 碼 →"),
     wayBox("📱 線上支付", "第 3 頁：LINE Pay 轉帳給主辦人 →"),
+    wayBox("👤 主辦人選單", "第 4 頁：主辦人聯絡與社群連結 →"),
     txt("往右滑選擇繳費方式。", { size: "xs", color: "#8a8a8a", margin: "md" }),
   ].filter(Boolean), [
     btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detailUrl }, "secondary"),
@@ -1462,7 +1463,55 @@ function paymentFlexCarousel(env, act) {
   ] : [
     btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detailUrl }, "secondary"),
   ]);
-  return { type: "carousel", contents: [page1, page2, page3] };
+  // 第4頁 主辦人選單：名稱/LINE 用活動 organizer_name/organizer_line_url（detail 主辦人卡同來源）；
+  // 社群連結沒有專用欄位，從活動 youtube_links/map_links 連結欄位辨識 FB/IG/🧵脆/YT，
+  // 有設定才顯示按鈕，沒有的連結不造假。🧵脆標籤維持現況。
+  const organizerName = s(act.organizer_name).trim() || "主辦人";
+  const socialKind = (u) => {
+    const x = String(u || "");
+    if (/instagram\.com/i.test(x)) return "📷 Instagram";
+    if (/(^|\.)threads\.(com|net)(\/|$)/i.test(x.replace(/^https?:\/\//i, ""))) return "🧵脆";
+    if (/(^|\.)(facebook\.com|fb\.com|fb\.watch)(\/|$)/i.test(x.replace(/^https?:\/\//i, ""))) return "📘 FB";
+    if (/youtube\.com|youtu\.be/i.test(x)) return "▶️ YouTube";
+    return "";
+  };
+  const socials = [];
+  const seenUrls = new Set();
+  for (const field of [act.youtube_links, act.map_links]) {
+    for (const line of s(field).split("\n")) {
+      const m = line.match(/(https?:\/\/\S+)/);
+      if (!m) continue;
+      const url = m[1].replace(/[|｜]+$/, "");
+      const kind = socialKind(url);
+      if (!kind || seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      const label = line.replace(m[1], "").replace(/[|｜]/g, " ").trim();
+      socials.push({ kind, url, label: label.slice(0, 20) });
+      if (socials.length >= 6) break;
+    }
+    if (socials.length >= 6) break;
+  }
+  const page4Buttons = [];
+  if (organizerLineUrl) {
+    page4Buttons.push(btn("加主辦人 LINE 好友",
+      { type: "uri", label: "加主辦人 LINE 好友", uri: organizerLineUrl }, "primary", "#06C755"));
+  }
+  for (const soc of socials) {
+    const label = (soc.label && soc.label !== "查看" ? `${soc.kind} ${soc.label}` : soc.kind).slice(0, 20);
+    page4Buttons.push(btn(label, { type: "uri", label, uri: soc.url }, "secondary"));
+  }
+  page4Buttons.push(btn("查看活動詳情",
+    { type: "uri", label: "查看活動詳情", uri: detailUrl }, "secondary"));
+  const page4 = bubble([
+    txt("👤 主辦人選單", { weight: "bold", size: "lg", color: "#17233D" }),
+    txt(organizerName.slice(0, 60), { size: "md", weight: "bold", margin: "md" }),
+    txt("活動主辦人", { size: "xs", color: "#8a8a8a" }),
+    txt(title, { size: "sm", color: "#333333", margin: "md" }),
+    !organizerLineUrl && !socials.length
+      ? txt("主辦人尚未設定聯絡連結，請到活動詳情查看。", { size: "sm", color: "#8a8a8a", margin: "md" })
+      : txt("點下方按鈕聯絡主辦人或看社群連結。", { size: "xs", color: "#8a8a8a", margin: "md" }),
+  ], page4Buttons);
+  return { type: "carousel", contents: [page1, page2, page3, page4] };
 }
 function paymentCommandText(env, act) {
   const price = s(act.price).trim();
@@ -2149,8 +2198,8 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      // /繳費：綁定活動群組專用（/測試 模式一對一可用）；回 3 頁 carousel
-      // （總覽／匯款說明含 clipboard 複製帳號／線上支付），未綁定不回任何繳費內容。
+      // /繳費：綁定活動群組專用（/測試 模式一對一可用）；回 4 頁 carousel
+      // （總覽／匯款說明含 clipboard 複製帳號／線上支付／主辦人選單），未綁定不回任何繳費內容。
       if (cmd === "/繳費") {
         let boundAct = null;
         try {
