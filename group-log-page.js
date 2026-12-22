@@ -102,7 +102,8 @@ function mergedData() {
     lineTokenSet: summaryData.lineTokenSet, nameBackfill: detailData?.nameBackfill || null,
     countSchemaReady: detailData ? detailData.countSchemaReady : true,
     groups,
-    events: detailData?.events || [], activities: detailData?.activities || [],
+    events: detailData?.events || [], memberMoves: detailData?.memberMoves || [],
+    activities: detailData?.activities || [],
     boundMembers: detailData?.boundMembers || [], managerTokens: detailData?.managerTokens || [],
     tokenGroups: detailData?.tokenGroups || [], clicks: detailData?.clicks || [],
   };
@@ -167,6 +168,20 @@ function eventsPageHtml(data, gi, groupMasked) {
       <button class="btn btn-ghost" data-ev-page="${gi}|1" ${page >= pages - 1 ? "disabled" : ""} style="padding:4px 14px;">下一頁</button>
     </div>` : "";
   return list + pager;
+}
+const MOVE_LABEL = {
+  memberJoined: "➕ 加入", memberLeft: "➖ 離開",
+  join: "🤖 bot 加入", leave: "🤖 bot 離開",
+};
+function memberMovesHtml(data, groupMasked) {
+  const all = (data.memberMoves || []).filter((m) => m.groupMasked === groupMasked);
+  if (!all.length) return `<p style="color:#999;font-size:.88rem;">尚無人員進出記錄（v171 起開始記錄，舊資料不補）</p>`;
+  const rows = all.slice(0, 50).map((m) => `
+    <div style="display:flex;gap:8px;padding:6px 0;border-top:1px solid rgba(23,35,61,.1);font-size:.88rem;">
+      <span style="flex:1;">${escHtml(MOVE_LABEL[m.type] || m.type)}｜<strong>${escHtml(m.displayName || "（名稱未查得）")}</strong>${m.displayName ? "" : (m.userMasked ? ` <span style="color:#999;">userId ${escHtml(m.userMasked)}</span>` : "")}${m.rosterName ? ` <span class="tag" style="color:#1d7a4f;font-weight:800;">綁名單：${escHtml(m.rosterName)}</span>` : ""}</span>
+      <span style="color:#999;white-space:nowrap;">${escHtml(m.createdAt)}</span>
+    </div>`).join("");
+  return rows + (all.length > 50 ? `<p style="color:#999;font-size:.8rem;">僅列最近 50 筆（共 ${all.length} 筆）</p>` : "");
 }
 function bindEventsPager(data) {
   document.querySelectorAll("[data-ev-page]").forEach((btn) => btn.addEventListener("click", () => {
@@ -575,6 +590,7 @@ function render(data) {
     const myBound = (data.boundMembers || []).filter((m) => actIds.has(m.activityId));
     const myTokens = (data.tokenGroups || []).filter((t) => actIds.has(t.activityId));
     const myEvents = (data.events || []).filter((e) => e.groupMasked === g.groupMasked);
+    const myMoves = (data.memberMoves || []).filter((m) => m.groupMasked === g.groupMasked);
     const busTotal = (g.boundActivities || []).reduce((n, b) => n + (b.busMembers || []).length, 0);
     const busMatched = (g.boundActivities || []).reduce((n, b) =>
       n + (b.busMembers || []).filter((m) => m.status === "matched").length, 0);
@@ -622,6 +638,8 @@ function render(data) {
           membersHtml(g))}
         ${g.boundActivities.length ? sectionHtml(`${g.groupId}|bound`, "🎫 成員資格記錄",
           `${myBound.length} 筆`, boundMembersHtml(myBound, g.boundActivities.length > 1)) : ""}
+        ${sectionHtml(`${g.groupId}|moves`, "👥 人員進出", `${myMoves.length} 筆`,
+          memberMovesHtml(data, g.groupMasked))}
         ${sectionHtml(`${g.groupId}|events`, "🕘 群組事件", `${myEvents.length} 筆`,
           `<div id="eventsList-${gi}">${eventsPageHtml(data, gi, g.groupMasked)}</div>`)}
         ${g.boundActivities.length ? sectionHtml(`${g.groupId}|tokens`, "🔗 分享 token 點擊",

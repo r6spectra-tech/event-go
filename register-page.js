@@ -85,6 +85,20 @@ async function renderPayForm() {
       }
     }));
 }
+async function renderPayShare() {
+  await fillPaymentInfo(activity);
+  const e = document.getElementById("app");
+  e.innerHTML = `
+    <div class="panel" style="text-align:center; padding: 36px 24px;">
+      <h3 style="margin: 0 0 8px 0; font-size: 1.25rem;">📣 分享匯款通知</h3>
+      <p class="text-small" style="margin-bottom: 24px;">${activity.date || ""}｜${activity.title}<br>選擇好友或群組，分享同一份繳費卡。</p>
+      <button class="btn btn-primary btn-block" id="payShareBtn">選擇好友／群組分享</button>
+      <a class="btn btn-ghost btn-block" style="margin-top:10px;" href="index.html?page=detail&id=${encodeURIComponent(activityId)}">返回活動詳情</a>
+    </div>`;
+  document.getElementById("payShareBtn").addEventListener("click", () => sharePaymentNotice(activity));
+  // 開頁直接觸發分享選單；取消或失敗時保留按鈕可再按
+  setTimeout(() => sharePaymentNotice(activity), 350);
+}
 let regListNameMap = {};
 function paintRegistrationList(e) {
   const t = document.getElementById("regList");
@@ -1264,6 +1278,7 @@ async function main() {
         '<div class="empty">❌ 找不到這個活動</div>');
     const t = {
       payAdmin: "匯款通知管理",
+      payShare: "分享匯款通知",
       payForm: "已支付登記",
       payInfo: "支付說明",
       checkinAdmin: "建立上車報到調查",
@@ -1275,6 +1290,8 @@ async function main() {
       (e = "顯示頁面（" + (t[view] || view || "支付說明") + "）"),
       "payAdmin" === view
         ? await renderPayAdmin()
+        : "payShare" === view
+          ? await renderPayShare()
         : "payForm" === view
           ? await renderPayForm()
           : "checkinAdmin" === view

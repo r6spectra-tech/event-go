@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-170";
+const ASSETS_VERSION = "20261222-171";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1764,7 +1764,7 @@ function registerUrl(activityId, view, extra) {
 }
 
 // detail 匯款通知分享（v165）：與後端 /繳費 4 頁 carousel 同版面同內容
-// （總覽／匯款說明 clipboard 複製帳號／線上支付／主辦人選單），
+// （總覽／匯款說明 clipboard 複製帳號／線上支付／主辦人功能，v171 第1頁移除主辦人提示卡縮高），
 // 用 shareTargetPicker 分享給指定好友/群組；帳號會露給被分享者（Chuan 明確要求）。
 // 後端對應函式 repo/src/index.js paymentFlexCarousel，改版面兩邊一起改。
 function buildPaymentNoticeBubble(activity) {
@@ -1774,6 +1774,8 @@ function buildPaymentNoticeBubble(activity) {
   const feeText = price ? `應付費用 NT$ ${price}` : "應付費用：尚未設定";
   const detail = detailUrl(activity);
   const payFormUrl = registerUrl(activity.id, "payForm");
+  const payAdminUrl = registerUrl(activity.id, "payAdmin");
+  const payShareUrl = registerUrl(activity.id, "payShare");
   const bankName = String(activity.bankName || "").trim();
   const bankAccount = String(activity.bankAccount || "").trim();
   const bankHolder = String(activity.bankHolder || "").trim();
@@ -1804,10 +1806,10 @@ function buildPaymentNoticeBubble(activity) {
     txt(feeText, { size: "md", weight: "bold", color: "#17233D", margin: "md" }),
     wayBox("🏦 匯款", "第 2 頁：帳號、複製、登記後 5 碼 →"),
     wayBox("📱 線上支付", "第 3 頁：LINE Pay 轉帳給主辦人 →"),
-    wayBox("👤 主辦人選單", "第 4 頁：主辦人聯絡與社群連結 →"),
-    txt("往右滑選擇繳費方式。", { size: "xs", color: "#8a8a8a", margin: "md" }),
+    txt("往右滑選擇繳費方式；第 4 頁為主辦人功能。", { size: "xs", color: "#8a8a8a", margin: "md" }),
   ].filter(Boolean), [
     btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"),
+    btn("✏️ 登記匯款後 5 碼", { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"),
   ]);
   const bankLines = [];
   if (bankName || bankAccount || bankHolder) {
@@ -1828,6 +1830,8 @@ function buildPaymentNoticeBubble(activity) {
   }
   page2Buttons.push(btn("✏️ 登記匯款後 5 碼",
     { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"));
+  if (!digits) page2Buttons.push(btn("查看活動詳情",
+    { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"));
   const page2 = bubble([
     txt("🏦 匯款說明", { weight: "bold", size: "lg", color: "#17233D" }),
     txt(title, { size: "sm", color: "#333333" }),
@@ -1853,54 +1857,21 @@ function buildPaymentNoticeBubble(activity) {
   ], organizerLineUrl ? [
     btn("主辦人 LINE（LINE Pay）",
       { type: "uri", label: "主辦人 LINE（LINE Pay）", uri: organizerLineUrl }, "primary", "#06C755"),
+    btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"),
   ] : [
     btn("查看活動詳情", { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"),
+    btn("✏️ 登記匯款後 5 碼", { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"),
   ]);
-  const organizerName = String(activity.organizerName || "").trim() || "主辦人";
-  const socialKind = (u) => {
-    const x = String(u || "");
-    if (/instagram\.com/i.test(x)) return "📷 Instagram";
-    if (/(^|\.)threads\.(com|net)(\/|$)/i.test(x.replace(/^https?:\/\//i, ""))) return "🧵脆";
-    if (/(^|\.)(facebook\.com|fb\.com|fb\.watch)(\/|$)/i.test(x.replace(/^https?:\/\//i, ""))) return "📘 FB";
-    if (/youtube\.com|youtu\.be/i.test(x)) return "▶️ YouTube";
-    return "";
-  };
-  const socials = [];
-  const seenUrls = new Set();
-  for (const field of [activity.youtubeLinksRaw, activity.mapLinksRaw]) {
-    for (const line of String(field || "").split("\n")) {
-      const m = line.match(/(https?:\/\/\S+)/);
-      if (!m) continue;
-      const url = m[1].replace(/[|｜]+$/, "");
-      const kind = socialKind(url);
-      if (!kind || seenUrls.has(url)) continue;
-      seenUrls.add(url);
-      const label = line.replace(m[1], "").replace(/[|｜]/g, " ").trim();
-      socials.push({ kind, url, label: label.slice(0, 20) });
-      if (socials.length >= 6) break;
-    }
-    if (socials.length >= 6) break;
-  }
-  const page4Buttons = [];
-  if (organizerLineUrl) {
-    page4Buttons.push(btn("加主辦人 LINE 好友",
-      { type: "uri", label: "加主辦人 LINE 好友", uri: organizerLineUrl }, "primary", "#06C755"));
-  }
-  for (const soc of socials) {
-    const label = (soc.label && soc.label !== "查看" ? `${soc.kind} ${soc.label}` : soc.kind).slice(0, 20);
-    page4Buttons.push(btn(label, { type: "uri", label, uri: soc.url }, "secondary"));
-  }
-  page4Buttons.push(btn("查看活動詳情",
-    { type: "uri", label: "查看活動詳情", uri: detail }, "secondary"));
   const page4 = bubble([
-    txt("👤 主辦人選單", { weight: "bold", size: "lg", color: "#17233D" }),
-    txt(organizerName.slice(0, 60), { size: "md", weight: "bold", margin: "md" }),
-    txt("活動主辦人", { size: "xs", color: "#8a8a8a" }),
-    txt(title, { size: "sm", color: "#333333", margin: "md" }),
-    !organizerLineUrl && !socials.length
-      ? txt("主辦人尚未設定聯絡連結，請到活動詳情查看。", { size: "sm", color: "#8a8a8a", margin: "md" })
-      : txt("點下方按鈕聯絡主辦人或看社群連結。", { size: "xs", color: "#8a8a8a", margin: "md" }),
-  ], page4Buttons);
+    txt("👤 主辦人功能", { weight: "bold", size: "lg", color: "#17233D" }),
+    txt(title, { size: "sm", color: "#333333" }),
+    txt(feeText, { size: "xs", color: "#8a8a8a" }),
+    wayBox("🧾 查看繳費名單", "管理者查看已登記繳費名單與後 5 碼"),
+    wayBox("📣 再分享匯款通知", "分享這份繳費卡給指定好友／群組"),
+  ], [
+    btn("🧾 查看繳費名單", { type: "uri", label: "🧾 查看繳費名單", uri: payAdminUrl }, "primary", "#17233D"),
+    btn("📣 再分享匯款通知", { type: "uri", label: "📣 再分享匯款通知", uri: payShareUrl }, "secondary"),
+  ]);
   return { type: "carousel", contents: [page1, page2, page3, page4] };
 }
 

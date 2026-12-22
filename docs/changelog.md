@@ -6,6 +6,8 @@
 
 ### Added
 
+- v171 繳費 Flex 縮高＋主辦人功能＋群組人員進出記錄：`/繳費` 與 detail 分享 Flex 第1頁移除「主辦人選單」提示卡，只留匯款/線上支付兩張提示卡，四頁各2顆按鈕等高縮短不留大空白。第4頁改「👤 主辦人功能」，移除聯絡/社群連結，改兩功能按鈕：「🧾 查看繳費名單」開 payAdmin（管理者看已登記名單與後5碼，非管理者提示無權限；後端 payments API 同步加 requireManager，非管理者403）與「📣 再分享匯款通知」開 payShare 落地頁觸發 shareTargetPicker 分享同一份4頁 Flex（取消保留按鈕再按）。前後端 Flex JSON mock 驗證完全一致。群組記錄新增人員進出：webhook memberJoined/memberLeft 與 bot join/leave 逐筆寫入新表 group_member_moves（自動建立免跑SQL，舊資料不補），記錄 group/userId/名稱快照（加入時打 LINE API 補名、離開用既有已見/本地留名，查不到顯示 userId 尾碼）/時間；明細 API 回 memberMoves 並比對綁LINE名單（userId已配對或名稱等於 line_name 標稱呼），群組記錄明細新增「👥 人員進出」區塊（最近50筆），summary 不撈明細。mock 18項驗證：Flex結構/兩按鈕連結/前後端一致、進出寫入與名稱快照、綁名單標示、繳費名單權限。
+
 - v170 Gemini 每日額度分配（Chuan 定案）：3.1 Flash-Lite 約500次/日中，照片審查（照片＋匿名合計）上限400、名單OCR上限50、緩衝50保留不用滿；上限常數 AI_DAILY_LIMITS 集中管理。以 ai_request_log 依太平洋日（台北16:00重置，夏令15:00）計數；審查達400不打API、fail open 走人工，TG 通知註明「今日審查額度已達400次，未AI審查」（照片牆/匿名牆/匿名留言皆然，ai_status 記 quota）；OCR達50不打API，回429明確提示額度用完、台北16:00重置、可改手動貼上/複製描述詞。AI 請求記錄頁新增今日額度用量條（照片審查 x/400、名單OCR x/50、緩衝50說明），ai-log API 回 quota 物件。計數含失敗/429嘗試（保守不超用）；計數查詢失敗 fail open 不誤擋。mock 8項驗證：跨重置日舊記錄不計、OCR滿50擋下不打API、審查滿400上傳照常且不打API/TG註明/ai_status=quota、用量計數正確。
 
 - v169 第二把 Gemini key：新增 secret GEMINI_API_KEY_PHOTO，照片審核／匿名審核／名單 OCR 改用第二把，查歌手維持 GEMINI_API_KEY；未設定第二把自動退回主 key 不影響現況。AI 請求記錄加 key_label 欄（主key/照片key，不記 key 值），AI 記錄頁標示每筆用哪把 key 與照片 key 是否已設定。提醒：額度算專案不算 key，新專案建 key 才有獨立額度，同專案多 key 共用。
