@@ -82,11 +82,59 @@ function sectionHtml(key, title, right, inner) {
     ${inner}</details>`;
 }
 
+/* 瘦身：先只載群組清單概要，展開某群組才載該群組明細（detail ?activityId= 直達該群組） */
+let summaryData = null, detailData = null, detailGroupId = "";
+const targetActivityId = new URLSearchParams(location.search).get("activityId") || "";
+let targetHandled = false;
+function mergedData() {
+  const groups = (summaryData.groups || []).map((g) => {
+    if (detailData && g.groupId === detailGroupId) {
+      const dg = (detailData.groups || [])[0];
+      if (dg) return dg;
+    }
+    return { ...g, members: [],
+      boundActivities: (g.boundActivities || []).map((b) => ({
+        activityId: b.activityId, activityTitle: b.activityTitle,
+        busMembers: [], noBus: [], seat: {}, unlistedNoBus: 0, webJoined: 0, capacity: 0,
+      })) };
+  });
+  return {
+    lineTokenSet: summaryData.lineTokenSet, nameBackfill: detailData?.nameBackfill || null,
+    countSchemaReady: detailData ? detailData.countSchemaReady : true,
+    groups,
+    events: detailData?.events || [], activities: detailData?.activities || [],
+    boundMembers: detailData?.boundMembers || [], managerTokens: detailData?.managerTokens || [],
+    tokenGroups: detailData?.tokenGroups || [], clicks: detailData?.clicks || [],
+  };
+}
+async function expandGroup(groupId) {
+  openGroupKey = groupId;
+  if (detailGroupId !== groupId || !detailData) {
+    detailData = await fetchGroupLogDetail(groupId);
+    detailGroupId = groupId;
+  }
+  render(mergedData());
+}
 async function load(refresh) {
   const app = document.getElementById("app");
   try {
-    const data = await fetchGroupLog(refresh);
-    render(data);
+    summaryData = await fetchGroupLogSummary(refresh);
+    if (!targetHandled && targetActivityId) {
+      targetHandled = true;
+      const g = (summaryData.groups || []).find((x) =>
+        (x.boundActivities || []).some((b) => b.activityId === targetActivityId));
+      if (g) { await expandGroup(g.groupId); return; }
+      openGroupKey = null;
+      render(mergedData());
+      const msg = document.getElementById("opMsg");
+      if (msg) msg.innerHTML = `<span style="color:#D8572A;font-weight:700;">這個活動尚未綁定群組，請展開下方群組後綁定。</span>`;
+      return;
+    }
+    if (openGroupKey) {
+      detailData = await fetchGroupLogDetail(openGroupKey);
+      detailGroupId = openGroupKey;
+    }
+    render(mergedData());
   } catch (e) {
     app.innerHTML = `<div class="empty">讀取失敗：${escHtml(e.message || e)}<br>
       若是尚未啟用，請先在 D1 執行 import-group-log SQL，再把官方帳號拉進群組測試。<br>
@@ -521,9 +569,7 @@ function render(data) {
   const app = document.getElementById("app");
   const boundActivityIds = new Set((data.groups || []).flatMap((g) =>
     (g.boundActivities || []).map((b) => b.activityId)));
-  if (openGroupKey === undefined) {
-    openGroupKey = data.groups.length ? data.groups[0].groupId : null;
-  }
+  if (openGroupKey === undefined) openGroupKey = null; // 清單先全收合，展開才載明細
   const groupsHtml = data.groups.length ? data.groups.map((g, gi) => {
     const actIds = new Set((g.boundActivities || []).map((b) => b.activityId));
     const myBound = (data.boundMembers || []).filter((m) => actIds.has(m.activityId));
@@ -621,6 +667,7 @@ function render(data) {
         <strong style="flex:1;">群組記錄</strong>
         <button class="btn btn-primary" id="reloadBtn">重新整理</button>
         <button class="btn btn-ghost" id="refreshNamesBtn">補查成員顯示名稱</button>
+        <a class="btn btn-ghost" href="ai-log.html">🤖 AI 請求記錄</a>
       </div>
       <p id="opMsg" style="font-size:.85rem;color:#666;margin:8px 0 0;"></p>
       ${sectionHtml("top|tg", "🌈 Telegram 通知（彩虹出任務）", "", `
@@ -642,15 +689,13 @@ function render(data) {
   if (window.__glExpireTimer) clearInterval(window.__glExpireTimer);
   window.__glExpireTimer = setInterval(refreshExpiry, 1000);
   // 群組卡收合：同時只展開一群
-  app.querySelectorAll("[data-group-toggle]").forEach((head) => head.addEventListener("click", () => {
+  app.querySelectorAll("[data-group-toggle]").forEach((head) => head.addEventListener("click", async () => {
     const key = head.dataset.groupToggle;
-    openGroupKey = openGroupKey === key ? null : key;
-    app.querySelectorAll("[data-group-card]").forEach((card) => {
-      const open = card.dataset.groupCard === openGroupKey;
-      card.classList.toggle("open", open);
-      const arrow = card.querySelector(".gl-group-head .panel-title span:last-child");
-      if (arrow) arrow.textContent = open ? "▴" : "▾";
-    });
+    if (openGroupKey === key) { openGroupKey = null; render(mergedData()); return; }
+    const msg = document.getElementById("opMsg");
+    if (msg) msg.textContent = "讀取該群組明細中…";
+    try { await expandGroup(key); }
+    catch (e) { if (msg) msg.textContent = "明細讀取失敗：" + (e.message || e); }
   }));
   // 區收合狀態跨重新整理保留
   app.querySelectorAll("details[data-sec]").forEach((d) => d.addEventListener("toggle", () => {

@@ -3947,10 +3947,29 @@ function bytesToBase64(bytes){
   for(let i=0;i<u.length;i+=0x8000) bin+=String.fromCharCode.apply(null,u.subarray(i,i+0x8000));
   return btoa(bin);
 }
-async function geminiReview(env,parts){
+// AI 請求記錄：每次 Gemini 呼叫一筆（不記 key/圖片/prompt），管理者頁看用量與 429。
+async function logAiRequest(env, feature, model, status, httpStatus, startedAt, parts, error) {
+  try {
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ai_request_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, feature TEXT NOT NULL,
+      model TEXT DEFAULT '', status TEXT NOT NULL, http_status INTEGER,
+      duration_ms INTEGER, input_images INTEGER DEFAULT 0, input_chars INTEGER DEFAULT 0,
+      error TEXT DEFAULT '')`).run();
+    const arr = Array.isArray(parts) ? parts : [];
+    await env.DB.prepare(`INSERT INTO ai_request_log
+      (created_at,feature,model,status,http_status,duration_ms,input_images,input_chars,error)
+      VALUES (?,?,?,?,?,?,?,?,?)`).bind(nowIso(), feature, model || "", status,
+      httpStatus || null, Math.max(0, Date.now() - startedAt),
+      arr.filter((x) => x && x.inlineData).length,
+      arr.reduce((n, x) => n + String((x && x.text) || "").length, 0),
+      String(error || "").slice(0, 200)).run();
+  } catch (e) { console.log("ai log failed", String(e && e.message || e)); }
+}
+async function geminiReview(env,parts,feature="photo_review"){
   if(!env.GEMINI_API_KEY) return {status:"skipped",flagged:false};
   const model=env.GEMINI_MODEL||"gemini-3.1-flash-lite"; // 3.1/3.5 Flash-Lite 免費約500/日；2.5-flash-lite 新制僅約20/日，勿用
   const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),15000);
+  const startedAt=Date.now();
   try{
     const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{
       method:"POST",signal:ctrl.signal,
@@ -3959,7 +3978,10 @@ async function geminiReview(env,parts){
         generationConfig:{temperature:0,maxOutputTokens:200,responseMimeType:"application/json"},
         safetySettings:["HARM_CATEGORY_SEXUALLY_EXPLICIT","HARM_CATEGORY_HATE_SPEECH","HARM_CATEGORY_HARASSMENT","HARM_CATEGORY_DANGEROUS_CONTENT"]
           .map(category=>({category,threshold:"BLOCK_NONE"}))})});
-    if(!res.ok){ console.log("gemini review http",res.status); return {status:"error",flagged:false}; }
+    if(!res.ok){ console.log("gemini review http",res.status);
+      await logAiRequest(env,feature,model,res.status===429?"429":"error",res.status,startedAt,parts,"HTTP "+res.status);
+      return {status:"error",flagged:false}; }
+    await logAiRequest(env,feature,model,"success",res.status,startedAt,parts,"");
     const r=await res.json();
     // Gemini 對露骨內容可能直接擋下不給答案：被擋視同標記
     if(r.promptFeedback&&r.promptFeedback.blockReason) return {status:"flagged",flagged:true,reason:"blocked"};
@@ -3970,7 +3992,9 @@ async function geminiReview(env,parts){
     const out=JSON.parse(m[0]);
     const flagged=out.flagged===true;
     return {status:flagged?"flagged":"passed",flagged,reason:String(out.reason||"").slice(0,100)};
-  }catch(e){ console.log("gemini review failed",String(e&&e.message||e)); return {status:"error",flagged:false}; }
+  }catch(e){ console.log("gemini review failed",String(e&&e.message||e));
+    await logAiRequest(env,feature,model,"error",0,startedAt,parts,String(e&&e.message||e));
+    return {status:"error",flagged:false}; }
   finally{ clearTimeout(timer); }
 }
 // 點歌查 AI：用 Gemini + Google 搜尋 grounding 查音圓編號對應的歌名/歌手。
@@ -3989,12 +4013,14 @@ async function geminiSongLookup(env,no){
   let lastStatus=0,lastDetail="";
   for(const model of models){
     const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),25000);
+    const startedAt=Date.now();
+    const songParts=[{text:`台灣音圓 KTV 點歌編號 ${no} 是哪一首歌？請上網搜尋「音圓 ${no}」確認。只回 JSON，不要其他文字：{"found":true或false,"title":"歌名","singer":"原唱歌手","note":"簡短依據，查不到填原因"}。查不到或不確定就 found=false，不要猜。`}];
     try{
       const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{
         method:"POST",signal:ctrl.signal,
         headers:{"content-type":"application/json","x-goog-api-key":env.GEMINI_API_KEY},
         body:JSON.stringify({
-          contents:[{parts:[{text:`台灣音圓 KTV 點歌編號 ${no} 是哪一首歌？請上網搜尋「音圓 ${no}」確認。只回 JSON，不要其他文字：{"found":true或false,"title":"歌名","singer":"原唱歌手","note":"簡短依據，查不到填原因"}。查不到或不確定就 found=false，不要猜。`}]}],
+          contents:[{parts:songParts}],
           tools:[{googleSearch:{}}],
           generationConfig:{temperature:0,maxOutputTokens:500}})});
       if(!res.ok){
@@ -4002,10 +4028,12 @@ async function geminiSongLookup(env,no){
         const errText=await res.text().catch(()=>"");
         try{ lastDetail=String(JSON.parse(errText)?.error?.message||"").slice(0,200); }catch(e){ lastDetail=errText.slice(0,200); }
         console.log("gemini song lookup http",model,res.status,lastDetail);
+        await logAiRequest(env,"song_lookup",model,res.status===429?"429":"error",res.status,startedAt,songParts,lastDetail||("HTTP "+res.status));
         if(res.status===429) throw new ApiError(429,"AI 免費額度用完（Flash 約20次/日，台北16:00重置），請用「查音圓」人工查詢"+(lastDetail?"｜"+lastDetail:""));
         if([400,404].includes(res.status)) continue;
         throw new ApiError(502,"AI 查詢失敗（HTTP "+res.status+(lastDetail?"："+lastDetail:"")+"）");
       }
+      await logAiRequest(env,"song_lookup",model,"success",res.status,startedAt,songParts,"");
       const r=await res.json();
       const cand=(r.candidates||[])[0];
       const text=((cand&&cand.content&&cand.content.parts)||[]).map(x=>x.text||"").join("");
@@ -4019,6 +4047,7 @@ async function geminiSongLookup(env,no){
     }catch(e){
       if(e instanceof ApiError) throw e;
       console.log("gemini song lookup failed",model,String(e&&e.message||e));
+      await logAiRequest(env,"song_lookup",model,"error",0,startedAt,songParts,String(e&&e.message||e));
       throw new ApiError(502,"AI 查詢失敗或逾時，請用「查音圓」人工查詢");
     } finally{ clearTimeout(timer); }
   }
@@ -4028,12 +4057,13 @@ async function geminiSongLookup(env,no){
 // 綁 LINE 名單多圖辨識：群組成員截圖＋乘車名單截圖（各可多張）分批送 Gemini
 // 抽名字、合併去重，再文字配對成 [{roster_name,line_name,confidence}]。
 // 只回辨識結果給管理者確認，不直接匯入；429/失敗明確報錯或回部分結果＋warnings。
-async function geminiJson(env, parts, maxOutputTokens = 4000) {
+async function geminiJson(env, parts, maxOutputTokens = 4000, feature = "roster_ocr") {
   if (!env.GEMINI_API_KEY) throw new ApiError(503, "AI 辨識尚未啟用（未設定 GEMINI_API_KEY），請用複製描述詞給外部 Gemini 或手動貼上匯入");
   const models = [...new Set([env.GEMINI_MODEL, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"].filter(Boolean))]; // Lite 新模型免費約500/日；不用 Flash(20/日) 也不用 2.5-flash-lite(20/日)
   let lastStatus = 0, sawQuota = false;
   for (const model of models) {
     const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 60000);
+    const startedAt = Date.now();
     try {
       const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
         method: "POST", signal: ctrl.signal,
@@ -4044,10 +4074,12 @@ async function geminiJson(env, parts, maxOutputTokens = 4000) {
         lastStatus = res.status;
         const errText = await res.text().catch(() => "");
         console.log("gemini roster http", model, res.status, errText.slice(0, 160));
+        await logAiRequest(env, feature, model, res.status === 429 ? "429" : "error", res.status, startedAt, parts, errText.slice(0, 160));
         if (res.status === 429) { sawQuota = true; break; } // 429 立即停，不連打燒額度
         if ([400, 404, 503].includes(res.status)) continue;
         throw new ApiError(502, "AI 辨識失敗（HTTP " + res.status + "），請稍後重試或用複製描述詞手動匯入");
       }
+      await logAiRequest(env, feature, model, "success", res.status, startedAt, parts, "");
       const r = await res.json();
       const cand = (r.candidates || [])[0];
       const text = ((cand && cand.content && cand.content.parts) || []).map((x) => x.text || "").join("");
@@ -4057,6 +4089,7 @@ async function geminiJson(env, parts, maxOutputTokens = 4000) {
     } catch (e) {
       if (e instanceof ApiError) throw e;
       console.log("gemini roster failed", model, String(e && e.message || e));
+      await logAiRequest(env, feature, model, "error", 0, startedAt, parts, String(e && e.message || e));
       throw new ApiError(502, "AI 辨識失敗或逾時，請稍後重試或用複製描述詞手動匯入");
     } finally { clearTimeout(timer); }
   }
@@ -4131,12 +4164,12 @@ async function geminiRosterMatch(env, groupImages, rosterImages) {
 const AI_REVIEW_RULE="你是活動照片牆的內容審查員。判斷內容是否含：色情/裸露/性暗示、暴力血腥、政治煽動、詐騙、仇恨或騷擾、未成年不當內容。泳裝/溫泉/一般旅遊照片不算違規。只回 JSON：{\"flagged\":true或false,\"reason\":\"簡短原因，沒違規填空字串\"}";
 async function aiReviewPhoto(env,bytes){
   return geminiReview(env,[{text:AI_REVIEW_RULE+"\n審查這張照片。"},
-    {inlineData:{mimeType:"image/jpeg",data:bytesToBase64(bytes)}}]);
+    {inlineData:{mimeType:"image/jpeg",data:bytesToBase64(bytes)}}],"photo_review");
 }
 // 匿名牆照片+標題一次審，省免費額度
 async function aiReviewAnon(env,bytes,caption){
   return geminiReview(env,[{text:AI_REVIEW_RULE+"\n審查這張照片與標題，任一違規就 flagged。標題：「"+(caption||"（無標題）")+"」"},
-    {inlineData:{mimeType:"image/jpeg",data:bytesToBase64(bytes)}}]);
+    {inlineData:{mimeType:"image/jpeg",data:bytesToBase64(bytes)}}],"anon_review");
 }
 
 // 照片回傳期限：一般使用者只能在活動開始日（含）到結束日+2天 23:59（台北）上傳；
@@ -4514,7 +4547,7 @@ async function cleanupExpiredAnon(env){
 // 文字 AI 審查（匿名留言）：Gemini，未設 key skipped、失敗 error 不擋（人工把關）
 async function aiReviewText(env,text){
   if(!text) return {status:"skipped",flagged:false};
-  return geminiReview(env,[{text:AI_REVIEW_RULE+"\n審查這段文字：「"+text+"」"}]);
+  return geminiReview(env,[{text:AI_REVIEW_RULE+"\n審查這段文字：「"+text+"」"}],"anon_review");
 }
 async function signedAnonUrl(env,postId,kind){
   const exp=Math.floor(Date.now()/1000)+PHOTO_URL_TTL;
@@ -6473,34 +6506,146 @@ export default {
             status: r.discord.status || null, error: r.discord.ok ? "" : (r.discord.error || "") } : null });
       }
 
+      // ===== AI 請求記錄（管理者）：今日/近7日統計＋最近記錄 =====
+      if (method === "GET" && path === "/api/admin/ai-log") {
+        await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ai_request_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, feature TEXT NOT NULL,
+          model TEXT DEFAULT '', status TEXT NOT NULL, http_status INTEGER,
+          duration_ms INTEGER, input_images INTEGER DEFAULT 0, input_chars INTEGER DEFAULT 0,
+          error TEXT DEFAULT '')`).run();
+        const feature = s(url.searchParams.get("feature")).trim();
+        const status = s(url.searchParams.get("status")).trim();
+        const where = [], binds = [];
+        if (feature) { where.push("feature=?"); binds.push(feature); }
+        if (status) { where.push("status=?"); binds.push(status); }
+        const whereSql = where.length ? " WHERE " + where.join(" AND ") : "";
+        // 台北日期：created_at 為 UTC ISO，+8 小時後取日期
+        const today = todayTaipei();
+        const since7 = new Date(Date.parse(today + "T00:00:00+08:00") - 6 * 86400000).toISOString();
+        const [todayRows, weekRows, recent] = await Promise.all([
+          env.DB.prepare(`SELECT feature,status,COUNT(*) AS n FROM ai_request_log
+            WHERE date(created_at,'+8 hours')=? GROUP BY feature,status`).bind(today).all(),
+          env.DB.prepare(`SELECT date(created_at,'+8 hours') AS d,feature,status,COUNT(*) AS n
+            FROM ai_request_log WHERE created_at>=? GROUP BY d,feature,status ORDER BY d`)
+            .bind(since7).all(),
+          env.DB.prepare(`SELECT * FROM ai_request_log${whereSql} ORDER BY id DESC LIMIT 200`)
+            .bind(...binds).all(),
+        ]);
+        return json({
+          today,
+          todayStats: todayRows.results.map((r) => ({ feature: r.feature, status: r.status, count: Number(r.n) })),
+          weekStats: weekRows.results.map((r) => ({ date: r.d, feature: r.feature, status: r.status, count: Number(r.n) })),
+          records: recent.results.map((r) => ({
+            id: Number(r.id), createdAt: formatTaipei(r.created_at), feature: r.feature,
+            model: s(r.model), status: r.status, httpStatus: r.http_status,
+            durationMs: Number(r.duration_ms) || 0, inputImages: Number(r.input_images) || 0,
+            inputChars: Number(r.input_chars) || 0, error: s(r.error),
+          })),
+        });
+      }
+
       // ===== 群組記錄（bot 進群/發言者/token 點擊，管理者看 log 情形）=====
       if (method === "GET" && path === "/api/admin/group-log") {
         try {
+          // 瘦身：?summary=1 只回群組清單概要（不撈成員/事件/名單明細）；
+          // ?groupId= 或 ?activityId= 只撈該群組明細；無參數維持舊全量（相容）。
+          const wantSummary = url.searchParams.get("summary") === "1";
+          let onlyGroupId = s(url.searchParams.get("groupId")).trim();
+          const onlyActivityId = s(url.searchParams.get("activityId")).trim();
+          if (!onlyGroupId && onlyActivityId) {
+            const brow = await env.DB.prepare(
+              "SELECT group_id FROM activity_group_bindings WHERE activity_id=?")
+              .bind(onlyActivityId).first().catch(() => null);
+            if (!brow) return json({ summary: false, groupId: "", activityId: onlyActivityId,
+              notBound: true, groups: [], events: [], activities: [], boundMembers: [],
+              managerTokens: [], tokenGroups: [], clicks: [], countSchemaReady: true,
+              lineTokenSet: Boolean(lineAccessToken(env)), nameBackfill: null });
+            onlyGroupId = brow.group_id;
+          }
+          if (wantSummary) {
+            const [{ results: chats }, { results: seenCounts }, { results: bindings },
+                   { results: obtainedRows }] = await Promise.all([
+              env.DB.prepare("SELECT * FROM group_chats ORDER BY last_seen_at DESC").all(),
+              env.DB.prepare(
+                `SELECT group_id, COUNT(*) AS seen_total,
+                   SUM(CASE WHEN left_at IS NULL THEN 1 ELSE 0 END) AS seen_in_group
+                 FROM group_members_seen GROUP BY group_id`).all(),
+              env.DB.prepare(
+                `SELECT b.group_id,b.activity_id,a.title AS act_title
+                 FROM activity_group_bindings b LEFT JOIN activities a ON a.id=b.activity_id`).all(),
+              env.DB.prepare(
+                `SELECT group_id, COUNT(DISTINCT user_id) AS obtained FROM (
+                   SELECT group_id,user_id FROM group_members_seen WHERE left_at IS NULL
+                   UNION ALL
+                   SELECT b.group_id,m.user_id FROM activity_members m
+                   JOIN activity_group_bindings b ON b.activity_id=m.activity_id
+                 ) GROUP BY group_id`).all().catch(() => ({ results: [] })),
+            ]);
+            if (url.searchParams.get("refresh") === "1")
+              await refreshGroupChatSummaries(env, chats, { force: true }).catch(() => {});
+            const botCountsS = await botCountMap(env).catch(() => ({}));
+            const countsS = {}, boundS = {}, obtainedS = {};
+            for (const c of seenCounts) countsS[c.group_id] = c;
+            for (const b of bindings) (boundS[b.group_id] ||= []).push(
+              { activityId: b.activity_id, activityTitle: s(b.act_title) });
+            for (const r of obtainedRows) obtainedS[r.group_id] = Number(r.obtained) || 0;
+            return json({
+              summary: true, lineTokenSet: Boolean(lineAccessToken(env)),
+              groups: chats.map((g) => {
+                const c = countsS[g.group_id] || {};
+                const botCount = botCountsS[g.group_id] ?? DEFAULT_BOT_COUNT;
+                const memberCount = humanMemberCount(g.member_count, botCount);
+                const obtainedCount = obtainedS[g.group_id] ?? (Number(c.seen_in_group) || 0);
+                return {
+                  groupId: g.group_id, groupMasked: maskTailId(g.group_id),
+                  botPresent: Number(g.bot_present) === 1,
+                  groupName: s(g.group_name), pictureUrl: s(g.picture_url),
+                  botCount, rawMemberCount: g.member_count == null ? null : Number(g.member_count),
+                  memberCount, summaryUpdatedAt: formatTaipei(g.summary_updated_at),
+                  summaryError: s(g.summary_error),
+                  seenTotal: Number(c.seen_total) || 0, seenInGroup: Number(c.seen_in_group) || 0,
+                  seenLeft: (Number(c.seen_total) || 0) - (Number(c.seen_in_group) || 0),
+                  boundCount: 0, obtainedCount,
+                  missingCount: memberCount == null ? null : Math.max(0, memberCount - obtainedCount),
+                  firstSeenAt: formatTaipei(g.first_seen_at), lastSeenAt: formatTaipei(g.last_seen_at),
+                  joinedAt: formatTaipei(g.joined_at), leftAt: formatTaipei(g.left_at),
+                  lastEventType: s(g.last_event_type),
+                  boundActivities: boundS[g.group_id] || [],
+                };
+              }),
+            });
+          }
+          const gWhere = onlyGroupId ? " WHERE group_id=?" : "";
+          const gBind = onlyGroupId ? [onlyGroupId] : [];
+          const actIn = onlyGroupId
+            ? " WHERE activity_id IN (SELECT activity_id FROM activity_group_bindings WHERE group_id=?)"
+            : "";
           const [{ results: chats }, { results: seen }, { results: seenCounts },
                  { results: events }, { results: clicks }, { results: bindings }] = await Promise.all([
-            env.DB.prepare("SELECT * FROM group_chats ORDER BY last_seen_at DESC").all(),
-            env.DB.prepare("SELECT * FROM group_members_seen ORDER BY last_seen_at DESC LIMIT 500").all(),
-            // 已取得 ID 人數：distinct userId 分在群內（left_at 空）/曾取得含離群
+            env.DB.prepare(`SELECT * FROM group_chats${gWhere} ORDER BY last_seen_at DESC`).bind(...gBind).all(),
+            env.DB.prepare(`SELECT * FROM group_members_seen${gWhere} ORDER BY last_seen_at DESC LIMIT 500`).bind(...gBind).all(),
             env.DB.prepare(
               `SELECT group_id, COUNT(*) AS seen_total,
                  SUM(CASE WHEN left_at IS NULL THEN 1 ELSE 0 END) AS seen_in_group
-               FROM group_members_seen GROUP BY group_id`
-            ).all(),
-            env.DB.prepare("SELECT * FROM group_events ORDER BY created_at DESC, id DESC LIMIT 100").all(),
+               FROM group_members_seen${gWhere} GROUP BY group_id`
+            ).bind(...gBind).all(),
+            env.DB.prepare(`SELECT * FROM group_events${gWhere} ORDER BY created_at DESC, id DESC LIMIT 100`).bind(...gBind).all(),
             env.DB.prepare(
               `SELECT c.*,a.title AS act_title,t.created_by_name AS token_created_by_name,
                  t.created_at AS token_created_at,t.revoked_at AS token_revoked_at
                FROM share_token_clicks c
                LEFT JOIN activities a ON a.id=c.activity_id
                LEFT JOIN share_tokens t ON t.token=c.token
+               ${onlyGroupId ? "WHERE c.activity_id IN (SELECT activity_id FROM activity_group_bindings WHERE group_id=?)" : ""}
                ORDER BY c.clicked_at DESC, c.id DESC LIMIT 500`
-            ).all(),
+            ).bind(...gBind).all(),
             env.DB.prepare(
               `SELECT b.*,a.title AS act_title,a.capacity,
                  COALESCE(a.baseline_joined,0) + (SELECT COUNT(*) FROM registrations r WHERE r.activity_id=a.id) AS joined
                FROM activity_group_bindings b
-               LEFT JOIN activities a ON a.id=b.activity_id`
-            ).all(),
+               LEFT JOIN activities a ON a.id=b.activity_id
+               ${onlyGroupId ? "WHERE b.group_id=?" : ""}`
+            ).bind(...gBind).all(),
           ]);
           // 點卡綁定成員＋管理者分享 token（表/欄位未建就回空，不擋群組記錄頁）
           let boundMembers = [], managerTokens = [];
@@ -6511,14 +6656,16 @@ export default {
                LEFT JOIN activities a ON a.id=m.activity_id
                LEFT JOIN activity_member_checks c
                  ON c.activity_id=m.activity_id AND c.user_id=m.user_id
-               ORDER BY m.bound_at DESC LIMIT 500`).all()).results;
+               ${onlyGroupId ? "WHERE m.activity_id IN (SELECT activity_id FROM activity_group_bindings WHERE group_id=?)" : ""}
+               ORDER BY m.bound_at DESC LIMIT 500`).bind(...gBind).all()).results;
           } catch (e) {
             if (!groupLogSchemaMissing(e)) throw e;
             try { // 查核表未建：退回只查成員名單
               boundMembers = (await env.DB.prepare(
                 `SELECT m.*,a.title AS act_title FROM activity_members m
                  LEFT JOIN activities a ON a.id=m.activity_id
-                 ORDER BY m.bound_at DESC LIMIT 500`).all()).results;
+                 ${onlyGroupId ? "WHERE m.activity_id IN (SELECT activity_id FROM activity_group_bindings WHERE group_id=?)" : ""}
+                 ORDER BY m.bound_at DESC LIMIT 500`).bind(...gBind).all()).results;
             } catch (e2) { if (!groupLogSchemaMissing(e2)) throw e2; }
           }
           // 進行中活動（未過期或未填日期）：群組列「綁定活動」選單用
@@ -6536,7 +6683,8 @@ export default {
                FROM share_tokens t
                LEFT JOIN activities a ON a.id=t.activity_id
                WHERE t.purpose LIKE 'manager_share%'
-               ORDER BY t.created_at DESC LIMIT 100`).all()).results;
+               ${onlyGroupId ? "AND t.activity_id IN (SELECT activity_id FROM activity_group_bindings WHERE group_id=?)" : ""}
+               ORDER BY t.created_at DESC LIMIT 100`).bind(...gBind).all()).results;
           } catch (e) { if (!groupLogSchemaMissing(e)) throw e; }
           // 名稱補齊：本地已知名稱（報名/點卡等留名）先補；按重新整理（refresh=1）
           // 再逐人打 LINE API 重試，失敗原因回傳頁面顯示。
@@ -6580,14 +6728,14 @@ export default {
           const botCounts = await botCountMap(env).catch(() => ({}));
           try {
             noBusRows = (await env.DB.prepare(
-              "SELECT * FROM activity_no_bus ORDER BY created_at, id").all()).results;
+              `SELECT * FROM activity_no_bus${actIn} ORDER BY created_at, id`).bind(...gBind).all()).results;
           } catch (e) {
             if (groupCountSchemaMissing(e)) countSchemaReady = false; else throw e;
           }
           let busSchemaReady = true, busRows = [];
           try {
             busRows = (await env.DB.prepare(
-              "SELECT * FROM activity_bus_members ORDER BY activity_id, sort_order, id").all()).results;
+              `SELECT * FROM activity_bus_members${actIn} ORDER BY activity_id, sort_order, id`).bind(...gBind).all()).results;
           } catch (e) {
             if (busSchemaMissing(e)) busSchemaReady = false; else throw e;
           }
@@ -6597,7 +6745,7 @@ export default {
               await matchBusEntry(env, r).catch(() => {});
             }
             busRows = (await env.DB.prepare(
-              "SELECT * FROM activity_bus_members ORDER BY activity_id, sort_order, id").all()).results;
+              `SELECT * FROM activity_bus_members${actIn} ORDER BY activity_id, sort_order, id`).bind(...gBind).all()).results;
           }
           const seatMap = await seatDataMap(env).catch(() => ({}));
           if (!Object.keys(seatMap).length) countSchemaReady = false;
@@ -6669,13 +6817,14 @@ export default {
           const seenIdsByGroup = {}, boundIdsByGroup = {};
           try {
             const { results: seenIds } = await env.DB.prepare(
-              "SELECT group_id,user_id FROM group_members_seen WHERE left_at IS NULL").all();
+              `SELECT group_id,user_id FROM group_members_seen WHERE left_at IS NULL${onlyGroupId ? " AND group_id=?" : ""}`).bind(...gBind).all();
             for (const r of seenIds) (seenIdsByGroup[r.group_id] ||= new Set()).add(r.user_id);
           } catch (e) { if (!groupLogSchemaMissing(e)) throw e; }
           try {
             const { results: boundIds } = await env.DB.prepare(
               `SELECT DISTINCT b.group_id,m.user_id FROM activity_members m
-               JOIN activity_group_bindings b ON b.activity_id=m.activity_id`).all();
+               JOIN activity_group_bindings b ON b.activity_id=m.activity_id
+               ${onlyGroupId ? "WHERE b.group_id=?" : ""}`).bind(...gBind).all();
             for (const r of boundIds) (boundIdsByGroup[r.group_id] ||= new Set()).add(r.user_id);
           } catch (e) { if (!groupLogSchemaMissing(e)) throw e; }
           // token 點擊依 token 分群：管理者 token 全列（含 0 點擊），
@@ -6723,6 +6872,7 @@ export default {
             Object.assign(eventNameMap, knownEv);
           }
           return json({
+            summary: false, groupId: onlyGroupId || "",
             lineTokenSet: Boolean(lineAccessToken(env)),
             nameBackfill,
             countSchemaReady,
