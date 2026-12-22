@@ -1021,9 +1021,10 @@ async function registerDiscordCommand(env) {
 const LIFF_ID_FALLBACK = "2008568136-hwE2jXK5"; // 公開識別碼，同前端 CONFIG.LIFF_ID
 
 async function verifyLineSignature(env, rawBody, signature) {
-  if (!env.LINE_CHANNEL_SECRET || !signature) return false;
+  const secret = s(env.LINE_CHANNEL_SECRET).trim();
+  if (!secret || !signature) return false;
   const key = await crypto.subtle.importKey(
-    "raw", new TextEncoder().encode(env.LINE_CHANNEL_SECRET),
+    "raw", new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
   );
   const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(rawBody));
@@ -1724,6 +1725,7 @@ async function replyLine(env, replyToken, messages) {
     });
     const detail = resp.ok ? "" : (await resp.text().catch(() => "")).slice(0, 300);
     console.log("line reply", resp.status, detail);
+    if (!resp.ok) await logWebhookDiag(env, "reply_fail", resp.status + " " + detail);
     return { ok: resp.ok, status: resp.status, detail };
   } catch (e) {
     // 網路錯誤/逾時不可往外丟，否則 replyFlexOrText 的純文字 fallback 永遠跑不到、指令變無聲
@@ -2061,16 +2063,29 @@ async function forwardGroupImageToTelegram(env, ev) {
   console.log("group image forwarded", r.ok ? `sent ${r.sent}/${r.total} via ${r.method}` : `failed: ${r.error || ""}`);
 }
 
+// webhook 診斷：記錄最近一次事件/驗簽/回覆狀態，/api/health 可看（無訊息內容）
+async function logWebhookDiag(env, kind, detail) {
+  if (!env.DB) return;
+  try {
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS webhook_diag (
+      id INTEGER PRIMARY KEY CHECK(id=1), kind TEXT, detail TEXT, at TEXT)`).run();
+    await env.DB.prepare(`INSERT INTO webhook_diag (id,kind,detail,at) VALUES (1,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,detail=excluded.detail,at=excluded.at`)
+      .bind(kind, s(detail).slice(0, 200), nowIso()).run();
+  } catch {}
+}
 async function handleLineWebhook(request, env, ctx) {
   const rawBody = await request.text();
   const signature = request.headers.get("x-line-signature") || "";
   if (!(await verifyLineSignature(env, rawBody, signature))) {
+    await logWebhookDiag(env, "signature_fail", "hasSecret=" + Boolean(s(env.LINE_CHANNEL_SECRET).trim()));
     return json({ error: "invalid signature" }, 401);
   }
   // 驗證通過後一律回 200，避免 LINE 重送風暴；個別事件失敗只記錄。
   let payload = {};
   try { payload = JSON.parse(rawBody || "{}"); } catch { return json({ ok: true }); }
   console.log("line webhook events", (payload.events || []).map((e) => e.type + ":" + (e.message?.type || "")).join(","));
+  await logWebhookDiag(env, "events", (payload.events || []).map((e) => e.type + ":" + (e.message?.type || "") + ":" + (s(e.message?.text).startsWith("/") ? s(e.message.text).slice(0,20) : "")).join(","));
   for (const ev of payload.events || []) {
     try {
       // bot 進群/發言者/成員進出記錄（不記訊息內容）；表未建或失敗不影響指令與 200
@@ -4804,7 +4819,9 @@ export default {
         let db = false;
         if (env.DB) { try { await env.DB.prepare("SELECT 1").first(); db = true; } catch { db = false; } }
         if (ctx && ctx.waitUntil) ctx.waitUntil(ensureTelegramWebhook(env, url.origin));
-        return json({ ok: true, phase: 2, ts: nowIso(), db });
+        let webhook = null;
+        if (env.DB) { try { webhook = await env.DB.prepare("SELECT kind,detail,at FROM webhook_diag WHERE id=1").first(); } catch {} }
+        return json({ ok: true, phase: 2, ts: nowIso(), db, webhook });
       }
       const gradMatch = path.match(/^\/api\/gradient\/(\d+)\.png$/);
       if (gradMatch && method === "GET") {

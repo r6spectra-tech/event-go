@@ -6,6 +6,8 @@
 
 ### Added
 
+- v179 webhook 診斷＋secret 去空白：Chuan 回報更新後 /行程 無反應；mock webhook 已綁定/未綁定兩路徑與正式站真實活動資料皆正常回覆，正式站 health db:true。防禦修正：LINE_CHANNEL_SECRET 驗簽前 trim（後台貼上帶空白會全數驗簽失敗無聲）；新增 webhook_diag 表記錄最近一次事件/驗簽失敗/回覆失敗（不記訊息內容，指令除外），/api/health 回 webhook 診斷供定位。
+
 - v178 群組綁定完成提示（不推播，Chuan 決定：群組推播按成員數計費）：未綁定 Flex 卡記住原指令（/行程、/行程2、/調查、/點歌、/分組N、/繳費）以 ?cmd= 帶進 LIFF 群組記錄綁定頁（前端白名單驗證）；頁面頂部提示綁定後回群組再打一次，綁定完成畫面顯示「✅ 已綁定{活動名}，回群組再打一次 {原指令}」＋「📋 複製 {原指令}」按鈕（clipboard，fallback execCommand）方便貼回群組。無原指令（其他入口綁定）顯示一般完成提示。mock 驗證指令傳遞、白名單、完成文案。
 
 - v177 /繳費 Flex 標題列修正＋第3頁登記按鈕：四頁標題列頁碼膠囊改窄（1/4 等 40px、主辦人頁「管理員專區 4/4」104px，flex:0 不擠標題），標題不換行（修正「LINE Pay 轉帳」被膠囊擠到換行）。第3頁第二顆按鈕「查看活動詳情」改「✏️ 登記支付完成」，開 payForm 帶 method=linepay 預選 LINE PAY（register-page 新增 method 參數預選，transfer/linepay/cash 白名單）；未設定主辦人 LINE 時維持原按鈕。/繳費 與 detail 分享前後端 Flex JSON mock 驗證完全一致。
