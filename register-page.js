@@ -61,6 +61,8 @@ async function renderPayForm() {
       a(),
       (document.getElementById("msg").textContent =
         `💡 您於 (${t.updatedAt}) 登記過，重新送出將會覆蓋更新。`)),
+    ["transfer", "linepay", "cash"].includes(params.get("method")) &&
+      ((n.value = params.get("method")), a()),
     document.getElementById("submitBtn").addEventListener("click", async () => {
       const t = n.value,
         i = document.getElementById("last4").value.trim(),

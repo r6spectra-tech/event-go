@@ -1399,6 +1399,7 @@ function paymentFlexCarousel(env, act) {
   const detailUrl = liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`);
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
   const payFormUrl = `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=payForm`;
+  const payFormLinePayUrl = payFormUrl + "&method=linepay";
   const payAdminUrl = `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=payAdmin`;
   const payShareUrl = `https://liff.line.me/${liffId}/register.html?activityId=${encodeURIComponent(act.id)}&view=payShare`;
   const bankCode = s(act.bank_code).trim();
@@ -1410,14 +1411,15 @@ function paymentFlexCarousel(env, act) {
   const organizerLineUrl = s(act.organizer_line_url).trim();
   const btn = (label, action, style, color) => ({ type: "button", style: style || "primary",
     ...(color ? { color } : {}), height: "sm", action });
-  const pill = (text, bg) => ({ type: "box", layout: "vertical", backgroundColor: bg || "#2E3D5C",
-    cornerRadius: "999px", paddingStart: "10px", paddingEnd: "10px", paddingTop: "3px", paddingBottom: "3px",
-    contents: [txt(text, { size: "xs", color: "#FFFFFF", align: "center" })] });
+  const pill = (text, bg, width) => ({ type: "box", layout: "vertical", backgroundColor: bg || "#2E3D5C",
+    ...(width ? { width } : {}), flex: 0,
+    cornerRadius: "999px", paddingStart: "8px", paddingEnd: "8px", paddingTop: "3px", paddingBottom: "3px",
+    contents: [txt(text, { size: "xs", color: "#FFFFFF", align: "center", wrap: false })] });
   const bubble = (headTitle, pageLabel, contents, buttons) => ({ type: "bubble", size: "mega",
     header: { type: "box", layout: "horizontal", backgroundColor: "#17233D",
       paddingAll: "14px", alignItems: "center", contents: [
-        txt(headTitle, { weight: "bold", size: "md", color: "#FFFFFF", flex: 1 }),
-        pill(pageLabel),
+        txt(headTitle, { weight: "bold", size: "md", color: "#FFFFFF", flex: 1, wrap: false }),
+        pill(pageLabel, null, pageLabel.length > 4 ? "104px" : "40px"),
       ] },
     body: { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents },
     ...(buttons && buttons.length ? { footer: { type: "box", layout: "vertical", spacing: "sm",
@@ -1504,7 +1506,7 @@ function paymentFlexCarousel(env, act) {
   ], organizerLineUrl ? [
     btn("💬 主辦人 LINE（LINE Pay 轉帳）",
       { type: "uri", label: "💬 主辦人 LINE（LINE Pay 轉帳）", uri: organizerLineUrl }, "primary", "#06C755"),
-    btn("ℹ️ 查看活動詳情", { type: "uri", label: "ℹ️ 查看活動詳情", uri: detailUrl }, "secondary"),
+    btn("✏️ 登記支付完成", { type: "uri", label: "✏️ 登記支付完成", uri: payFormLinePayUrl }, "secondary"),
   ] : [
     btn("ℹ️ 查看活動詳情", { type: "uri", label: "ℹ️ 查看活動詳情", uri: detailUrl }, "secondary"),
     btn("✏️ 登記匯款後 5 碼", { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"),

@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-176";
+const ASSETS_VERSION = "20261222-177";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1785,6 +1785,7 @@ function buildPaymentNoticeBubble(activity) {
   const detail = detailUrl(activity);
   const detailUrl2 = detail;
   const payFormUrl = registerUrl(activity.id, "payForm");
+  const payFormLinePayUrl = registerUrl(activity.id, "payForm", { method: "linepay" });
   const payAdminUrl = registerUrl(activity.id, "payAdmin");
   const payShareUrl = registerUrl(activity.id, "payShare");
   const bankCode = String(activity.bankCode || "").trim();
@@ -1802,14 +1803,15 @@ function buildPaymentNoticeBubble(activity) {
   const organizerLineUrl = String(activity.organizerLineUrl || "").trim();
   const btn = (label, action, style, color) => ({ type: "button", style: style || "primary",
     ...(color ? { color } : {}), height: "sm", action });
-  const pill = (text, bg) => ({ type: "box", layout: "vertical", backgroundColor: bg || "#2E3D5C",
-    cornerRadius: "999px", paddingStart: "10px", paddingEnd: "10px", paddingTop: "3px", paddingBottom: "3px",
-    contents: [txt(text, { size: "xs", color: "#FFFFFF", align: "center" })] });
+  const pill = (text, bg, width) => ({ type: "box", layout: "vertical", backgroundColor: bg || "#2E3D5C",
+    ...(width ? { width } : {}), flex: 0,
+    cornerRadius: "999px", paddingStart: "8px", paddingEnd: "8px", paddingTop: "3px", paddingBottom: "3px",
+    contents: [txt(text, { size: "xs", color: "#FFFFFF", align: "center", wrap: false })] });
   const bubble = (headTitle, pageLabel, contents, buttons) => ({ type: "bubble", size: "mega",
     header: { type: "box", layout: "horizontal", backgroundColor: "#17233D",
       paddingAll: "14px", alignItems: "center", contents: [
-        txt(headTitle, { weight: "bold", size: "md", color: "#FFFFFF", flex: 1 }),
-        pill(pageLabel),
+        txt(headTitle, { weight: "bold", size: "md", color: "#FFFFFF", flex: 1, wrap: false }),
+        pill(pageLabel, null, pageLabel.length > 4 ? "104px" : "40px"),
       ] },
     body: { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents },
     ...(buttons && buttons.length ? { footer: { type: "box", layout: "vertical", spacing: "sm",
@@ -1896,7 +1898,7 @@ function buildPaymentNoticeBubble(activity) {
   ], organizerLineUrl ? [
     btn("💬 主辦人 LINE（LINE Pay 轉帳）",
       { type: "uri", label: "💬 主辦人 LINE（LINE Pay 轉帳）", uri: organizerLineUrl }, "primary", "#06C755"),
-    btn("ℹ️ 查看活動詳情", { type: "uri", label: "ℹ️ 查看活動詳情", uri: detailUrl2 }, "secondary"),
+    btn("✏️ 登記支付完成", { type: "uri", label: "✏️ 登記支付完成", uri: payFormLinePayUrl }, "secondary"),
   ] : [
     btn("ℹ️ 查看活動詳情", { type: "uri", label: "ℹ️ 查看活動詳情", uri: detailUrl2 }, "secondary"),
     btn("✏️ 登記匯款後 5 碼", { type: "uri", label: "✏️ 登記匯款後 5 碼", uri: payFormUrl }, "secondary"),
