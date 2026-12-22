@@ -105,7 +105,7 @@ window.PAGES["bbq"] = {
         ? `<b style="color:#b3541e">${t.total}/${t.capacity}・剩 ${t.remaining} 位</b>`
         : `<button type="button" class="bbq-join" data-join="${t.id}" ${full || closed ? "disabled" : ""}>${full ? "已滿" : closed ? "停止招募" : `加入・剩${t.remaining}`}</button>`;
       return `<div class="bbq-card${t.isMine ? " mine" : ""}${full || closed ? " full" : ""}" data-team="${t.id}">
-        <div class="bbq-row"><div><div class="bbq-tname">${escHtml(t.name)}</div>
+        <div class="bbq-row"><div><div class="bbq-tname">${t.seq ? `第 ${t.seq} 組・` : ""}${escHtml(t.name)}</div>
         <div class="bbq-cap">隊長 ${escHtml(t.captainName)}${t.isCaptain ? "（你）" : ""}${t.tags.length ? "・" + t.tags.map(escHtml).join("・") : ""}${t.note ? "・" + escHtml(t.note) : ""}</div></div>${badge}</div>
         <div class="bbq-bar"><i style="width:${Math.min(100, t.total / t.capacity * 100)}%"></i></div>
         <div class="bbq-row"><div class="bbq-avatars">${avatars}</div>${joinBtn}</div></div>`;
@@ -175,7 +175,7 @@ window.PAGES["bbq"] = {
       const exportBtn = document.getElementById("bbqExportBtn");
       if (exportBtn) exportBtn.addEventListener("click", async () => {
         const text = (data.teams || []).map((t) =>
-          `【${t.name}】${t.total}/${t.capacity} 隊長:${t.captainName}\n`
+          `【${t.seq ? `第 ${t.seq} 組・` : ""}${t.name}】${t.total}/${t.capacity} 隊長:${t.captainName}\n`
           + t.members.map((m) => `- ${m.displayName}${m.qty > 1 ? ` +${m.qty - 1}${m.companionNote ? `(${m.companionNote})` : ""}` : ""}${m.isGrill ? " 🔥烤手" : ""}`).join("\n")
         ).join("\n\n") || "尚無隊伍";
         try { await navigator.clipboard.writeText(text); alert("名單已複製"); }
@@ -275,7 +275,7 @@ window.PAGES["bbq"] = {
       let qty = myMember ? myMember.qty : 1;
       const closed = !t.isOpen || t.locked || data.locked;
       el().innerHTML = `<a class="bbq-back" id="bbqBack">‹ 回隊伍列表</a>
-        <div class="bbq-hd" style="margin-top:8px;"><h1>🍖 ${escHtml(t.name)}</h1>
+        <div class="bbq-hd" style="margin-top:8px;"><h1>🍖 ${t.seq ? `第 ${t.seq} 組・` : ""}${escHtml(t.name)}</h1>
           <p>隊長 ${escHtml(t.captainName)}${t.tags.length ? "・" + t.tags.map(escHtml).join("・") : ""}${t.note ? "・" + escHtml(t.note) : ""}</p>
           <div class="bbq-stats">
             <div class="bbq-stat"><b>${t.total}/${t.capacity}</b><span>目前人數</span></div>

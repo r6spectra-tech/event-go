@@ -1239,6 +1239,117 @@ function pollEntryBubble(env, poll, actTitle) {
     buttons: [{ label: "參加調查", uri: liffUrl(env,
       `page=poll&pollId=${encodeURIComponent(poll.id)}&activityId=${encodeURIComponent(poll.activity_id)}`) }] });
 }
+// /烤肉、/烤肉N：綁定活動群組專用（/測試 模式一對一可用，比照 /行程 /調查 /點歌）。
+// 第N組 = 建立順序 seq，解散保留空號；總覽每卡 8 隊分頁，16 隊 = 2 卡不爆 Flex。
+async function bbqCommandData(env, act) {
+  await ensureBbqTables(env);
+  const [teams, members, setting] = await Promise.all([
+    env.DB.prepare("SELECT * FROM bbq_teams WHERE activity_id=? ORDER BY seq, created_at, id")
+      .bind(act.id).all(),
+    env.DB.prepare("SELECT * FROM bbq_members WHERE activity_id=? ORDER BY joined_at, id")
+      .bind(act.id).all(),
+    env.DB.prepare("SELECT locked FROM bbq_settings WHERE activity_id=?").bind(act.id).first(),
+  ]);
+  const byTeam = {};
+  for (const m of members.results || []) (byTeam[m.team_id] = byTeam[m.team_id] || []).push(m);
+  const out = (teams.results || []).map((t) => bbqTeamObj(t, byTeam[t.id] || [], ""));
+  return { teams: out, locked: !!(setting && setting.locked),
+    totalPeople: out.reduce((a, t) => a + t.total, 0) };
+}
+function bbqTeamStatus(t) {
+  if (t.locked) return "已鎖";
+  if (!t.isOpen) return "停止招募";
+  if (t.remaining <= 0) return "已滿";
+  return `剩 ${t.remaining} 位`;
+}
+function bbqListUrl(env, act) {
+  return liffUrl(env, `page=bbq&activityId=${encodeURIComponent(act.id)}`);
+}
+function bbqOverviewFlex(env, act, data) {
+  const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
+  const footer = { type: "box", layout: "vertical", spacing: "sm", contents: [
+    { type: "button", style: "primary", color: "#EF6C2A", height: "sm",
+      action: { type: "uri", label: "查看隊伍／我要組隊", uri: bbqListUrl(env, act) } } ] };
+  if (!data.teams.length) {
+    return entryFlexBubble(env, { title: "🔥 烤肉組隊", act, hero: false,
+      desc: "目前還沒有隊伍。自由參加，想烤的點下面開第一隊，其他人再點加入（每隊上限 10 人）。",
+      buttons: [{ label: "我要組隊", color: "#EF6C2A", uri: bbqListUrl(env, act) }] });
+  }
+  const perPage = 8;
+  const pages = Math.ceil(data.teams.length / perPage);
+  const bubbles = [];
+  for (let p = 0; p < pages; p++) {
+    const chunk = data.teams.slice(p * perPage, (p + 1) * perPage);
+    const contents = [
+      txt(p === 0 ? "🔥 烤肉組隊" : `🔥 烤肉組隊（${p + 1}/${pages}）`,
+        { weight: "bold", size: "lg" }),
+    ];
+    if (p === 0) {
+      contents.push(txt((s(act.title) || "旅行活動").slice(0, 100),
+        { size: "md", weight: "bold" }));
+      contents.push(txt(`已組隊 ${data.totalPeople} 人・${data.teams.length} 隊（自由參加，每隊上限 10 人）${data.locked ? "・🔒 組隊已鎖定" : ""}`,
+        { size: "sm", color: "#B3541E", weight: "bold" }));
+      contents.push(txt("輸入 /烤肉1 看第 1 組成員（數字換組別）",
+        { size: "xs", color: "#8a8a8a" }));
+    }
+    for (const t of chunk) {
+      contents.push({ type: "box", layout: "vertical", margin: "md", contents: [
+        txt(`第 ${t.seq} 組・${s(t.name).slice(0, 40)}`, { size: "sm", weight: "bold" }),
+        txt(`隊長 ${s(t.captainName).slice(0, 30) || "（未填）"}・${t.total}/${t.capacity}・${bbqTeamStatus(t)}`,
+          { size: "xs", color: t.remaining > 0 && t.isOpen && !t.locked ? "#555555" : "#999999" }),
+      ] });
+    }
+    if (pages > 1 && p < pages - 1) {
+      contents.push(txt("往右滑看更多隊 →", { size: "xs", color: "#EF6C2A", margin: "md" }));
+    }
+    bubbles.push({ type: "bubble", size: "mega",
+      body: { type: "box", layout: "vertical", spacing: "sm", contents }, footer });
+  }
+  return bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles.slice(0, 12) };
+}
+function bbqOverviewText(env, act, data) {
+  const lines = data.teams.map((t) =>
+    `第 ${t.seq} 組・${s(t.name)}（隊長 ${s(t.captainName)}）${t.total}/${t.capacity}・${bbqTeamStatus(t)}`);
+  return `🔥 烤肉組隊\n${s(act.title)}\n已組隊 ${data.totalPeople} 人・${data.teams.length} 隊\n` +
+    (lines.length ? lines.join("\n") + "\n" : "目前還沒有隊伍。\n") +
+    bbqListUrl(env, act);
+}
+function bbqTeamFlex(env, act, data, t) {
+  const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
+  const closed = data.locked || t.locked || !t.isOpen || t.remaining <= 0;
+  const contents = [
+    txt(`🍖 第 ${t.seq} 組・${s(t.name).slice(0, 40)}`, { weight: "bold", size: "lg" }),
+    txt((s(act.title) || "旅行活動").slice(0, 100), { size: "sm", color: "#8a8a8a" }),
+    txt(`隊長 ${s(t.captainName).slice(0, 30)} 👑・${t.total}/${t.capacity}・${bbqTeamStatus(t)}${data.locked ? "・🔒 組隊已鎖定" : ""}`,
+      { size: "sm", color: "#B3541E", weight: "bold", margin: "md" }),
+  ];
+  const meta = [...(t.tags || []), s(t.note).slice(0, 100)].filter(Boolean).join("・");
+  if (meta) contents.push(txt(meta, { size: "xs", color: "#888888" }));
+  contents.push({ type: "separator", margin: "md" });
+  for (const m of t.members.slice(0, 10)) {
+    contents.push(txt(
+      `${s(m.displayName).slice(0, 30) || "（未填名字）"}${m.isCaptain ? " 👑" : ""}${m.isGrill ? " 🔥 烤手" : ""}` +
+      (m.qty > 1 ? ` ＋${m.qty - 1} 同行${m.companionNote ? `（${s(m.companionNote).slice(0, 40)}）` : ""}` : ""),
+      { size: "sm", margin: "sm" }));
+  }
+  if (!t.members.length) contents.push(txt("目前沒有成員", { size: "sm", color: "#888888", margin: "sm" }));
+  return { type: "bubble", size: "mega",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "button", style: "primary", color: closed ? "#17233D" : "#EF6C2A", height: "sm",
+        action: { type: "uri", label: closed ? "查看這隊" : "加入這隊",
+          uri: liffUrl(env, `page=bbq&activityId=${encodeURIComponent(act.id)}&teamId=${encodeURIComponent(t.id)}`) } },
+      { type: "button", style: "secondary", height: "sm",
+        action: { type: "uri", label: "查看全部隊伍", uri: bbqListUrl(env, act) } },
+    ] } };
+}
+function bbqTeamText(env, act, t) {
+  const members = t.members.map((m) =>
+    `- ${s(m.displayName)}${m.isCaptain ? " 👑" : ""}${m.isGrill ? " 🔥烤手" : ""}` +
+    (m.qty > 1 ? ` +${m.qty - 1}${m.companionNote ? `(${s(m.companionNote)})` : ""}` : "")).join("\n");
+  return `🍖 第 ${t.seq} 組・${s(t.name)}\n隊長 ${s(t.captainName)}・${t.total}/${t.capacity}・${bbqTeamStatus(t)}\n${members}\n` +
+    liffUrl(env, `page=bbq&activityId=${encodeURIComponent(act.id)}&teamId=${encodeURIComponent(t.id)}`);
+}
 function checkinEntryBubble(env, act, round) {
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
   return entryFlexBubble(env, { title: "🚌 上車報到", act,
@@ -1293,6 +1404,8 @@ const COMMAND_GROUP_ONLY = [
   ["/行程", "綁定活動今天行程；後加數字看第 N 天（如 /行程2、/行程 2）"],
   ["/調查", "綁定活動進行中的調查（口味/飲料）"],
   ["/點歌", "綁定活動車上點歌"],
+  ["/烤肉", "綁定活動烤肉組隊總覽"],
+  ["/烤肉1", "第 1 組組隊情形（數字換組別，如 /烤肉2、/烤肉 2）"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -1367,7 +1480,7 @@ async function boundActivityForGroup(env, gid) {
 }
 
 // /測試（管理員專用）：開啟後 24 小時內，該管理員在一對一聊天室也能用
-// 原本限定綁定群組的指令（/行程 /調查 /點歌），以測試活動模擬綁定群組；
+// 原本限定綁定群組的指令（/行程 /調查 /點歌 /烤肉），以測試活動模擬綁定群組；
 // 其他依綁定活動的指令（/小飛機 /活動相簿 /匿名照片 /報到）也一併以該活動回覆。
 // 非管理員輸入 /測試 無效果、無回應。表自動建立，免跑 SQL。
 async function ensureTestModeTable(env) {
@@ -1791,7 +1904,7 @@ async function handleLineWebhook(request, env, ctx) {
         .replace(/／/g, "/").replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).trim();
 
       // 新指令：/指令 /行程 /調查 /點歌 /我的活動 /小飛機 /報到（必須加斜線；阿清旅遊除外）
-      // /行程 /調查 /點歌限定綁定活動，未綁定回未綁定 Flex；
+      // /行程 /調查 /點歌 /烤肉限定綁定活動，未綁定回未綁定 Flex；
       // 其餘一對一/未綁群組回進行中活動輪播/入口卡。
       const cmdName = cmd.replace(/^\//, "");
       // /測試（管理員專用）：非管理員無效果、無回應（直接略過，不回任何訊息）。
@@ -1806,7 +1919,7 @@ async function handleLineWebhook(request, env, ctx) {
             if (testCmd[1] && !/^\d+$/.test(testCmd[1])) {
               await env.DB.prepare("DELETE FROM manager_test_mode WHERE user_id=?").bind(uid).run();
               await replyLine(env, ev.replyToken, [{ type: "text",
-                text: "🧪 測試模式已關閉。一對一聊天室的群組專用指令（/行程 /調查 /點歌）恢復需在綁定群組使用。" }]);
+                text: "🧪 測試模式已關閉。一對一聊天室的群組專用指令（/行程 /調查 /點歌 /烤肉）恢復需在綁定群組使用。" }]);
             } else {
               let act = null;
               if (testCmd[1]) {
@@ -1834,7 +1947,7 @@ async function handleLineWebhook(request, env, ctx) {
               const numLabel = (s(act.id).match(/(\d+)$/) || [])[1];
               await replyLine(env, ev.replyToken, [{ type: "text", text:
                 `🧪 測試模式已開啟（24 小時）\n測試活動：${numLabel ? "行程" + Number(numLabel) + " " : ""}${s(act.title) || act.id}\n` +
-                "現在到一對一聊天室也能用群組專用指令：/行程、/調查、/點歌（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
+                "現在到一對一聊天室也能用群組專用指令：/行程、/調查、/點歌、/烤肉（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
                 "切換活動：/測試編號（如 /測試19）；關閉：/測試關閉" }]);
             }
           } catch (e) {
@@ -1870,6 +1983,43 @@ async function handleLineWebhook(request, env, ctx) {
           await replyLine(env, ev.replyToken, [{ type: "text", text: boundAct
             ? `行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}`)}`
             : "⚠️ 此群組尚未綁定，「/行程」指令無法使用。請管理員點「綁定群組」按鈕，將此群組綁定到活動後再試。" }]);
+        }
+        continue;
+      }
+      // /烤肉、/烤肉1、/烤肉 1：綁定活動群組專用，未綁定回未綁定 Flex；
+      // /測試 模式一對一可用（effectiveBoundActivity 已處理）。
+      const bbqCmd = cmd.match(/^\/烤肉\s*(\d{1,3})?$/);
+      if (bbqCmd) {
+        let boundAct = null;
+        try {
+          boundAct = await effectiveBoundActivity(env, ev);
+          if (!boundAct) {
+            await replyUnboundGroup(env, ev.replyToken, "烤肉");
+          } else {
+            const data = await bbqCommandData(env, boundAct);
+            if (!bbqCmd[1]) {
+              await replyFlexOrText(env, ev.replyToken, "烤肉組隊總覽",
+                bbqOverviewFlex(env, boundAct, data), bbqOverviewText(env, boundAct, data));
+            } else {
+              const seq = Number(bbqCmd[1]);
+              const team = data.teams.find((t) => t.seq === seq);
+              if (!team) {
+                const seqs = data.teams.map((t) => t.seq).join("、");
+                await replyLine(env, ev.replyToken, [{ type: "text", text:
+                  data.teams.length
+                    ? `目前沒有第 ${seq} 組（共 ${data.teams.length} 隊，組別：${seqs}）。輸入「/烤肉」看全部隊伍。`
+                    : "目前還沒有烤肉隊伍。輸入「/烤肉」可以開第一隊。" }]);
+              } else {
+                await replyFlexOrText(env, ev.replyToken, `第 ${seq} 組組隊情形`,
+                  bbqTeamFlex(env, boundAct, data, team), bbqTeamText(env, boundAct, team));
+              }
+            }
+          }
+        } catch (e) {
+          console.error("bbq command failed", String(e && e.message || e));
+          await replyLine(env, ev.replyToken, [{ type: "text", text: boundAct
+            ? `烤肉組隊\n${bbqListUrl(env, boundAct)}`
+            : "⚠️ 此群組尚未綁定，「/烤肉」指令無法使用。請管理員點「綁定群組」按鈕，將此群組綁定到活動後再試。" }]);
         }
         continue;
       }
@@ -2071,13 +2221,52 @@ async function ensureBbqTables(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS bbq_settings (
     activity_id TEXT PRIMARY KEY, locked INTEGER NOT NULL DEFAULT 0,
     updated_by TEXT DEFAULT '', updated_at TEXT NOT NULL)`).run();
+  // 組別編號 seq：第N組 = 依建立順序，解散/合併後保留空號不遞補，
+  // 避免 /烤肉3 之後指到不同隊。計數表保存下一號，刪隊不回收。
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS bbq_counters (
+    activity_id TEXT PRIMARY KEY, next_seq INTEGER NOT NULL DEFAULT 1)`).run();
+  const cols = await env.DB.prepare("PRAGMA table_info(bbq_teams)").all();
+  if (!(cols.results || []).some((c) => c.name === "seq")) {
+    await env.DB.prepare("ALTER TABLE bbq_teams ADD COLUMN seq INTEGER").run();
+  }
+  // 舊隊回填：seq 為空者依建立順序接在該活動目前最大號之後
+  const unnumbered = await env.DB.prepare(
+    "SELECT id, activity_id FROM bbq_teams WHERE seq IS NULL OR seq<=0 ORDER BY activity_id, created_at, id").all();
+  const nextByAct = {};
+  for (const t of unnumbered.results || []) {
+    if (nextByAct[t.activity_id] === undefined) {
+      const mx = await env.DB.prepare(
+        "SELECT COALESCE(MAX(seq),0) m FROM bbq_teams WHERE activity_id=?").bind(t.activity_id).first();
+      const counter = await env.DB.prepare(
+        "SELECT next_seq FROM bbq_counters WHERE activity_id=?").bind(t.activity_id).first();
+      nextByAct[t.activity_id] = Math.max(Number(mx && mx.m) || 0, (Number(counter && counter.next_seq) || 1) - 1) + 1;
+    }
+    await env.DB.prepare("UPDATE bbq_teams SET seq=? WHERE id=?")
+      .bind(nextByAct[t.activity_id]++, t.id).run();
+  }
+  // 計數表與現有最大號對齊（只往前、不倒退）
+  const maxes = await env.DB.prepare(
+    "SELECT activity_id, COALESCE(MAX(seq),0) m FROM bbq_teams GROUP BY activity_id").all();
+  for (const r of maxes.results || []) {
+    await env.DB.prepare(`INSERT INTO bbq_counters (activity_id, next_seq) VALUES (?,?)
+      ON CONFLICT(activity_id) DO UPDATE SET next_seq=MAX(next_seq, excluded.next_seq)`)
+      .bind(r.activity_id, (Number(r.m) || 0) + 1).run();
+  }
+}
+async function bbqNextSeq(env, activityId) {
+  await env.DB.prepare(`INSERT INTO bbq_counters (activity_id, next_seq) VALUES (?,1)
+    ON CONFLICT(activity_id) DO NOTHING`).bind(activityId).run();
+  const row = await env.DB.prepare(
+    "UPDATE bbq_counters SET next_seq=next_seq+1 WHERE activity_id=? RETURNING next_seq-1 AS seq")
+    .bind(activityId).first();
+  return Number(row && row.seq) || 1;
 }
 function bbqTeamObj(r, members, viewerId) {
   let tags = [];
   try { tags = JSON.parse(r.tags_json || "[]"); } catch { tags = []; }
   const total = members.reduce((a, m) => a + (Number(m.qty) || 1), 0);
   return {
-    id: r.id, activityId: r.activity_id, name: s(r.name),
+    id: r.id, seq: Number(r.seq) || 0, activityId: r.activity_id, name: s(r.name),
     captainId: r.captain_id, captainName: s(r.captain_name),
     capacity: Number(r.capacity) || 10, isOpen: !!r.is_open, locked: !!r.locked,
     tags: Array.isArray(tags) ? tags : [], note: s(r.note),
@@ -2161,12 +2350,13 @@ async function handleBbq(request, env, activityId, seg, method, body) {
     const tags = bbqNormTags(body.tags);
     const note = s(body.note).trim().slice(0, 200);
     const id = "bbq" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    const seq = await bbqNextSeq(env, activityId); // 已在隊被擋下時號碼作廢留空號，不回收
     const res = await env.DB.batch([
-      env.DB.prepare(`INSERT INTO bbq_teams (id,activity_id,name,captain_id,captain_name,capacity,is_open,locked,tags_json,note,created_at,updated_at)
-        SELECT ?,?,?,?,?,?,?,0,?,?,?,?
+      env.DB.prepare(`INSERT INTO bbq_teams (id,activity_id,name,captain_id,captain_name,capacity,is_open,locked,tags_json,note,created_at,updated_at,seq)
+        SELECT ?,?,?,?,?,?,?,0,?,?,?,?,?
         WHERE NOT EXISTS (SELECT 1 FROM bbq_members WHERE activity_id=? AND user_id=?)`)
         .bind(id, activityId, name, user.userId, displayName, capacity, isOpen,
-          JSON.stringify(tags), note, at, at, activityId, user.userId),
+          JSON.stringify(tags), note, at, at, seq, activityId, user.userId),
       env.DB.prepare(`INSERT INTO bbq_members (activity_id,team_id,user_id,display_name,qty,companion_note,is_grill,joined_at)
         SELECT ?,?,?,?,?,?,0,? WHERE EXISTS (SELECT 1 FROM bbq_teams WHERE id=?)`)
         .bind(activityId, id, user.userId, displayName, 1, "", at, id),

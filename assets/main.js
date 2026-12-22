@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-156";
+const ASSETS_VERSION = "20261222-157";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1372,7 +1372,7 @@ async function shareBbqTeam(activity, team) {
     type: "bubble",
     body: { type: "box", layout: "vertical", spacing: "sm", contents: [
       { type: "text", text: flexText(activity && activity.title, "旅行活動", 100), size: "sm", color: "#8a8a8a", wrap: true },
-      { type: "text", text: `🔥 ${flexText(team.name, "烤肉隊", 60)} 招募中`, weight: "bold", size: "lg", wrap: true },
+      { type: "text", text: `🔥 ${team.seq ? `第 ${team.seq} 組・` : ""}${flexText(team.name, "烤肉隊", 60)} 招募中`, weight: "bold", size: "lg", wrap: true },
       { type: "text", text: `${team.total}/${team.capacity}・剩 ${team.remaining} 位・隊長 ${flexText(team.captainName, "", 30)}`,
         size: "sm", color: "#b3541e", weight: "bold", margin: "md", wrap: true },
       team.tags && team.tags.length
