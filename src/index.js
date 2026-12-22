@@ -2229,6 +2229,13 @@ async function ensureBbqTables(env) {
   if (!(cols.results || []).some((c) => c.name === "seq")) {
     await env.DB.prepare("ALTER TABLE bbq_teams ADD COLUMN seq INTEGER").run();
   }
+  // 代建記錄：created_by 與 captain_id 不同 = 管理者代建（舊隊為空，不標示）
+  if (!(cols.results || []).some((c) => c.name === "created_by")) {
+    await env.DB.prepare("ALTER TABLE bbq_teams ADD COLUMN created_by TEXT DEFAULT ''").run();
+  }
+  if (!(cols.results || []).some((c) => c.name === "created_by_name")) {
+    await env.DB.prepare("ALTER TABLE bbq_teams ADD COLUMN created_by_name TEXT DEFAULT ''").run();
+  }
   // 舊隊回填：seq 為空者依建立順序接在該活動目前最大號之後
   const unnumbered = await env.DB.prepare(
     "SELECT id, activity_id FROM bbq_teams WHERE seq IS NULL OR seq<=0 ORDER BY activity_id, created_at, id").all();
@@ -2268,6 +2275,8 @@ function bbqTeamObj(r, members, viewerId) {
   return {
     id: r.id, seq: Number(r.seq) || 0, activityId: r.activity_id, name: s(r.name),
     captainId: r.captain_id, captainName: s(r.captain_name),
+    createdBy: s(r.created_by), createdByName: s(r.created_by_name),
+    isProxyCreated: !!s(r.created_by) && r.created_by !== r.captain_id,
     capacity: Number(r.capacity) || 10, isOpen: !!r.is_open, locked: !!r.locked,
     tags: Array.isArray(tags) ? tags : [], note: s(r.note),
     total, remaining: Math.max(0, (Number(r.capacity) || 10) - total),
@@ -2352,17 +2361,96 @@ async function handleBbq(request, env, activityId, seg, method, body) {
     const id = "bbq" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     const seq = await bbqNextSeq(env, activityId); // 已在隊被擋下時號碼作廢留空號，不回收
     const res = await env.DB.batch([
-      env.DB.prepare(`INSERT INTO bbq_teams (id,activity_id,name,captain_id,captain_name,capacity,is_open,locked,tags_json,note,created_at,updated_at,seq)
-        SELECT ?,?,?,?,?,?,?,0,?,?,?,?,?
+      env.DB.prepare(`INSERT INTO bbq_teams (id,activity_id,name,captain_id,captain_name,capacity,is_open,locked,tags_json,note,created_at,updated_at,seq,created_by,created_by_name)
+        SELECT ?,?,?,?,?,?,?,0,?,?,?,?,?,?,?
         WHERE NOT EXISTS (SELECT 1 FROM bbq_members WHERE activity_id=? AND user_id=?)`)
         .bind(id, activityId, name, user.userId, displayName, capacity, isOpen,
-          JSON.stringify(tags), note, at, at, seq, activityId, user.userId),
+          JSON.stringify(tags), note, at, at, seq, user.userId, displayName, activityId, user.userId),
       env.DB.prepare(`INSERT INTO bbq_members (activity_id,team_id,user_id,display_name,qty,companion_note,is_grill,joined_at)
         SELECT ?,?,?,?,?,?,0,? WHERE EXISTS (SELECT 1 FROM bbq_teams WHERE id=?)`)
         .bind(activityId, id, user.userId, displayName, 1, "", at, id),
     ]);
     if (!res[0].meta || res[0].meta.changes !== 1) {
       throw new ApiError(409, "你已經在一隊裡了，先退出原隊才能組新隊");
+    }
+    return json({ ok: true, teamId: id, ...(await bbqState(env, activityId, user)) });
+  }
+
+  // 管理者代建：隊長候選名單（報名者/綁定群組成員/活動成員/調查參加者/已知使用者）
+  if (method === "GET" && teamId === "candidates" && seg.length === 5) {
+    if (!mgr) throw new ApiError(403, "只有管理者可以代建隊伍");
+    const q = s(new URL(request.url).searchParams.get("q")).trim().toLowerCase();
+    const sources = [
+      ["報名者", "SELECT user_id, display_name FROM registrations WHERE activity_id=? AND display_name<>''", [activityId]],
+      ["群組成員", `SELECT g.user_id, g.display_name FROM group_members_seen g
+        JOIN activity_group_bindings b ON b.group_id=g.group_id
+        WHERE b.activity_id=? AND g.display_name<>'' AND g.left_at IS NULL`, [activityId]],
+      ["活動成員", "SELECT user_id, display_name FROM activity_members WHERE activity_id=? AND display_name<>''", [activityId]],
+      ["調查參加", `SELECT e.user_id, e.display_name FROM poll_entries e
+        JOIN polls p ON p.id=e.poll_id WHERE p.activity_id=? AND e.display_name<>''`, [activityId]],
+      ["已知使用者", "SELECT user_id, display_name FROM visits WHERE display_name<>'' ORDER BY ts DESC LIMIT 500", []],
+    ];
+    const byId = new Map();
+    for (const [label, sql, args] of sources) {
+      try {
+        const rows = await env.DB.prepare(sql).bind(...args).all();
+        for (const r of rows.results || []) {
+          if (!r.user_id || !s(r.display_name)) continue;
+          const cur = byId.get(r.user_id);
+          if (!cur) byId.set(r.user_id, { userId: r.user_id, displayName: s(r.display_name), sources: [label] });
+          else if (!cur.sources.includes(label)) cur.sources.push(label);
+        }
+      } catch { /* 該來源表未建就略過，不擋代建 */ }
+    }
+    const memberRows = await env.DB.prepare(
+      `SELECT m.user_id, t.seq, t.name FROM bbq_members m JOIN bbq_teams t ON t.id=m.team_id
+       WHERE m.activity_id=?`).bind(activityId).all();
+    const inTeam = {};
+    for (const r of memberRows.results || []) inTeam[r.user_id] = r;
+    let list = [...byId.values()];
+    if (q) list = list.filter((c) => c.displayName.toLowerCase().includes(q));
+    list.sort((a, b) => (inTeam[a.userId] ? 1 : 0) - (inTeam[b.userId] ? 1 : 0)
+      || a.displayName.localeCompare(b.displayName, "zh-Hant"));
+    return json({ candidates: list.slice(0, 80).map((c) => ({
+      ...c, inTeamSeq: inTeam[c.userId] ? Number(inTeam[c.userId].seq) || 0 : 0,
+      inTeamName: inTeam[c.userId] ? s(inTeam[c.userId].name) : "",
+    })) });
+  }
+
+  // 管理者代建隊伍：指定隊長（隊長佔 1 位、管理者不佔位）；鎖定時管理者仍可代建
+  if (method === "POST" && teamId === "proxy-create" && seg.length === 5) {
+    if (!mgr) throw new ApiError(403, "只有管理者可以代建隊伍");
+    let captainId = s(body.captainId).trim();
+    const captainName = s(body.captainName).trim().slice(0, 50);
+    if (!captainName) throw new ApiError(400, "請先選擇隊長");
+    // 佔位隊長：只填顯示名先建隊，真正的隊長加入後由管理者「設為隊長」轉移並移除佔位
+    const isPlaceholder = !captainId;
+    if (isPlaceholder) captainId = "bbq-placeholder-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    const existing = isPlaceholder ? null : await env.DB.prepare(
+      `SELECT t.seq, t.name FROM bbq_members m JOIN bbq_teams t ON t.id=m.team_id
+       WHERE m.activity_id=? AND m.user_id=?`).bind(activityId, captainId).first();
+    if (existing) {
+      throw new ApiError(409, `${captainName} 已在第 ${existing.seq} 組「${existing.name}」，一人同時只能在一隊`);
+    }
+    const name = (s(body.name).trim() || `${captainName}的烤肉隊`).slice(0, 40);
+    const capacity = bbqNormCapacity(body.capacity, 10);
+    const isOpen = body.isOpen === false ? 0 : 1;
+    const tags = bbqNormTags(body.tags);
+    const note = s(body.note).trim().slice(0, 200);
+    const id = "bbq" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    const seq = await bbqNextSeq(env, activityId);
+    const res = await env.DB.batch([
+      env.DB.prepare(`INSERT INTO bbq_teams (id,activity_id,name,captain_id,captain_name,capacity,is_open,locked,tags_json,note,created_at,updated_at,seq,created_by,created_by_name)
+        SELECT ?,?,?,?,?,?,?,0,?,?,?,?,?,?,?
+        WHERE NOT EXISTS (SELECT 1 FROM bbq_members WHERE activity_id=? AND user_id=?)`)
+        .bind(id, activityId, name, captainId, captainName, capacity, isOpen,
+          JSON.stringify(tags), note, at, at, seq, user.userId, displayName, activityId, captainId),
+      env.DB.prepare(`INSERT INTO bbq_members (activity_id,team_id,user_id,display_name,qty,companion_note,is_grill,joined_at)
+        SELECT ?,?,?,?,?,?,0,? WHERE EXISTS (SELECT 1 FROM bbq_teams WHERE id=?)`)
+        .bind(activityId, id, captainId, captainName, 1, "", at, id),
+    ]);
+    if (!res[0].meta || res[0].meta.changes !== 1) {
+      throw new ApiError(409, `${captainName} 已在其他隊伍，一人同時只能在一隊`);
     }
     return json({ ok: true, teamId: id, ...(await bbqState(env, activityId, user)) });
   }
@@ -2503,6 +2591,30 @@ async function handleBbq(request, env, activityId, seg, method, body) {
     requireCaptainOrManager(t);
     await env.DB.prepare("UPDATE bbq_teams SET locked=?, updated_at=? WHERE id=?")
       .bind(body.locked ? 1 : 0, at, teamId).run();
+    return json({ ok: true, ...(await bbqState(env, activityId, user)) });
+  }
+  // 設為隊長（管理者/現任隊長）：原隊長降為一般成員；
+  // 原隊長是代建佔位（bbq-placeholder-*）時轉移後移除佔位、不佔名額
+  if (method === "POST" && action === "transfer-captain" && seg.length === 6) {
+    const t = await getTeam();
+    requireCaptainOrManager(t);
+    if (globalLocked && !mgr) throw new ApiError(409, "組隊已鎖定，只有管理者可以調整隊長");
+    const targetId = s(body.userId);
+    if (!targetId || targetId.startsWith("bbq-placeholder-")) throw new ApiError(400, "請選擇隊內成員");
+    if (targetId === t.captain_id) throw new ApiError(409, "他已經是隊長了");
+    const target = await env.DB.prepare(
+      "SELECT * FROM bbq_members WHERE activity_id=? AND team_id=? AND user_id=?")
+      .bind(activityId, teamId, targetId).first();
+    if (!target) throw new ApiError(404, "這位成員不在這隊");
+    const stmts = [
+      env.DB.prepare("UPDATE bbq_teams SET captain_id=?, captain_name=?, updated_at=? WHERE id=? AND activity_id=?")
+        .bind(targetId, target.display_name, at, teamId, activityId),
+    ];
+    if (String(t.captain_id).startsWith("bbq-placeholder-")) {
+      stmts.push(env.DB.prepare("DELETE FROM bbq_members WHERE activity_id=? AND team_id=? AND user_id=?")
+        .bind(activityId, teamId, t.captain_id));
+    }
+    await env.DB.batch(stmts);
     return json({ ok: true, ...(await bbqState(env, activityId, user)) });
   }
   // 踢人（整組含 +N；不能踢隊長）

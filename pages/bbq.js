@@ -59,6 +59,9 @@ window.PAGES["bbq"] = {
     ".bbq-back{display:inline-block;margin:10px 14px 0;color:var(--teal);font-weight:700;text-decoration:none;cursor:pointer}",
     ".bbq-msg{font-size:.88rem;color:#b3541e;margin:10px 0;min-height:1em}",
     ".bbq-merge{background:#f2f8ff;border:1.5px solid #bcd6f5;border-radius:16px;padding:14px;margin-bottom:11px}",
+    ".bbq-cand{display:flex;align-items:center;gap:11px;width:100%;text-align:left;background:#fff;border:1.5px solid #eee4cd;border-radius:13px;padding:11px 13px;margin-bottom:8px;cursor:pointer;font-size:.95rem}",
+    ".bbq-cand.on{border:2.5px solid #2b6cb0;background:#f2f8ff}.bbq-cand:disabled{opacity:.45;cursor:default}",
+    ".bbq-cand .src{margin-left:auto;font-size:.72rem;color:#8a7f63;white-space:nowrap}",
   ].join(""),
   html: `<div class="bbq-wrap" id="bbqContent"><div class="loading" style="padding:30px;text-align:center;">讀取烤肉組隊中…</div></div>`,
   mount: function (root, document) {
@@ -106,7 +109,7 @@ window.PAGES["bbq"] = {
         : `<button type="button" class="bbq-join" data-join="${t.id}" ${full || closed ? "disabled" : ""}>${full ? "已滿" : closed ? "停止招募" : `加入・剩${t.remaining}`}</button>`;
       return `<div class="bbq-card${t.isMine ? " mine" : ""}${full || closed ? " full" : ""}" data-team="${t.id}">
         <div class="bbq-row"><div><div class="bbq-tname">${t.seq ? `第 ${t.seq} 組・` : ""}${escHtml(t.name)}</div>
-        <div class="bbq-cap">隊長 ${escHtml(t.captainName)}${t.isCaptain ? "（你）" : ""}${t.tags.length ? "・" + t.tags.map(escHtml).join("・") : ""}${t.note ? "・" + escHtml(t.note) : ""}</div></div>${badge}</div>
+        <div class="bbq-cap">隊長 ${escHtml(t.captainName)}${t.isCaptain ? "（你）" : ""}${t.isProxyCreated ? "・管理者代建" : ""}${t.tags.length ? "・" + t.tags.map(escHtml).join("・") : ""}${t.note ? "・" + escHtml(t.note) : ""}</div></div>${badge}</div>
         <div class="bbq-bar"><i style="width:${Math.min(100, t.total / t.capacity * 100)}%"></i></div>
         <div class="bbq-row"><div class="bbq-avatars">${avatars}</div>${joinBtn}</div></div>`;
     }
@@ -145,6 +148,7 @@ window.PAGES["bbq"] = {
       return `<h2 style="font-size:1rem;margin:18px 0 9px;">🛠 組隊管理（管理者）</h2>
         ${mergeRows || `<p class="bbq-small">沒有可合併的小隊建議。</p>`}
         <div class="bbq-btnrow">
+          <button type="button" class="bbq-btn primary" id="bbqProxyBtn">＋ 代建隊伍</button>
           <button type="button" class="bbq-btn" id="bbqExportBtn">複製名單</button>
           <button type="button" class="bbq-btn dark" id="bbqAdminLockBtn">${data.locked ? "🔓 解鎖組隊" : "🔒 鎖定組隊"}</button>
         </div>
@@ -167,6 +171,8 @@ window.PAGES["bbq"] = {
         if (mine) { view = "detail"; detailTeamId = mine.id; render(); }
         else { view = "create"; render(); }
       });
+      const proxyBtn = document.getElementById("bbqProxyBtn");
+      if (proxyBtn) proxyBtn.addEventListener("click", () => { view = "proxyCreate"; render(); });
       const lockBtn = document.getElementById("bbqAdminLockBtn");
       if (lockBtn) lockBtn.addEventListener("click", () => {
         if (!confirm(data.locked ? "解鎖組隊？" : "鎖定組隊？鎖定後不能再組隊／加入／退出／換隊。")) return;
@@ -276,7 +282,7 @@ window.PAGES["bbq"] = {
       const closed = !t.isOpen || t.locked || data.locked;
       el().innerHTML = `<a class="bbq-back" id="bbqBack">‹ 回隊伍列表</a>
         <div class="bbq-hd" style="margin-top:8px;"><h1>🍖 ${t.seq ? `第 ${t.seq} 組・` : ""}${escHtml(t.name)}</h1>
-          <p>隊長 ${escHtml(t.captainName)}${t.tags.length ? "・" + t.tags.map(escHtml).join("・") : ""}${t.note ? "・" + escHtml(t.note) : ""}</p>
+          <p>隊長 ${escHtml(t.captainName)}${t.isProxyCreated ? "・管理者代建" : ""}${t.tags.length ? "・" + t.tags.map(escHtml).join("・") : ""}${t.note ? "・" + escHtml(t.note) : ""}</p>
           <div class="bbq-stats">
             <div class="bbq-stat"><b>${t.total}/${t.capacity}</b><span>目前人數</span></div>
             <div class="bbq-stat"><b>${t.remaining}</b><span>剩餘名額</span></div>
@@ -285,9 +291,11 @@ window.PAGES["bbq"] = {
         <div class="bbq-body">
           ${t.members.map((m) => `<div class="bbq-member">
             <span class="bbq-av">${initial(m.displayName)}</span>
-            <span class="nm">${escHtml(m.displayName)}${m.isCaptain ? " 👑 隊長" : ""}${m.isGrill ? " 🔥 烤手" : ""}${m.qty > 1 ? ` ＋${m.qty - 1} 同行${m.companionNote ? `（${escHtml(m.companionNote)}）` : ""}` : ""}</span>
+            <span class="nm">${escHtml(m.displayName)}${m.isCaptain ? (String(m.userId).startsWith("bbq-placeholder-") ? " 👑 隊長（待本人加入）" : " 👑 隊長") : ""}${m.isGrill ? " 🔥 烤手" : ""}${m.qty > 1 ? ` ＋${m.qty - 1} 同行${m.companionNote ? `（${escHtml(m.companionNote)}）` : ""}` : ""}</span>
             ${(canManage || m.userId === profile.userId) && !data.locked
               ? `<button type="button" class="bbq-kick" data-grill="${escHtml(m.userId)}">${m.isGrill ? "取消烤手" : "標烤手"}</button>` : ""}
+            ${canManage && !m.isCaptain && (!data.locked || data.isManager)
+              ? `<button type="button" class="bbq-kick" data-transfer="${escHtml(m.userId)}" data-tname="${escHtml(m.displayName)}">設為隊長</button>` : ""}
             ${canManage && !m.isCaptain && !data.locked
               ? `<button type="button" class="bbq-kick" data-kick="${escHtml(m.userId)}">踢出</button>` : ""}
           </div>`).join("")}
@@ -349,6 +357,10 @@ window.PAGES["bbq"] = {
         if (!confirm(t.isCaptain ? "退出這隊？隊長會轉移給最早加入的隊員，沒人就解散。" : "退出這隊？同行者會一起退出。")) return;
         act(async () => { const r = await bbqApi(activityId, "/leave", "POST", {}); view = "list"; return r; });
       });
+      document.querySelectorAll("[data-transfer]").forEach((b) => b.addEventListener("click", () => {
+        if (!confirm(`把「${b.dataset.tname}」設為隊長？原隊長降為一般成員${String(t.captainId).startsWith("bbq-placeholder-") ? "，佔位隊長會被移除、不佔名額" : ""}。`)) return;
+        act(() => bbqApi(activityId, "/" + encodeURIComponent(t.id) + "/transfer-captain", "POST", { userId: b.dataset.transfer }));
+      }));
       document.querySelectorAll("[data-kick]").forEach((b) => b.addEventListener("click", () => {
         if (!confirm("踢出這位成員？同行者會一起踢出。")) return;
         act(() => bbqApi(activityId, "/" + encodeURIComponent(t.id) + "/kick", "POST", { userId: b.dataset.kick }));
@@ -375,9 +387,121 @@ window.PAGES["bbq"] = {
       });
     }
 
+    function renderProxyCreate() {
+      let selected = null, capacity = 10, isOpen = true;
+      const tags = new Set();
+      el().innerHTML = `<div class="bbq-hd"><h1>＋ 代建隊伍</h1>
+        <p>管理者幫別人開隊：隊長是被指定的人，你不佔名額</p></div>
+      <div class="bbq-body">
+        <span class="bbq-label">選擇隊長（報名者／群組成員／已知使用者）</span>
+        <input class="bbq-search" id="bbqCandSearch" type="search" placeholder="🔍 搜尋名字">
+        <div id="bbqCandList" style="margin-top:10px;"><p class="bbq-note">讀取候選名單中…</p></div>
+        <span class="bbq-label">或只填隊長名字先建隊（隊長之後加入，你再把他設為隊長）</span>
+        <input class="bbq-input" id="bbqPlaceholderName" maxlength="50" placeholder="例如：阿清（還沒登入過系統）">
+        <span class="bbq-label">隊名</span>
+        <input class="bbq-input" id="bbqName" maxlength="40" placeholder="選隊長後自動帶入">
+        <span class="bbq-label">每隊上限（最多 10 人）</span>
+        <div class="bbq-stepper"><button type="button" id="bbqCapMinus">−</button>
+          <b id="bbqCapVal">10 人</b><button type="button" id="bbqCapPlus">＋</button></div>
+        <span class="bbq-label">公開招募</span>
+        <div class="bbq-toggle" id="bbqOpenToggle"><div><b>開放加入</b>
+          <div class="bbq-small">群裡的人都能直接加入</div></div>
+          <div class="bbq-sw on" id="bbqOpenSw"><i></i></div></div>
+        <span class="bbq-label">備註標籤（可複選）</span>
+        <div class="bbq-tagrow">${TAGS.map((t) =>
+          `<button type="button" class="bbq-tag" data-tag="${t}">${t}</button>`).join("")}</div>
+        <span class="bbq-label">給隊員的話</span>
+        <input class="bbq-input" id="bbqNote" maxlength="200" placeholder="例如：集合時間、想烤什麼…">
+        <p class="bbq-msg" id="bbqFormMsg"></p>
+        <div class="bbq-btnrow">
+          <button type="button" class="bbq-btn" id="bbqFormBack">返回</button>
+          <button type="button" class="bbq-btn primary" id="bbqFormSubmit">代建隊伍</button>
+        </div>
+      </div>`;
+      const listEl = document.getElementById("bbqCandList");
+      let timer = null;
+      async function loadCandidates(q) {
+        try {
+          const r = await bbqApi(activityId, "/candidates" + (q ? "?q=" + encodeURIComponent(q) : ""), "GET", null);
+          const list = r.candidates || [];
+          listEl.innerHTML = list.length ? list.map((c) =>
+            `<button type="button" class="bbq-cand${selected && selected.userId === c.userId ? " on" : ""}"
+              data-cand="${escHtml(c.userId)}" data-name="${escHtml(c.displayName)}" ${c.inTeamName ? "disabled" : ""}>
+              <span class="bbq-av">${initial(c.displayName)}</span><span>${escHtml(c.displayName)}</span>
+              <span class="src">${c.inTeamName ? `已在第 ${c.inTeamSeq} 組` : c.sources.map(escHtml).join("・")}</span></button>`).join("")
+            : `<p class="bbq-note">找不到這個人。隊長需先報名活動、加入綁定群組或登入過系統，才會出現在名單。</p>`;
+          listEl.querySelectorAll("[data-cand]").forEach((b) => b.addEventListener("click", () => {
+            selected = { userId: b.dataset.cand, displayName: b.dataset.name };
+            document.getElementById("bbqPlaceholderName").value = "";
+            listEl.querySelectorAll("[data-cand]").forEach((x) => x.classList.toggle("on", x === b));
+            const nameInput = document.getElementById("bbqName");
+            if (!nameInput.value.trim() || nameInput.dataset.auto === "1") {
+              nameInput.value = selected.displayName + "的烤肉隊";
+              nameInput.dataset.auto = "1";
+            }
+          }));
+        } catch (e) {
+          listEl.innerHTML = `<p class="bbq-note">候選名單讀取失敗：${escHtml(e.message || e)}</p>`;
+        }
+      }
+      loadCandidates("");
+      document.getElementById("bbqCandSearch").addEventListener("input", (e) => {
+        clearTimeout(timer);
+        timer = setTimeout(() => loadCandidates(e.target.value.trim()), 300);
+      });
+      document.getElementById("bbqName").addEventListener("input", (e) => { e.target.dataset.auto = ""; });
+      document.getElementById("bbqPlaceholderName").addEventListener("input", (e) => {
+        if (!e.target.value.trim()) return;
+        selected = null;
+        listEl.querySelectorAll("[data-cand]").forEach((x) => x.classList.remove("on"));
+        const nameInput = document.getElementById("bbqName");
+        if (!nameInput.value.trim() || nameInput.dataset.auto === "1") {
+          nameInput.value = e.target.value.trim() + "的烤肉隊";
+          nameInput.dataset.auto = "1";
+        }
+      });
+      const capVal = document.getElementById("bbqCapVal");
+      document.getElementById("bbqCapMinus").addEventListener("click", () => {
+        capacity = Math.max(1, capacity - 1); capVal.textContent = capacity + " 人";
+      });
+      document.getElementById("bbqCapPlus").addEventListener("click", () => {
+        capacity = Math.min(10, capacity + 1); capVal.textContent = capacity + " 人";
+      });
+      document.getElementById("bbqOpenToggle").addEventListener("click", () => {
+        isOpen = !isOpen;
+        document.getElementById("bbqOpenSw").className = "bbq-sw" + (isOpen ? " on" : "");
+      });
+      document.querySelectorAll("[data-tag]").forEach((b) => b.addEventListener("click", () => {
+        if (tags.has(b.dataset.tag)) tags.delete(b.dataset.tag); else tags.add(b.dataset.tag);
+        b.classList.toggle("on");
+      }));
+      document.getElementById("bbqFormBack").addEventListener("click", () => { view = "list"; render(); });
+      document.getElementById("bbqFormSubmit").addEventListener("click", async (e) => {
+        const msg = document.getElementById("bbqFormMsg");
+        const placeholderName = document.getElementById("bbqPlaceholderName").value.trim();
+        if (!selected && !placeholderName) { msg.textContent = "請先選擇隊長，或填隊長名字先建隊"; return; }
+        e.target.disabled = true;
+        try {
+          data = await bbqApi(activityId, "/proxy-create", "POST", {
+            captainId: selected ? selected.userId : "",
+            captainName: selected ? selected.displayName : placeholderName,
+            name: document.getElementById("bbqName").value.trim(),
+            capacity, isOpen, tags: [...tags],
+            note: document.getElementById("bbqNote").value.trim(),
+            displayName: profile.displayName,
+          });
+          detailTeamId = data.teamId; view = "detail"; render();
+        } catch (err) {
+          msg.textContent = err.message || String(err);
+          e.target.disabled = false;
+        }
+      });
+    }
+
     function render() {
       if (view === "create") { el().innerHTML = teamFormHtml(null); wireTeamForm(null); window.scrollTo(0, 0); }
       else if (view === "edit") { const t = teamById(detailTeamId); el().innerHTML = teamFormHtml(t); wireTeamForm(t); window.scrollTo(0, 0); }
+      else if (view === "proxyCreate") { renderProxyCreate(); window.scrollTo(0, 0); }
       else if (view === "detail") { renderDetail(); }
       else renderList();
     }
