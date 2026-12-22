@@ -3948,40 +3948,49 @@ function bytesToBase64(bytes){
   return btoa(bin);
 }
 // AI 請求記錄：每次 Gemini 呼叫一筆（不記 key/圖片/prompt），管理者頁看用量與 429。
-async function logAiRequest(env, feature, model, status, httpStatus, startedAt, parts, error) {
+// 第二把 key：照片審核/匿名審核/名單OCR 用 GEMINI_API_KEY_PHOTO（新專案才有獨立額度），
+// 未設定退回主 key；查歌手維持 GEMINI_API_KEY。
+function geminiPhotoKey(env) {
+  return env.GEMINI_API_KEY_PHOTO
+    ? { key: env.GEMINI_API_KEY_PHOTO, label: "photo" }
+    : { key: env.GEMINI_API_KEY, label: "main" };
+}
+async function logAiRequest(env, feature, model, status, httpStatus, startedAt, parts, error, keyLabel = "main") {
   try {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS ai_request_log (
       id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, feature TEXT NOT NULL,
       model TEXT DEFAULT '', status TEXT NOT NULL, http_status INTEGER,
       duration_ms INTEGER, input_images INTEGER DEFAULT 0, input_chars INTEGER DEFAULT 0,
-      error TEXT DEFAULT '')`).run();
+      error TEXT DEFAULT '', key_label TEXT DEFAULT 'main')`).run();
+    try { await env.DB.prepare("ALTER TABLE ai_request_log ADD COLUMN key_label TEXT DEFAULT 'main'").run(); } catch {}
     const arr = Array.isArray(parts) ? parts : [];
     await env.DB.prepare(`INSERT INTO ai_request_log
-      (created_at,feature,model,status,http_status,duration_ms,input_images,input_chars,error)
-      VALUES (?,?,?,?,?,?,?,?,?)`).bind(nowIso(), feature, model || "", status,
+      (created_at,feature,model,status,http_status,duration_ms,input_images,input_chars,error,key_label)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).bind(nowIso(), feature, model || "", status,
       httpStatus || null, Math.max(0, Date.now() - startedAt),
       arr.filter((x) => x && x.inlineData).length,
       arr.reduce((n, x) => n + String((x && x.text) || "").length, 0),
-      String(error || "").slice(0, 200)).run();
+      String(error || "").slice(0, 200), keyLabel).run();
   } catch (e) { console.log("ai log failed", String(e && e.message || e)); }
 }
 async function geminiReview(env,parts,feature="photo_review"){
-  if(!env.GEMINI_API_KEY) return {status:"skipped",flagged:false};
+  const apiKey=geminiPhotoKey(env);
+  if(!apiKey.key) return {status:"skipped",flagged:false};
   const model=env.GEMINI_MODEL||"gemini-3.1-flash-lite"; // 3.1/3.5 Flash-Lite 免費約500/日；2.5-flash-lite 新制僅約20/日，勿用
   const ctrl=new AbortController(); const timer=setTimeout(()=>ctrl.abort(),15000);
   const startedAt=Date.now();
   try{
     const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{
       method:"POST",signal:ctrl.signal,
-      headers:{"content-type":"application/json","x-goog-api-key":env.GEMINI_API_KEY},
+      headers:{"content-type":"application/json","x-goog-api-key":apiKey.key},
       body:JSON.stringify({contents:[{parts}],
         generationConfig:{temperature:0,maxOutputTokens:200,responseMimeType:"application/json"},
         safetySettings:["HARM_CATEGORY_SEXUALLY_EXPLICIT","HARM_CATEGORY_HATE_SPEECH","HARM_CATEGORY_HARASSMENT","HARM_CATEGORY_DANGEROUS_CONTENT"]
           .map(category=>({category,threshold:"BLOCK_NONE"}))})});
     if(!res.ok){ console.log("gemini review http",res.status);
-      await logAiRequest(env,feature,model,res.status===429?"429":"error",res.status,startedAt,parts,"HTTP "+res.status);
+      await logAiRequest(env,feature,model,res.status===429?"429":"error",res.status,startedAt,parts,"HTTP "+res.status,apiKey.label);
       return {status:"error",flagged:false}; }
-    await logAiRequest(env,feature,model,"success",res.status,startedAt,parts,"");
+    await logAiRequest(env,feature,model,"success",res.status,startedAt,parts,"",apiKey.label);
     const r=await res.json();
     // Gemini 對露骨內容可能直接擋下不給答案：被擋視同標記
     if(r.promptFeedback&&r.promptFeedback.blockReason) return {status:"flagged",flagged:true,reason:"blocked"};
@@ -3993,7 +4002,7 @@ async function geminiReview(env,parts,feature="photo_review"){
     const flagged=out.flagged===true;
     return {status:flagged?"flagged":"passed",flagged,reason:String(out.reason||"").slice(0,100)};
   }catch(e){ console.log("gemini review failed",String(e&&e.message||e));
-    await logAiRequest(env,feature,model,"error",0,startedAt,parts,String(e&&e.message||e));
+    await logAiRequest(env,feature,model,"error",0,startedAt,parts,String(e&&e.message||e),apiKey.label);
     return {status:"error",flagged:false}; }
   finally{ clearTimeout(timer); }
 }
@@ -4058,7 +4067,8 @@ async function geminiSongLookup(env,no){
 // 抽名字、合併去重，再文字配對成 [{roster_name,line_name,confidence}]。
 // 只回辨識結果給管理者確認，不直接匯入；429/失敗明確報錯或回部分結果＋warnings。
 async function geminiJson(env, parts, maxOutputTokens = 4000, feature = "roster_ocr") {
-  if (!env.GEMINI_API_KEY) throw new ApiError(503, "AI 辨識尚未啟用（未設定 GEMINI_API_KEY），請用複製描述詞給外部 Gemini 或手動貼上匯入");
+  const apiKey = geminiPhotoKey(env);
+  if (!apiKey.key) throw new ApiError(503, "AI 辨識尚未啟用（未設定 GEMINI_API_KEY），請用複製描述詞給外部 Gemini 或手動貼上匯入");
   const models = [...new Set([env.GEMINI_MODEL, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"].filter(Boolean))]; // Lite 新模型免費約500/日；不用 Flash(20/日) 也不用 2.5-flash-lite(20/日)
   let lastStatus = 0, sawQuota = false;
   for (const model of models) {
@@ -4067,19 +4077,19 @@ async function geminiJson(env, parts, maxOutputTokens = 4000, feature = "roster_
     try {
       const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
         method: "POST", signal: ctrl.signal,
-        headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+        headers: { "content-type": "application/json", "x-goog-api-key": apiKey.key },
         body: JSON.stringify({ contents: [{ parts }],
           generationConfig: { temperature: 0, maxOutputTokens, responseMimeType: "application/json" } }) });
       if (!res.ok) {
         lastStatus = res.status;
         const errText = await res.text().catch(() => "");
         console.log("gemini roster http", model, res.status, errText.slice(0, 160));
-        await logAiRequest(env, feature, model, res.status === 429 ? "429" : "error", res.status, startedAt, parts, errText.slice(0, 160));
+        await logAiRequest(env, feature, model, res.status === 429 ? "429" : "error", res.status, startedAt, parts, errText.slice(0, 160), apiKey.label);
         if (res.status === 429) { sawQuota = true; break; } // 429 立即停，不連打燒額度
         if ([400, 404, 503].includes(res.status)) continue;
         throw new ApiError(502, "AI 辨識失敗（HTTP " + res.status + "），請稍後重試或用複製描述詞手動匯入");
       }
-      await logAiRequest(env, feature, model, "success", res.status, startedAt, parts, "");
+      await logAiRequest(env, feature, model, "success", res.status, startedAt, parts, "", apiKey.label);
       const r = await res.json();
       const cand = (r.candidates || [])[0];
       const text = ((cand && cand.content && cand.content.parts) || []).map((x) => x.text || "").join("");
@@ -4089,7 +4099,7 @@ async function geminiJson(env, parts, maxOutputTokens = 4000, feature = "roster_
     } catch (e) {
       if (e instanceof ApiError) throw e;
       console.log("gemini roster failed", model, String(e && e.message || e));
-      await logAiRequest(env, feature, model, "error", 0, startedAt, parts, String(e && e.message || e));
+      await logAiRequest(env, feature, model, "error", 0, startedAt, parts, String(e && e.message || e), apiKey.label);
       throw new ApiError(502, "AI 辨識失敗或逾時，請稍後重試或用複製描述詞手動匯入");
     } finally { clearTimeout(timer); }
   }
@@ -6512,7 +6522,8 @@ export default {
           id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, feature TEXT NOT NULL,
           model TEXT DEFAULT '', status TEXT NOT NULL, http_status INTEGER,
           duration_ms INTEGER, input_images INTEGER DEFAULT 0, input_chars INTEGER DEFAULT 0,
-          error TEXT DEFAULT '')`).run();
+          error TEXT DEFAULT '', key_label TEXT DEFAULT 'main')`).run();
+        try { await env.DB.prepare("ALTER TABLE ai_request_log ADD COLUMN key_label TEXT DEFAULT 'main'").run(); } catch {}
         const feature = s(url.searchParams.get("feature")).trim();
         const status = s(url.searchParams.get("status")).trim();
         const where = [], binds = [];
@@ -6532,7 +6543,7 @@ export default {
             .bind(...binds).all(),
         ]);
         return json({
-          today,
+          today, photoKeySet: Boolean(env.GEMINI_API_KEY_PHOTO),
           todayStats: todayRows.results.map((r) => ({ feature: r.feature, status: r.status, count: Number(r.n) })),
           weekStats: weekRows.results.map((r) => ({ date: r.d, feature: r.feature, status: r.status, count: Number(r.n) })),
           records: recent.results.map((r) => ({
@@ -6540,6 +6551,7 @@ export default {
             model: s(r.model), status: r.status, httpStatus: r.http_status,
             durationMs: Number(r.duration_ms) || 0, inputImages: Number(r.input_images) || 0,
             inputChars: Number(r.input_chars) || 0, error: s(r.error),
+            keyLabel: s(r.key_label) || "main",
           })),
         });
       }

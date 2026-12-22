@@ -62,7 +62,9 @@ function renderAiLog(data) {
       </div>
       <p style="font-size:.85rem;color:#666;margin:8px 0 0;">
         每次 Gemini 呼叫一筆（查歌手快取命中不打 API、不記錄）。免費額度約：Flash 20 次/日、
-        3.1/3.5 Flash-Lite 500 次/日，台北 16:00 重置；實際以 AI Studio Rate limits 為準。</p>
+        3.1/3.5 Flash-Lite 500 次/日，台北 16:00 重置；實際以 AI Studio Rate limits 為準。<br>
+        查歌手用主 key（GEMINI_API_KEY）；照片/匿名審核與名單 OCR 用照片 key（GEMINI_API_KEY_PHOTO）：
+        ${data.photoKeySet ? "<strong>已設定，額度分開計算</strong>" : "<strong style='color:#D8572A;'>尚未設定，目前退回主 key 共用額度</strong>"}。</p>
     </div>
     <div class="panel"><p class="panel-title">今日（${escHtml(data.today)}）各功能次數</p>
       ${statsTable(data.todayStats || [], false)}</div>
@@ -77,7 +79,7 @@ function renderAiLog(data) {
         <div style="padding:7px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.88rem;line-height:1.6;">
           <strong>${escHtml(AI_FEATURE_LABEL[r.feature] || r.feature)}</strong>
           <span style="${r.status === "429" ? "color:#D8572A;font-weight:800;" : ""}">${escHtml(AI_STATUS_LABEL[r.status] || r.status)}</span>
-          ｜${escHtml(r.createdAt)}｜${escHtml(r.model)}
+          ｜${escHtml(r.createdAt)}｜${escHtml(r.model)}｜${r.keyLabel === "photo" ? "照片key" : "主key"}
           <br><span style="color:#777;">耗時 ${(r.durationMs / 1000).toFixed(1)} 秒｜輸入 ${r.inputImages} 圖・${r.inputChars} 字${r.httpStatus ? "｜HTTP " + r.httpStatus : ""}</span>
           ${r.error ? `<br><span style="color:#D8572A;">${escHtml(r.error)}</span>` : ""}
         </div>`).join("")

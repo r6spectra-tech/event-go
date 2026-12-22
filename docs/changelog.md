@@ -6,6 +6,8 @@
 
 ### Added
 
+- v169 第二把 Gemini key：新增 secret GEMINI_API_KEY_PHOTO，照片審核／匿名審核／名單 OCR 改用第二把，查歌手維持 GEMINI_API_KEY；未設定第二把自動退回主 key 不影響現況。AI 請求記錄加 key_label 欄（主key/照片key，不記 key 值），AI 記錄頁標示每筆用哪把 key 與照片 key 是否已設定。提醒：額度算專案不算 key，新專案建 key 才有獨立額度，同專案多 key 共用。
+
 - v168 AI 請求記錄頁＋群組記錄瘦身：新建 D1 表 ai_request_log（自動建立免跑 SQL），每次 Gemini 呼叫一筆（時間、功能 查歌手/照片審核/匿名審核/名單OCR、模型、成功/429/失敗、HTTP、耗時、輸入圖數/字數、錯誤摘要；不記 key/圖片/prompt，查歌手快取命中不打 API 不記錄）。管理者頁 admin/ai-log.html：今日各功能次數、近 7 日統計、最近 200 筆記錄可篩功能/狀態；入口在群組記錄頂部與 detail 管理區（🤖 AI 請求記錄）。群組記錄拆 summary/detail：`GET /api/admin/group-log?summary=1` 只回群組清單概要（名稱/綁定活動/人數/已取得 ID，不撈成員/事件/名單明細、不打 LINE API），`?groupId=` 或 `?activityId=` 只撈該群組明細（成員/事件/綁LINE名單/不搭車/token 點擊皆以該群組過濾），無參數維持舊全量相容。前端清單先全收合、展開才載明細；detail 管理區新增「👥 群組記錄」直達該活動綁定群組並自動展開（未綁定提示先綁定）。mock 量測（160 人群＋40 人群＋100 事件＋160 綁名單＋100 點擊）：全量 96,139B/98ms → summary 1,051B/5ms（1.1%），單群明細 88,925B。權限管理者限定（ai-log 與 group-log 非管理者 403）。
 
 - v167 Gemini 429 額度修：根因是免費額度分模型計算，Flash 約20次/日、2.5-flash-lite 新制也約20次/日（3.1/3.5 Flash-Lite 才約500次/日，Google 不公開保證、AI Studio 為準），且查歌手舊版一次點擊最多連打 5 個模型、OCR/審核共用同一把 key。修法：AI 審核與綁 LINE 名單 OCR 改用 gemini-3.1-flash-lite（fallback 3.5-flash-lite，429 立即停不連打，OCR 每批 4→6 張減少請求）；查歌手只打 gemini-2.5-flash 一個（400/404 才換備用一次，429 立即停並顯示台北16:00重置），結果存 D1 song_ai_cache 同曲號快取直接回不打 API。mock 驗證快取命中不打 API、429 只打 1 次。
