@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261222-155";
+const ASSETS_VERSION = "20261222-156";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1343,6 +1343,50 @@ async function sharePoll(activity, poll) {
   try {
     await liff.shareTargetPicker([
       { type: "flex", altText: flexText(`【活動調查】${poll.title}`, "活動調查", 400), contents: bubble },
+    ]);
+  } catch (e) { reportShareError(e); }
+}
+
+
+// ---------- 烤肉組隊（自由參加、開隊招募、每隊上限 10 人） ----------
+function bbqUrl(activityId, teamId) {
+  return `https://liff.line.me/${RUNTIME.liffId}/index.html?page=bbq&activityId=${encodeURIComponent(activityId)}${teamId ? `&teamId=${encodeURIComponent(teamId)}` : ""}`;
+}
+async function fetchBbqTeams(activityId) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/bbq-teams`, { auth: true });
+}
+async function bbqApi(activityId, suffix, method, body) {
+  return cfApi(`/api/activities/${encodeURIComponent(activityId)}/bbq-teams${suffix || ""}`,
+    { method: method || "POST", auth: true, body: body || {} });
+}
+// 分享招募卡到 LINE 群組/好友（Flex，點開直接進該隊詳情加入）
+async function shareBbqTeam(activity, team) {
+  const ok = await ensureLiff();
+  if (ok && reopenInLiffIfNeeded(`index.html?page=bbq&activityId=${encodeURIComponent(activity.id)}&teamId=${encodeURIComponent(team.id)}`)) return;
+  if (!ok || !liff.isApiAvailable("shareTargetPicker")) {
+    alert("目前環境不支援 LINE 分享，改為複製連結。");
+    copyLink(bbqUrl(activity.id, team.id));
+    return;
+  }
+  const bubble = {
+    type: "bubble",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "text", text: flexText(activity && activity.title, "旅行活動", 100), size: "sm", color: "#8a8a8a", wrap: true },
+      { type: "text", text: `🔥 ${flexText(team.name, "烤肉隊", 60)} 招募中`, weight: "bold", size: "lg", wrap: true },
+      { type: "text", text: `${team.total}/${team.capacity}・剩 ${team.remaining} 位・隊長 ${flexText(team.captainName, "", 30)}`,
+        size: "sm", color: "#b3541e", weight: "bold", margin: "md", wrap: true },
+      team.tags && team.tags.length
+        ? { type: "text", text: team.tags.join("・"), size: "xs", color: "#888888", wrap: true } : null,
+      team.note ? { type: "text", text: flexText(team.note, "", 100), size: "sm", color: "#555555", wrap: true } : null,
+    ].filter(Boolean) },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "button", style: "primary", color: "#06c755", height: "sm",
+        action: { type: "uri", label: "點我加入這隊", uri: bbqUrl(activity.id, team.id) } },
+    ] },
+  };
+  try {
+    await liff.shareTargetPicker([
+      { type: "flex", altText: flexText(`【烤肉組隊】${team.name} 招募中，剩 ${team.remaining} 位`, "烤肉組隊", 400), contents: bubble },
     ]);
   } catch (e) { reportShareError(e); }
 }

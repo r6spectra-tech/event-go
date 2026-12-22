@@ -116,6 +116,12 @@ window.PAGES["photos"] = {
         <h2 style="margin:4px 0;">活動照片（${(data.photos || []).length}）</h2>
         <p style="color:#666;margin:0 0 6px;">${escHtml(activity ? activity.title : "")}</p>
         ${setupNote}
+        ${data.uploadWindow && !data.isManager && data.uploadWindow.state === "before"
+          ? `<div class="ph-note">📷 照片上傳尚未開放：可上傳期間 ${escHtml(data.uploadWindow.startDate)} 至 ${escHtml(data.uploadWindow.deadlineDate)} 23:59。</div>` : ""}
+        ${data.uploadWindow && !data.isManager && data.uploadWindow.state === "closed"
+          ? `<div class="ph-note">📷 照片上傳已截止（截止 ${escHtml(data.uploadWindow.deadlineDate)} 23:59），逾期請聯繫管理者。</div>` : ""}
+        ${data.uploadWindow && data.isManager && (data.uploadWindow.state === "before" || data.uploadWindow.state === "closed")
+          ? `<div class="ph-note">📷 一般上傳${data.uploadWindow.state === "before" ? "尚未開放" : "已截止"}（${escHtml(data.uploadWindow.startDate)} 至 ${escHtml(data.uploadWindow.deadlineDate)} 23:59），管理者不受限。</div>` : ""}
         ${data.isManager && data.r2Bound ? `<label class="btn btn-ghost btn-block" for="phCoverFile">🖼️ 上傳活動封面照片（管理者）</label>
         <input type="file" id="phCoverFile" accept="image/*" style="display:none;">` : ""}
         <div class="ph-chips">

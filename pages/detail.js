@@ -148,6 +148,8 @@ window.PAGES["detail"] = {
         ${videoBlock(a)}
         ${mapBlock(a)}
 
+        <div id="bbqSection"></div>
+
         <div id="pollSection"></div>
 
         <div id="photoSection"></div>
@@ -223,6 +225,7 @@ window.PAGES["detail"] = {
         } catch (e) { msg.textContent = e.message || String(e); }
         ev.target.disabled = false;
       });
+      loadBbq(a);
       loadPolls(a);
       loadPhotos(a);
     }
@@ -238,6 +241,10 @@ window.PAGES["detail"] = {
       catch(e){ section.innerHTML = ""; return; }
       const covers = (data.covers || []).filter(c => c.cover);
       section.innerHTML = `<span class="section-label">活動照片（${(data.photos||[]).length}）</span>`
+        + (data.uploadWindow && !data.isManager && data.uploadWindow.state === "before"
+            ? `<p class="join-note">📷 照片上傳尚未開放：${escHtml(data.uploadWindow.startDate)} 至 ${escHtml(data.uploadWindow.deadlineDate)} 23:59 可上傳。</p>` : "")
+        + (data.uploadWindow && !data.isManager && data.uploadWindow.state === "closed"
+            ? `<p class="join-note">📷 照片上傳已截止（截止 ${escHtml(data.uploadWindow.deadlineDate)} 23:59）。</p>` : "")
         + (!data.tableReady || !data.r2Bound
             ? `<p class="join-note">照片功能尚未啟用${!data.r2Bound ? "（R2 未綁定）" : ""}。</p>` : "")
         + (covers.length ? `<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">`
@@ -255,6 +262,28 @@ window.PAGES["detail"] = {
       if(wallBtn) wallBtn.addEventListener("click", () => goPage("photos", { id: a.id }));
       const upBtn = document.getElementById("photoUploadBtn");
       if(upBtn) upBtn.addEventListener("click", () => goPage("photos", { id: a.id }));
+    }
+
+    // 烤肉組隊入口卡：自由參加，點進組隊列表；讀不到統計也顯示入口
+    async function loadBbq(a){
+      const section = document.getElementById("bbqSection");
+      if(!section) return;
+      let stats = "";
+      try{
+        const d = await fetchBbqTeams(a.id);
+        stats = `已組隊 ${d.totalPeople} 人・${d.teamCount} 隊${d.myTeamId ? "・你已在隊伍裡" : ""}${d.locked ? "・已鎖定" : ""}`;
+      }catch(e){ stats = "自由參加，想烤的自己組隊或加入"; }
+      section.innerHTML = `<span class="section-label">烤肉組隊</span>
+        <div class="poll-card">
+          <div class="poll-card-head"><span class="poll-title">🔥 烤肉組隊</span>
+          <span class="poll-badge">每隊上限 10 人</span></div>
+          <p class="poll-meta">${escHtml(stats)}・不參加不用回覆</p>
+          <div class="poll-actions">
+            <button type="button" class="btn btn-teal" id="bbqOpenBtn">查看隊伍／我要組隊</button>
+          </div>
+        </div>`;
+      document.getElementById("bbqOpenBtn").addEventListener("click", ()=>
+        goPage("bbq", { activityId: a.id }));
     }
 
     // 調查摘要卡：首屏後非同步載入，不擋 detail 內容；沒有調查或功能未啟用（503）就不顯示區塊
