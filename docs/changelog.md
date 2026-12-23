@@ -6,6 +6,8 @@
 
 ### Added
 
+- v183 原文卡右上角狀態標示（Chuan 指示）：頂部色底橫條改行程N左、狀態膠囊右，依活動日期判斷，結束日 < 今天（台北）顯示「已結束」（灰底膠囊），其餘「進行中」（綠底膠囊）；/行程、月份查詢、/行程N 單卡、分享卡（original-card API）全部一致。mock 驗證過去/未來/多日跨今天/月份/單卡/API 狀態與膠囊底色。
+
 - v182 /行程 改版原文卡（Chuan 預覽定版）：單日卡改「一格原文 Flex」（頂部色底橫條行程N、原文☆逐段、長網址換膠囊按鈕、底部「分享給 LINE 好友」開 LIFF 分享頁取同一張卡 shareTargetPicker）。/行程 無參數列所有未結束活動（結束日>=今天、日期近到遠、carousel 最多12格、超過提示月份查詢）；/行程 2026/6 列該月所有活動；/行程11 列行程11原文卡；/行程 第N天與/當日行程保留舊單日卡（綁定群組）。/行程 改到處可用不依賴綁定（暫定）。新增 activities.original_text 自動加欄免SQL，新增/編輯活動表單加「主辦人原文」欄，詳情頁顯示原文；無原文活動用標題/費用/群組連結/行程鏈/影片地圖連結組同版型。新增公開 GET /api/activities/:id/original-card。mock 驗證排序/月份/原文卡/非法連結/API。
 
 - v181 修 /行程 Flex invalid uri（行程19綁定群組打 /行程 無反應）：根因是行程文字「地點(|IG連結)|Map連結」後端連結擷取把 `IG連結)|Map連結` 整段抓成一個非法 URI，LINE reply 400 invalid uri（/contents/1/body/contents/2/contents/1/action/uri），reply token 被第一次嘗試消耗、fallback 文字 Invalid reply token。修法：後端 extractFlexLinks 連結擷取排除 |/括號等分隔符，IG 與 Map 正確拆成兩個連結；新增 cleanFlexUri/sanitizeFlex 送出前全面驗證（reply 與 push 共用），非法 uri 按鈕移除、其他元件拿掉 action、非法圖片移除，事前驗證不讓整則 Flex 失敗；/繳費 主辦人 LINE 非法時按鈕隱藏。前端行程連結擷取與 flexLinkChips 同步修正。mock 用 trip019 真實行程形狀重現驗證：/行程 回 Flex 一次、12 個 uri 全合法、IG/Map 分開；/繳費 非法主辦人連結按鈕移除；v180 測試仍全過。

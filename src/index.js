@@ -1402,12 +1402,21 @@ function originalFlexBubble(env, act, cap) {
     contents.push(...originalSegmentContents(seg, i === 0, cap || 800));
   });
   if (!contents.length) contents.push({ type: "text", text: "☆行程資訊準備中", size: "sm", wrap: true });
+  // v183 右上角狀態：結束日 < 今天（台北）已結束，其餘進行中
+  const endDate = activityEndDate(act);
+  const ended = !!endDate && endDate < todayTaipei();
+  const statusChip = { type: "box", layout: "vertical", flex: 0,
+    backgroundColor: ended ? "#E5E7EB" : "#06C755", cornerRadius: "999px",
+    paddingStart: "10px", paddingEnd: "10px", paddingTop: "3px", paddingBottom: "3px",
+    contents: [{ type: "text", text: ended ? "已結束" : "進行中", size: "xs",
+      weight: "bold", color: ended ? "#4B5563" : "#FFFFFF", wrap: false }] };
   return sanitizeFlex({
     type: "bubble", size: "mega",
-    header: { type: "box", layout: "vertical", backgroundColor: "#1D4E79",
+    header: { type: "box", layout: "horizontal", backgroundColor: "#1D4E79",
+      alignItems: "center",
       paddingStart: "16px", paddingEnd: "16px", paddingTop: "10px", paddingBottom: "10px",
-      contents: [{ type: "text", text: tripNumberLabel(act), size: "md",
-        weight: "bold", color: "#FFFFFF" }] },
+      contents: [{ type: "text", text: tripNumberLabel(act), size: "md", flex: 1,
+        weight: "bold", color: "#FFFFFF", wrap: false }, statusChip] },
     body: { type: "box", layout: "vertical", spacing: "none", paddingAll: "16px", contents },
     footer: { type: "box", layout: "vertical", paddingAll: "16px", paddingTop: "0px",
       contents: [{ type: "button", style: "primary", color: "#06C755", height: "sm",
