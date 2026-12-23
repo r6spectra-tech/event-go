@@ -18,7 +18,8 @@ window.PAGES["share"] = {
         <button class="btn btn-teal btn-block" style="margin-top:16px" id="shareBtn">分享給朋友 / 群組</button>
         <a class="btn btn-ghost btn-block" style="margin-top:10px" href="index.html?page=detail&id=${encodeURIComponent(a.id)}">查看活動詳情</a>
       `;
-      document.getElementById("shareBtn").addEventListener("click", ()=> shareOne(a));
+      const card = getRealQueryParams().get("card");
+      document.getElementById("shareBtn").addEventListener("click", ()=> card === "original" ? shareOriginalCard(a) : shareOne(a));
     }
 
     async function main(){

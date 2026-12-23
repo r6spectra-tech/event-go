@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261223-181";
+const ASSETS_VERSION = "20261224-182";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -321,6 +321,7 @@ function normalizeActivity(raw) {
     bankName: raw.bankName || raw.bank_name || "",
     bankAccount: raw.bankAccount || raw.bank_account || "",
     bankHolder: raw.bankHolder || raw.bank_holder || "",
+    originalText: raw.originalText || raw.original_text || "",
   };
 }
 
@@ -707,6 +708,21 @@ async function shareOne(activity) {
 
 // 選 2~5 個活動一起分享：包成「一則」flex 訊息、裡面是可以左右滑動的 carousel，
 // 而不是送出好幾則各自獨立的訊息。
+// 分享原文卡（/行程 卡底部「分享給 LINE 好友」）：向後端取同一張 Flex 再 shareTargetPicker
+async function shareOriginalCard(activity) {
+  const ok = await ensureLiff();
+  if (ok && reopenInLiffIfNeeded(`index.html?page=share&id=${encodeURIComponent(activity.id)}&card=original`)) return;
+  if (!ok || !liff.isApiAvailable("shareTargetPicker")) {
+    alert("目前環境不支援 LINE 分享，改為複製連結。");
+    copyLink(detailUrl(activity));
+    return;
+  }
+  try {
+    const r = await cfApi(`/api/activities/${encodeURIComponent(activity.id)}/original-card`);
+    await liff.shareTargetPicker([{ type: "flex", altText: r.altText || activity.title, contents: r.flex }]);
+  } catch (e) { reportShareError(e); }
+}
+
 async function shareMany(activities) {
   const list = activities.slice(0, CONFIG.MAX_SHARE_ITEMS);
   if (list.length < 2) {

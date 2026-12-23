@@ -6,6 +6,8 @@
 
 ### Added
 
+- v182 /行程 改版原文卡（Chuan 預覽定版）：單日卡改「一格原文 Flex」（頂部色底橫條行程N、原文☆逐段、長網址換膠囊按鈕、底部「分享給 LINE 好友」開 LIFF 分享頁取同一張卡 shareTargetPicker）。/行程 無參數列所有未結束活動（結束日>=今天、日期近到遠、carousel 最多12格、超過提示月份查詢）；/行程 2026/6 列該月所有活動；/行程11 列行程11原文卡；/行程 第N天與/當日行程保留舊單日卡（綁定群組）。/行程 改到處可用不依賴綁定（暫定）。新增 activities.original_text 自動加欄免SQL，新增/編輯活動表單加「主辦人原文」欄，詳情頁顯示原文；無原文活動用標題/費用/群組連結/行程鏈/影片地圖連結組同版型。新增公開 GET /api/activities/:id/original-card。mock 驗證排序/月份/原文卡/非法連結/API。
+
 - v181 修 /行程 Flex invalid uri（行程19綁定群組打 /行程 無反應）：根因是行程文字「地點(|IG連結)|Map連結」後端連結擷取把 `IG連結)|Map連結` 整段抓成一個非法 URI，LINE reply 400 invalid uri（/contents/1/body/contents/2/contents/1/action/uri），reply token 被第一次嘗試消耗、fallback 文字 Invalid reply token。修法：後端 extractFlexLinks 連結擷取排除 |/括號等分隔符，IG 與 Map 正確拆成兩個連結；新增 cleanFlexUri/sanitizeFlex 送出前全面驗證（reply 與 push 共用），非法 uri 按鈕移除、其他元件拿掉 action、非法圖片移除，事前驗證不讓整則 Flex 失敗；/繳費 主辦人 LINE 非法時按鈕隱藏。前端行程連結擷取與 flexLinkChips 同步修正。mock 用 trip019 真實行程形狀重現驗證：/行程 回 Flex 一次、12 個 uri 全合法、IG/Map 分開；/繳費 非法主辦人連結按鈕移除；v180 測試仍全過。
 
 - v180 webhook 診斷保留歷史（定位未綁定群組 /行程 無反應）：Chuan 一對一打 /行程 有反應、未綁定群組沒反應，正式站 health 當時最近事件為 unsend。mock 重現未綁定群組（group_chats 無此群、無綁定）、room、全形斜線／全形數字皆正確回未綁定 Flex 並帶 cmd，Flex 失敗 fallback 純文字；程式路徑無例外。根因盲點：v179 診斷只留最後一筆，reply_fail 會被後續 unsend 事件蓋掉，無法分辨事件沒進來（bot 未在該群組）或回覆被拒。修法：webhook_diag_log 保留最近 50 筆，事件診斷加來源類型/mode/有無 replyToken/斜線指令，reply_fail 記 HTTP 與訊息類型、reply_skip（無 token）與 event_fail 一併記錄，/api/health webhook 回 recent 最近 10 筆。mock 驗證歷史不被 unsend 蓋掉。

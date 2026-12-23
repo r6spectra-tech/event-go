@@ -166,6 +166,7 @@ function activityToPublic(r) {
     notes: s(r.notes), itinerary: s(r.itinerary), days: Number(r.days) || 0,
     itineraryDays, youtubeLinks: s(r.youtube_links), mapLinks: s(r.map_links),
     organizerName: s(r.organizer_name), organizerLineUrl: s(r.organizer_line_url),
+    originalText: s(r.original_text),
     // bankInfo / groupUrl 刻意不進公開物件
   };
 }
@@ -204,6 +205,7 @@ const FIELD_MAP = {
   bankAccount: "bank_account", bank_account: "bank_account",
   bankHolder: "bank_holder", bank_holder: "bank_holder",
   baselineJoined: "baseline_joined", baseline_joined: "baseline_joined",
+  originalText: "original_text", original_text: "original_text",
 };
 function activityFieldsFromBody(body) {
   const out = {};
@@ -1290,6 +1292,156 @@ async function buildDayFlexCarousel(env,act,day){
  while(JSON.stringify(carousel).length>45000&&shownCount>10){shownCount-=5;carousel.contents[0]=first()}
  return carousel;
 }
+// /行程 原文卡（v182，Chuan 預覽定版）：一格原文 Flex，頂部色底橫條「行程N」、
+// 原文 ☆ 逐段、長網址換膠囊按鈕、底部「分享給 LINE 好友」。
+// 沒有原文的活動用現有欄位組同版型，不出空白卡。
+async function ensureActivityOriginalColumn(env) {
+  const cols = await env.DB.prepare("PRAGMA table_info(activities)").all();
+  const names = new Set((cols.results || []).map((c) => c.name));
+  if (!names.has("original_text")) {
+    await env.DB.prepare("ALTER TABLE activities ADD COLUMN original_text TEXT DEFAULT ''").run();
+  }
+}
+function tripNumberLabel(act) {
+  const m = s(act && act.id).match(/(\d+)$/);
+  return m ? `行程${parseInt(m[1], 10)}` : "活動行程";
+}
+function originalChip(label, uri, bg, color) {
+  const u = cleanFlexUri(uri);
+  if (!u) return null;
+  return { type: "box", layout: "vertical", flex: 0, backgroundColor: bg,
+    cornerRadius: "999px", paddingStart: "12px", paddingEnd: "12px",
+    paddingTop: "5px", paddingBottom: "5px",
+    action: { type: "uri", label: label.slice(0, 20), uri: u },
+    contents: [{ type: "text", text: label, size: "xs", weight: "bold", color, wrap: false }] };
+}
+function originalLinkChip(uri) {
+  if (/line\.me\/(R\/)?ti\/g/i.test(uri)) return originalChip("👥 加入活動群組報名", uri, "#06C755", "#FFFFFF");
+  if (/youtube\.com|youtu\.be/i.test(uri)) return originalChip("▶ YouTube 影片", uri, "#FDECEA", "#C0392B");
+  if (/maps\.app\.goo\.gl|google\.[^/]+\/maps|maps\.google\.|maps\.apple\.com/i.test(uri))
+    return originalChip("🗺 Google 地圖", uri, "#E8F0FE", "#1D4E79");
+  if (/instagram\.com/i.test(uri)) return originalChip("📷 Instagram", uri, "#FDECEA", "#C13584");
+  if (/facebook\.com|fb\.com|fb\.watch/i.test(uri)) return originalChip("📘 Facebook", uri, "#E8F0FE", "#1877F2");
+  return originalChip("🔗 開啟連結", uri, "#EEF2F7", "#1D4E79");
+}
+// 把一段原文拆成 Flex 元件：文字保留、網址抽出變膠囊；地點段（短名＋連結）左右並排
+function originalSegmentContents(seg, isFirst, cap) {
+  const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
+  const links = extractFlexLinks(seg);
+  let text = seg.replace(/https?:\/\/[^\s|｜()（）<>"']+/gi, " ")
+    .replace(/[：:]\s*$/, "").replace(/\s+/g, " ").trim();
+  if (text.length > cap) text = text.slice(0, cap) + "…";
+  const chips = links.map(originalLinkChip).filter(Boolean);
+  const out = [];
+  if (isFirst) {
+    if (text) out.push(txt(text.slice(0, 200), { size: "md", weight: "bold" }));
+  } else if (/^☆\s*費用/.test(text)) {
+    const m = text.match(/^(☆\s*費用[：:]?\s*)(.*)$/);
+    out.push({ type: "text", wrap: true, contents: [
+      { type: "span", text: m ? m[1] : text, size: "sm" },
+      ...(m && m[2] ? [{ type: "span", text: m[2], size: "md", weight: "bold", color: "#C0392B" }] : []),
+    ] });
+  } else if (/^☆\s*行程[：:]?/.test(text) && text.length > 12) {
+    const route = text.replace(/^☆\s*行程[：:]?\s*/, "");
+    out.push(txt("☆行程：", { size: "sm", margin: "md" }));
+    out.push({ type: "box", layout: "vertical", margin: "sm", backgroundColor: "#F7F5EE",
+      cornerRadius: "10px", paddingAll: "12px",
+      contents: [txt(route, { size: "sm" })] });
+  } else if (chips.length && text.length <= 40) {
+    out.push({ type: "box", layout: "horizontal", margin: "md", alignItems: "center",
+      contents: [txt(text || "☆連結", { size: "sm", flex: 1 }),
+        { type: "box", layout: "vertical", flex: 0, spacing: "xs", contents: chips }] });
+    return out;
+  } else if (text) {
+    out.push(txt(text, { size: "sm", margin: "md" }));
+  }
+  for (const chip of chips) {
+    out.push({ type: "box", layout: "horizontal", margin: "sm", contents: [chip] });
+  }
+  return out;
+}
+function originalSegments(act) {
+  const raw = s(act.original_text).trim();
+  if (raw) {
+    const parts = raw.split(/(?=☆)/).map((x) => x.trim()).filter(Boolean);
+    return parts.length ? parts.slice(0, 14) : [raw];
+  }
+  // 無原文：現有欄位組同版型（標題/費用/群組連結/行程鏈/影片與地圖連結）
+  const segs = [];
+  const head = [s(act.date_text).trim(), s(act.title).trim()].filter(Boolean).join(" ");
+  segs.push("☆" + (head || "旅行活動"));
+  if (s(act.price).trim()) segs.push(`☆費用：${s(act.price).trim()}`);
+  const groupUrl = cleanFlexUri(act.group_url);
+  if (groupUrl) segs.push(`☆由下列連結進入群組即完成報名：${groupUrl}`);
+  const chain = [];
+  for (const dayText of dayRawTexts(act)) {
+    for (const rawLine of s(dayText).split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const name = line.replace(/^\d{1,2}:\d{2}[|｜]\s*/, "")
+        .replace(/https?:\/\/\S+/gi, " ").replace(/[|｜]/g, " ")
+        .replace(/\(([^()]*)\)|（([^（）]*)）/g, "").replace(/\s+/g, " ").trim();
+      if (name) chain.push(name.slice(0, 40));
+    }
+  }
+  if (chain.length) segs.push("☆行程：" + chain.slice(0, 20).join("→"));
+  else if (s(act.notes).trim()) segs.push("☆" + s(act.notes).trim().slice(0, 300));
+  const labeled = (field) => s(field).split("\n").map((x) => x.trim()).filter(Boolean)
+    .map((line) => {
+      const links = extractFlexLinks(line);
+      if (!links.length) return "";
+      const name = line.replace(/https?:\/\/\S+/gi, " ").replace(/\s+/g, " ").trim();
+      return `☆${name || "連結"} ${links[0]}`;
+    }).filter(Boolean);
+  segs.push(...labeled(act.youtube_links).slice(0, 3), ...labeled(act.map_links).slice(0, 3));
+  return segs.slice(0, 14);
+}
+function originalFlexBubble(env, act, cap) {
+  const contents = [];
+  originalSegments(act).forEach((seg, i) => {
+    contents.push(...originalSegmentContents(seg, i === 0, cap || 800));
+  });
+  if (!contents.length) contents.push({ type: "text", text: "☆行程資訊準備中", size: "sm", wrap: true });
+  return sanitizeFlex({
+    type: "bubble", size: "mega",
+    header: { type: "box", layout: "vertical", backgroundColor: "#1D4E79",
+      paddingStart: "16px", paddingEnd: "16px", paddingTop: "10px", paddingBottom: "10px",
+      contents: [{ type: "text", text: tripNumberLabel(act), size: "md",
+        weight: "bold", color: "#FFFFFF" }] },
+    body: { type: "box", layout: "vertical", spacing: "none", paddingAll: "16px", contents },
+    footer: { type: "box", layout: "vertical", paddingAll: "16px", paddingTop: "0px",
+      contents: [{ type: "button", style: "primary", color: "#06C755", height: "sm",
+        action: { type: "uri", label: "分享給 LINE 好友",
+          uri: liffUrl(env, `page=share&id=${encodeURIComponent(act.id)}&card=original`) } }] },
+    styles: { header: { backgroundColor: "#1D4E79" },
+      body: { backgroundColor: "#FFFFFF" }, footer: { backgroundColor: "#FFFFFF" } },
+  });
+}
+// carousel 組裝＋大小守門：12 格原文可能超過 Flex 上限，逐步縮短每段文字
+function originalFlexCarousel(env, acts) {
+  for (const cap of [800, 500, 300, 180, 100]) {
+    const bubbles = acts.map((a) => originalFlexBubble(env, a, cap));
+    const contents = bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles };
+    if (JSON.stringify(contents).length <= 45000 || cap === 100) return contents;
+  }
+}
+function activityEndDate(act) {
+  const start = s(act.event_date).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return "";
+  const days = Math.max(1, activityDayCount(act) || 1);
+  const d = new Date(Date.parse(start) + (days - 1) * 86400000);
+  return d.toISOString().slice(0, 10);
+}
+async function allActivitiesSorted(env) {
+  const { results } = await env.DB.prepare(`${ACTIVITY_SELECT} LIMIT 300`).all();
+  return (results || []).slice().sort((a, b) => {
+    const da = s(a.event_date).slice(0, 10), db = s(b.event_date).slice(0, 10);
+    if (!da && !db) return s(a.id).localeCompare(s(b.id));
+    if (!da) return 1;
+    if (!db) return -1;
+    return da.localeCompare(db) || s(a.id).localeCompare(s(b.id));
+  });
+}
 function songEntryBubble(env, act) {
   return entryFlexBubble(env, { title: "🎤 車上點歌", act,
     desc: "輸入音圓編號就能點歌，進去先選車次。",
@@ -1618,10 +1770,10 @@ const COMMAND_GENERAL = [
   ["/匿名照片", "匿名照片牆（/匿名板同義）"],
   ["/小飛機", "照片備份說明與查看"],
   ["/我的活動", "我參加/候補/分享/看過的活動"],
+  ["/行程", "未結束活動原文卡（日期近到遠）；/行程 2026/6 看該月、/行程11 看單一、/行程 第2天 看綁定活動單日行程"],
   ["/指令", "本說明"],
 ];
 const COMMAND_GROUP_ONLY = [
-  ["/行程", "綁定活動今天行程；後加數字看第 N 天（如 /行程2、/行程 2）"],
   ["/調查", "綁定活動進行中的調查（口味/飲料）"],
   ["/點歌", "綁定活動車上點歌"],
   ["/分組", "綁定活動分組總覽（/烤肉 亦可）"],
@@ -2184,7 +2336,7 @@ async function handleLineWebhook(request, env, ctx) {
             if (testCmd[1] && !/^\d+$/.test(testCmd[1])) {
               await env.DB.prepare("DELETE FROM manager_test_mode WHERE user_id=?").bind(uid).run();
               await replyLine(env, ev.replyToken, [{ type: "text",
-                text: "🧪 測試模式已關閉。一對一聊天室的群組專用指令（/行程 /調查 /點歌 /分組 /繳費）恢復需在綁定群組使用。" }]);
+                text: "🧪 測試模式已關閉。一對一聊天室的群組專用指令（/調查 /點歌 /分組 /繳費）恢復需在綁定群組使用。" }]);
             } else {
               let act = null;
               if (testCmd[1]) {
@@ -2212,7 +2364,7 @@ async function handleLineWebhook(request, env, ctx) {
               const numLabel = (s(act.id).match(/(\d+)$/) || [])[1];
               await replyLine(env, ev.replyToken, [{ type: "text", text:
                 `🧪 測試模式已開啟（1 小時，${new Date(expiresAt).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false })} 到期）\n測試活動：${numLabel ? "行程" + Number(numLabel) + " " : ""}${s(act.title) || act.id}\n` +
-                "現在到一對一聊天室也能用群組專用指令：/行程、/調查、/點歌、/分組、/繳費（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
+                "現在到一對一聊天室也能用群組專用指令：/調查、/點歌、/分組、/繳費（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
                 "切換活動：/測試編號（如 /測試19）；關閉：/測試關閉" }]);
             }
           } catch (e) {
@@ -2223,31 +2375,87 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      // /行程（併入原 /當日行程）：預設今天；/行程2、/行程 2 看第 N 天多頁 Flex。
-      const dayCmd = cmd.match(/^\/(?:行程|當日行程)(?:\s*第?\s*(\d{1,2})\s*天?)?$/);
-      if (dayCmd) {
+      // /行程（v182 改版）：一格原文 Flex 卡。
+      // /行程＝所有未結束活動（日期近→遠，carousel 最多 12 格，超過提示月份查詢）；
+      // /行程 2026/6＝該月所有活動；/行程11＝行程11 原文卡（同阿清旅遊11）；
+      // /行程 第2天、/當日行程＝保留舊單日卡（綁定群組）。到處可用，不依賴綁定（暫定）。
+      const monthCmd = cmd.match(/^\/行程\s*(\d{4})\/(\d{1,2})$/);
+      const tripCmd = cmd.match(/^\/行程\s*(\d{1,4})$/);
+      const dayCmd = cmd.match(/^\/(?:行程|當日行程)(?:\s*第\s*(\d{1,2})\s*天)?$/);
+      if (monthCmd || tripCmd || dayCmd) {
         let boundAct = null;
         try {
-          boundAct = await effectiveBoundActivity(env, ev);
-          if (!boundAct) {
-            await replyUnboundGroup(env, ev.replyToken, cmd);
-          } else {
-            const totalDays = activityDayCount(boundAct);
-            const day = dayCmd[1] ? Number(dayCmd[1]) : currentDayNumber(boundAct);
-            if (!day || (totalDays > 0 && day > totalDays)) {
-              await replyLine(env, ev.replyToken, [{ type: "text", text: `無第${day}天行程` }]);
+          await ensureActivityOriginalColumn(env).catch(() => {});
+          const explicitDay = dayCmd && (cmd.startsWith("/當日行程") || dayCmd[1]);
+          if (explicitDay) {
+            boundAct = await effectiveBoundActivity(env, ev);
+            if (!boundAct) {
+              await replyUnboundGroup(env, ev.replyToken, cmd);
             } else {
-              await replyFlexOrText(env, ev.replyToken, `第 ${day} 天行程`,
-                await buildDayFlexCarousel(env, boundAct, day),
-                `第 ${day} 天行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}&day=${day}`)}`);
+              const totalDays = activityDayCount(boundAct);
+              const day = dayCmd[1] ? Number(dayCmd[1]) : currentDayNumber(boundAct);
+              if (!day || (totalDays > 0 && day > totalDays)) {
+                await replyLine(env, ev.replyToken, [{ type: "text", text: `無第${day}天行程` }]);
+              } else {
+                await replyFlexOrText(env, ev.replyToken, `第 ${day} 天行程`,
+                  await buildDayFlexCarousel(env, boundAct, day),
+                  `第 ${day} 天行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}&day=${day}`)}`);
+              }
+            }
+          } else if (tripCmd) {
+            const num = String(Number(tripCmd[1]));
+            const act = await getActivityRow(env, "trip" + num.padStart(3, "0")).catch(() => null);
+            if (!act) {
+              await replyLine(env, ev.replyToken, [{ type: "text",
+                text: `找不到行程${num}。輸入「/行程」看所有未結束活動。` }]);
+            } else {
+              await replyFlexOrText(env, ev.replyToken, `${tripNumberLabel(act)} ${s(act.title)}`.slice(0, 100),
+                originalFlexCarousel(env, [act]),
+                `${tripNumberLabel(act)} ${s(act.title)}\n${liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`)}`);
+            }
+          } else {
+            let acts, title, emptyText;
+            if (monthCmd) {
+              const year = monthCmd[1], month = Number(monthCmd[2]);
+              if (month < 1 || month > 12) {
+                await replyLine(env, ev.replyToken, [{ type: "text",
+                  text: "月份不正確，請輸入如「/行程 2026/6」。" }]);
+                continue;
+              }
+              const ym = `${year}-${String(month).padStart(2, "0")}`;
+              acts = (await allActivitiesSorted(env))
+                .filter((a) => s(a.event_date).slice(0, 7) === ym);
+              title = `${year}/${month} 活動行程`;
+              emptyText = `${year}/${month} 目前沒有活動。輸入「/行程」看所有未結束活動。`;
+            } else {
+              const today = todayTaipei();
+              acts = (await allActivitiesSorted(env))
+                .filter((a) => !s(a.event_date) || activityEndDate(a) >= today);
+              title = "未結束活動行程";
+              emptyText = "目前沒有未結束的活動，敬請期待下一團！";
+            }
+            if (!acts.length) {
+              await replyLine(env, ev.replyToken, [{ type: "text", text: emptyText }]);
+            } else {
+              const shown = acts.slice(0, 12);
+              const messages = [{ type: "flex", altText: title,
+                contents: originalFlexCarousel(env, shown) }];
+              if (acts.length > shown.length) {
+                messages.push({ type: "text",
+                  text: `共 ${acts.length} 個活動，先列最近 ${shown.length} 個。用「/行程 2026/6」可查指定月份。` });
+              }
+              const sent = await replyLine(env, ev.replyToken, messages);
+              if (!sent.ok && !sent.skipped) {
+                await replyLine(env, ev.replyToken, [{ type: "text",
+                  text: title + "\n" + shown.map((a) =>
+                    `${tripNumberLabel(a)} ${s(a.title)}\n${liffUrl(env, `page=detail&id=${encodeURIComponent(a.id)}`)}`).join("\n") }]);
+              }
             }
           }
         } catch (e) {
-          // 任何錯誤都不可無聲：綁定中給行程連結，未綁/未知給未綁定提示文字
           console.error("day command failed", String(e && e.message || e));
-          await replyLine(env, ev.replyToken, [{ type: "text", text: boundAct
-            ? `行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}`)}`
-            : "⚠️ 此群組尚未綁定，「/行程」指令無法使用。請管理員點「綁定群組」按鈕，將此群組綁定到活動後再試。" }]);
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: "⚠️ 行程讀取失敗，請稍後再輸入 /行程。" }]);
         }
         continue;
       }
@@ -2301,6 +2509,7 @@ async function handleLineWebhook(request, env, ctx) {
             await replyUnboundGroup(env, ev.replyToken, "/繳費");
           } else {
             await ensureActivityBankColumns(env).catch(() => {});
+        await ensureActivityOriginalColumn(env).catch(() => {});
             const act = (await getActivityRow(env, boundAct.id)) || boundAct;
             await replyFlexOrText(env, ev.replyToken, "繳費資訊",
               paymentFlexCarousel(env, act), paymentCommandText(env, act));
@@ -5150,6 +5359,14 @@ export default {
           bankAccount: s(r.bank_account).trim(), bankHolder: s(r.bank_holder).trim(),
         })).filter((p) => p.name || p.lineUrl || p.bankAccount));
       }
+      // 原文卡 Flex（公開）：分享頁取同一張卡 shareTargetPicker，含群組連結（原文設計如此）
+      if (method === "GET" && id && seg[3] === "original-card" && seg.length === 4) {
+        await ensureActivityOriginalColumn(env).catch(() => {});
+        const row = await getActivityRow(env, id);
+        if (!row) throw new ApiError(404, "找不到這個活動");
+        return json({ ok: true, altText: `${tripNumberLabel(row)} ${s(row.title)}`.slice(0, 100),
+          flex: originalFlexBubble(env, row) });
+      }
       if (method === "GET" && id && seg.length === 3 && id !== "next-id") {
         const row = await getActivityRow(env, id);
         if (!row) throw new ApiError(404, "找不到這個活動");
@@ -7590,6 +7807,7 @@ export default {
       }
       if (method === "POST" && path === "/api/activities") {
         await ensureActivityBankColumns(env).catch(() => {});
+        await ensureActivityOriginalColumn(env).catch(() => {});
         const newId = s(body.id).trim();
         if (!newId) throw new ApiError(400, "缺少活動代碼 id");
         const fields = activityFieldsFromBody(body);
@@ -7643,6 +7861,7 @@ export default {
       }
       if (method === "PATCH" && id && seg.length === 3) {
         await ensureActivityBankColumns(env).catch(() => {});
+        await ensureActivityOriginalColumn(env).catch(() => {});
         const fields = activityFieldsFromBody(body);
         await applyJoinedTotal(env, body, fields, id);
         const keys = Object.keys(fields);
