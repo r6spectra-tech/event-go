@@ -22,6 +22,10 @@ window.PAGES["shop"] = {
     ".shop-arrive{width:100%;padding:16px;font-size:1.15rem;font-weight:900;border-radius:14px;border:none;background:#06C755;color:#fff;cursor:pointer}",
     ".shop-arrive:disabled{background:#bbb}",
     ".shop-danger{color:#D8572A;border-color:#D8572A}",
+    ".shop-queue-row{flex-direction:column;align-items:stretch;gap:8px}",
+    ".shop-queue-head{display:flex;align-items:flex-start;gap:8px}",
+    ".shop-queue-btns{display:flex;flex-wrap:wrap;gap:8px}",
+    ".shop-queue-btns .btn{flex:1 1 auto;white-space:nowrap}",
   ].join(""),
   html: `<div class="shop-wrap" id="shopContent"><div class="loading">讀取中…</div></div>`,
   mount: function (root, document) {
@@ -90,8 +94,10 @@ window.PAGES["shop"] = {
         if (e.shopStatus === "cancelled") btns = `<button type="button" class="btn btn-ghost" data-shop-status="pending" data-id="${e.id}">恢復待做</button>`;
         if (data.isManager && !e.bound && ["pending", "making", "ready"].includes(e.shopStatus))
           btns += ` <button type="button" class="btn btn-ghost" data-manager-pickup="${e.id}">管理者現場核對代按領取</button>`;
-        return `<div class="shop-row"><div class="shop-grow">${entryLine(e)}${e.bound ? "" : `<div class="shop-note">未綁定（記事本匯入，完成不會推播；可分享叫號卡到群組）</div>`}</div>
-          <span class="shop-badge shop-badge-${e.shopStatus}">${STATUS[e.shopStatus]}</span><div>${btns}</div></div>`;
+        return `<div class="shop-row shop-queue-row">
+          <div class="shop-queue-head"><div class="shop-grow">${entryLine(e)}${e.bound ? "" : `<div class="shop-note">未綁定（記事本匯入，完成不會推播；可分享叫號卡到群組）</div>`}</div>
+          <span class="shop-badge shop-badge-${e.shopStatus}">${STATUS[e.shopStatus]}</span></div>
+          <div class="shop-queue-btns">${btns}</div></div>`;
       }).join("");
       return `<div class="shop-card"><p style="font-weight:800;margin-top:0;">🍲 鍋物統計（共 ${st.totalPortions} 份，不含退單）</p>${table}
         <button type="button" class="btn btn-ghost" id="shopShareBtn" style="width:100%;margin-top:10px;">分享邀請給員工</button></div>

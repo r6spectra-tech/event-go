@@ -15,7 +15,9 @@ window.PAGES["detail"] = {
     + ".poll-actions{display:flex;gap:10px;flex-wrap:wrap}.poll-actions .btn{flex:1}"
     + ".poll-form label{display:block;font-size:.85rem;font-weight:700;margin:12px 0 6px}"
     + ".poll-form input,.poll-form select{width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:1rem;background:#fff}"
-    + ".poll-link-kind{font-size:.82rem;color:#2F7A72;margin-top:6px;min-height:1.1em}",
+    + ".poll-link-kind{font-size:.82rem;color:#2F7A72;margin-top:6px;min-height:1.1em}"
+    + ".manager-popover{max-height:calc(100dvh - 110px);overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}"
+    + ".manager-toolbar>a:first-child{position:sticky;top:-14px;background:#fff;z-index:1}",
   html: "<div class=\"detail-wrap\" id=\"content\" aria-busy=\"true\">\n  <div class=\"skl skl-hero\"></div><div class=\"skl skl-line\" style=\"width:70%\"></div><div class=\"skl skl-line\"></div><div class=\"skl skl-line\" style=\"width:85%\"></div>\n</div>\n\n<div id=\"rsvpModal\" class=\"modal-overlay\" style=\"display:none;\">\n  <div class=\"modal-card modal-card-half\">\n    <button type=\"button\" class=\"modal-close\" id=\"rsvpModalClose\">✕</button>\n    <p class=\"big\" style=\"text-align:left;\">報名情形</p>\n    <div id=\"rsvpModalBody\" style=\"text-align:left;\"></div>\n  </div>\n</div>\n\n<button type=\"button\" id=\"managerFab\" class=\"manager-fab\" style=\"display:none;\">⚙️</button>\n<div id=\"managerPopover\" class=\"manager-popover\" style=\"display:none;\">\n  <div id=\"managerPopoverContent\"></div>\n</div>",
   mount: function (root, document) {
     // YouTube / Google Map 都用同一種「文字 chip，點了才跳轉」的呈現方式，多筆就並排、超出邊界自動換行
