@@ -6031,7 +6031,7 @@ export default {
             || null;
         };
         const soupKeys = ["soup", "湯底", "湯頭", "鍋底"], meatKeys = ["meat", "肉品", "肉類", "主餐"];
-        const stmts = [], unmatched = [], skippedLow = [], badChoice = [];
+        const stmts = [], unmatched = [], skippedLow = [], badChoice = [], addedOptions = [];
         let matched = 0, imported = 0;
         const seenUser = new Set();
         // 同人多筆取最後一筆
@@ -6044,16 +6044,21 @@ export default {
           const lineName = s(e.line_name || e.lineName || e.name).trim().slice(0, 60);
           if (s(e.confidence).toLowerCase() === "low") { skippedLow.push(lineName); continue; }
           const srcChoices = (e.choices && typeof e.choices === "object") ? e.choices : {};
-          const choices = {}; let ok = true;
+          const choices = {};
           for (const g of groups) {
             let v = srcChoices[g.name];
             if (v == null && /湯|鍋底/.test(g.name)) v = soupKeys.map((k) => e[k]).find((x) => x != null);
             if (v == null && /肉|主餐/.test(g.name)) v = meatKeys.map((k) => e[k]).find((x) => x != null);
-            const picked = pickOption(g, v);
-            if (!picked) { ok = false; break; }
-            choices[g.name] = picked;
+            if (v == null || !s(v).trim()) continue; // JSON 沒這分類（如方案）不擋整筆，只匯有資料的分類
+            let picked = pickOption(g, v);
+            if (!picked) { // 對不到的湯底/肉品自動新增選項，不整筆丟棄
+              picked = s(v).trim().slice(0, 50);
+              if (g.options.length < 30) { g.options.push(picked); addedOptions.push(g.name + "：" + picked); }
+              else { picked = null; }
+            }
+            if (picked) choices[g.name] = picked;
           }
-          if (!ok) { badChoice.push(lineName); continue; }
+          if (!Object.keys(choices).length) { badChoice.push(lineName); continue; }
           const hits = byLine.get(normName(lineName)) || byRoster.get(normName(lineName)) || [];
           let userId, displayName;
           if (hits.length === 1) {
@@ -6089,12 +6094,16 @@ export default {
           for (let i = 0; i < stmts.length; i += 50) {
             await env.DB.batch(stmts.slice(i, i + 50));
           }
+          if (addedOptions.length) { // 新選項寫回調查，統計/之後填寫都看得到
+            await env.DB.prepare("UPDATE polls SET options_json=? WHERE id=?")
+              .bind(JSON.stringify(groups), pollId).run();
+          }
         } catch (err) {
           if (pollOptionsSchemaMissing(err)) throw new ApiError(503, POLL_OPTIONS_503);
           throw err;
         }
         return json({ ok: true, mode, imported, matched, cleared,
-          unmatched, skippedLow, badChoice });
+          unmatched, skippedLow, badChoice, addedOptions });
       }
 
       // ===== 群組綁定 / 車長申請（管理者或車長；申請限非管理成員）=====
