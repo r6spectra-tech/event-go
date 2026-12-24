@@ -1,4 +1,4 @@
-/* 頁面：shop（店家火鍋：申請/後台統計佇列/我的鍋我到了/管理者確認）v193 */
+/* 頁面：shop（店家火鍋：申請/後台統計佇列/流水號叫號/認領綁定/我的鍋我到了）v194 */
 window.PAGES = window.PAGES || {};
 window.PAGES["shop"] = {
   title: "店家火鍋",
@@ -42,7 +42,8 @@ window.PAGES["shop"] = {
     }
 
     function entryLine(e) {
-      return `<b>${escHtml(e.displayName)}</b>・${escHtml(e.soup || "未選湯底")}／${escHtml(e.meat || "未選肉品")}・${e.qty}份`
+      return `<b>第${e.queueNo}組</b>・<b>${escHtml(e.displayName)}</b>・${escHtml(e.soup || "未選湯底")}／${escHtml(e.meat || "未選肉品")}・${e.qty}份`
+        + (e.boundName ? `<div class="shop-note">🔗 已綁定：${escHtml(e.boundName)}（完成通知送他）</div>` : "")
         + (e.commentedAt ? `<div class="shop-note">留言時間：${escHtml(e.commentedAt)}</div>` : "")
         + (e.proxyName ? `<div class="shop-note">授權代領：${escHtml(e.proxyName)}</div>` : "")
         + (e.arrivedAt ? `<div class="shop-note" style="color:#06C755;font-weight:800;">✅ 客人已到店</div>` : "")
@@ -82,13 +83,14 @@ window.PAGES["shop"] = {
         let btns = "";
         if (e.shopStatus === "pending") btns = `<button type="button" class="btn btn-teal" data-shop-status="making" data-id="${e.id}">開始製作</button>`;
         if (e.shopStatus === "making") btns = `<button type="button" class="btn btn-teal" data-shop-status="ready" data-id="${e.id}">完成，請來用餐</button>`;
-        if (e.shopStatus === "ready") btns = `<button type="button" class="btn btn-teal" data-pickup="${e.id}">對碼領取</button>`;
+        if (e.shopStatus === "ready") btns = `<button type="button" class="btn btn-teal" data-pickup="${e.id}">核對領取</button>
+          <button type="button" class="btn btn-ghost" data-share-ready="${e.id}">📣 分享叫號卡到群組</button>`;
         if (["pending", "making", "ready"].includes(e.shopStatus))
           btns += ` <button type="button" class="btn btn-ghost shop-danger" data-shop-status="cancelled" data-id="${e.id}">退單</button>`;
         if (e.shopStatus === "cancelled") btns = `<button type="button" class="btn btn-ghost" data-shop-status="pending" data-id="${e.id}">恢復待做</button>`;
         if (data.isManager && !e.bound && ["pending", "making", "ready"].includes(e.shopStatus))
           btns += ` <button type="button" class="btn btn-ghost" data-manager-pickup="${e.id}">管理者現場核對代按領取</button>`;
-        return `<div class="shop-row"><div class="shop-grow">${entryLine(e)}${e.bound ? "" : `<div class="shop-note">未綁 LINE（記事本匯入）</div>`}</div>
+        return `<div class="shop-row"><div class="shop-grow">${entryLine(e)}${e.bound ? "" : `<div class="shop-note">未綁定（記事本匯入，完成不會推播；可分享叫號卡到群組）</div>`}</div>
           <span class="shop-badge shop-badge-${e.shopStatus}">${STATUS[e.shopStatus]}</span><div>${btns}</div></div>`;
       }).join("");
       return `<div class="shop-card"><p style="font-weight:800;margin-top:0;">🍲 鍋物統計（共 ${st.totalPortions} 份，不含退單）</p>${table}
@@ -97,19 +99,34 @@ window.PAGES["shop"] = {
         <div class="shop-card">${rows || `<p class="shop-note">這個狀態目前沒有鍋。</p>`}</div>`;
     }
 
+    function claimHtml() {
+      const list = data.claimable || [];
+      if (!list.length) return "";
+      const rows = list.map((e) => `<div class="shop-row" data-claim-row="${escHtml((e.displayName + e.soup + e.meat).toLowerCase())}">
+        <div class="shop-grow"><b>第${e.queueNo}組</b>・<b>${escHtml(e.displayName)}</b>・${escHtml(e.soup || "")}／${escHtml(e.meat || "")}・${e.qty}份
+        ${e.commentedAt ? `<div class="shop-note">留言時間：${escHtml(e.commentedAt)}</div>` : ""}</div>
+        <button type="button" class="btn btn-teal" data-claim="${e.id}">這是我的，綁定</button></div>`).join("");
+      return `<div class="shop-card"><p style="font-weight:800;margin-top:0;">🔗 綁定我的餐點（記事本回報）</p>
+        <p class="shop-note">搜尋你的稱呼認領綁定，店家做好會 LINE 通知你；可綁多筆，幫同行一起綁，通知都送到你這裡。</p>
+        <input class="shop-input" id="claimSearch" placeholder="輸入稱呼部分字快速找">
+        <div id="claimList">${rows}</div></div>`;
+    }
     function mineHtml() {
-      if (!data.myEntries.length) return `<div class="shop-card"><p>找不到你的鍋。記事本匯入未配對到你的 LINE 時，請找管理者現場核對。</p></div>`;
-      return data.myEntries.map((e) => `<div class="shop-card">
+      const mine = data.myEntries.map((e) => `<div class="shop-card">
         <p style="margin-top:0;">${entryLine(e)} ${e.proxyForMe && !e.mine ? `<span class="shop-badge">代領</span>` : ""}</p>
         <p>狀態：<span class="shop-badge shop-badge-${e.shopStatus}">${STATUS[e.shopStatus]}</span></p>
         ${e.shopStatus !== "picked" && e.shopStatus !== "cancelled" ? `
-          <div class="shop-note" style="text-align:center;">領取核對碼（出示給店家）</div>
-          <div class="shop-code">${escHtml(e.pickupCode)}</div>
+          <div class="shop-note" style="text-align:center;">你的流水號（店家叫號）</div>
+          <div class="shop-code">第${e.queueNo}組</div>
           <button type="button" class="shop-arrive" data-arrive="${e.id}" ${e.arrivedAt ? "disabled" : ""}>${e.arrivedAt ? "✅ 已通知店家我到了" : "我到了（到店再按）"}</button>
+          ${e.boundUserId ? `<button type="button" class="btn btn-ghost" data-unclaim="${e.id}" style="width:100%;margin-top:8px;">解除綁定</button>` : ""}
           ${e.mine ? `<p style="margin:14px 0 4px;font-weight:700;">請人代領</p>
             <div style="display:flex;gap:8px;"><input class="shop-input" style="margin:0;" list="shopRoster" id="proxyInput-${e.id}" placeholder="輸入代領人稱呼（部分字可搜尋）" value="${escHtml(e.proxyName || "")}">
             <button type="button" class="btn btn-ghost" data-proxy="${e.id}">授權</button></div>` : ""}` : ""}
-      </div>`).join("") + `<datalist id="shopRoster">${data.rosterNames.map((n) => `<option value="${escHtml(n)}">`).join("")}</datalist>`;
+      </div>`).join("")
+        + (data.myEntries.length ? "" : `<div class="shop-card"><p>還沒有你的鍋。記事本回報的請在下面搜尋稱呼認領綁定。</p></div>`)
+        + claimHtml()
+        + `<datalist id="shopRoster">${data.rosterNames.map((n) => `<option value="${escHtml(n)}">`).join("")}</datalist>`;
     }
 
     function manageHtml() {
@@ -166,10 +183,11 @@ window.PAGES["shop"] = {
         catch (e) { alert("操作失敗：" + (e.message || e)); }
       }));
       document.querySelectorAll("[data-pickup]").forEach((b) => b.addEventListener("click", async () => {
-        const code = prompt("請客人出示核對碼，輸入 4 碼確認領取：");
-        if (!code) return;
+        const qno = prompt("核對流水號：客人是第幾組？（只填數字）");
+        if (!qno) return;
+        const nm = prompt("核對稱呼：客人稱呼？（可留空）") || "";
         try { const r = await api(`/shop-entries/${b.dataset.pickup}/pickup`,
-          { method: "POST", auth: true, body: { code: code.trim() } });
+          { method: "POST", auth: true, body: { queueNo: Number(qno), name: nm.trim() } });
           alert(`已領取：${r.pickedBy}`); await reload(); }
         catch (e) { alert("領取失敗：" + (e.message || e)); }
       }));
@@ -179,6 +197,32 @@ window.PAGES["shop"] = {
           { method: "POST", auth: true, body: { managerProxy: true } }); await reload(); }
         catch (e) { alert("操作失敗：" + (e.message || e)); }
       }));
+      document.querySelectorAll("[data-claim]").forEach((b) => b.addEventListener("click", async () => {
+        if (!confirm("綁定這筆餐點到你的 LINE？店家做好會通知你。")) return;
+        try { const r = await api(`/shop-entries/${b.dataset.claim}/claim`, { method: "POST", auth: true, body: {} });
+          alert(`已綁定，你是第${r.queueNo}組`); await reload(); }
+        catch (e) { alert("綁定失敗：" + (e.message || e)); }
+      }));
+      document.querySelectorAll("[data-unclaim]").forEach((b) => b.addEventListener("click", async () => {
+        if (!confirm("解除綁定？之後完成通知不會送到你這裡。")) return;
+        try { await api(`/shop-entries/${b.dataset.unclaim}/unclaim`, { method: "POST", auth: true, body: {} }); await reload(); }
+        catch (e) { alert("失敗：" + (e.message || e)); }
+      }));
+      document.querySelectorAll("[data-share-ready]").forEach((b) => b.addEventListener("click", async () => {
+        try {
+          const r = await api(`/shop-entries/${b.dataset.shareReady}/ready-card`, { method: "POST", auth: true, body: {} });
+          const ok = await ensureLiff();
+          if (!ok || !liff.isApiAvailable("shareTargetPicker")) { alert("目前環境不支援 LINE 分享"); return; }
+          await liff.shareTargetPicker([{ type: "flex", altText: r.altText, contents: r.flex }]);
+        } catch (e) { alert("分享失敗：" + (e.message || e)); }
+      }));
+      const claimSearch = document.getElementById("claimSearch");
+      if (claimSearch) claimSearch.addEventListener("input", () => {
+        const q = claimSearch.value.trim().toLowerCase();
+        document.querySelectorAll("[data-claim-row]").forEach((row) => {
+          row.style.display = !q || row.dataset.claimRow.includes(q) ? "" : "none";
+        });
+      });
       document.querySelectorAll("[data-arrive]").forEach((b) => b.addEventListener("click", async () => {
         b.disabled = true;
         try { await api(`/shop-entries/${b.dataset.arrive}/arrive`, { method: "POST", auth: true, body: {} }); await reload(); }

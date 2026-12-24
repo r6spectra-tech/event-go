@@ -92,7 +92,9 @@ async function ensureShopTables(env) {
   for (const [col, def] of [["shop_status","TEXT DEFAULT 'pending'"],["pickup_code","TEXT DEFAULT ''"],
     ["arrived_at","TEXT DEFAULT ''"],["picked_at","TEXT DEFAULT ''"],["picked_by","TEXT DEFAULT ''"],
     ["proxy_name","TEXT DEFAULT ''"],["proxy_at","TEXT DEFAULT ''"],
-    ["shop_updated_at","TEXT DEFAULT ''"],["shop_updated_by","TEXT DEFAULT ''"]]) {
+    ["shop_updated_at","TEXT DEFAULT ''"],["shop_updated_by","TEXT DEFAULT ''"],
+    ["queue_no","INTEGER DEFAULT 0"],["bound_user_id","TEXT DEFAULT ''"],
+    ["bound_name","TEXT DEFAULT ''"],["bound_at","TEXT DEFAULT ''"]]) {
     try { await env.DB.prepare(`ALTER TABLE poll_entries ADD COLUMN ${col} ${def}`).run(); } catch {}
   }
   try { await env.DB.prepare("ALTER TABLE poll_entries ADD COLUMN commented_at TEXT DEFAULT ''").run(); } catch {}
@@ -124,19 +126,34 @@ async function shopEntries(env, poll) {
     "SELECT * FROM poll_entries WHERE poll_id=? AND status='active' ORDER BY id"
   ).bind(poll.id).all();
   const { soupKey, meatKey } = shopChoiceKeys(poll);
+  // 流水號叫號（v194）：依匯入/回報順序（id）編號，同持有人（稱呼去 +N 佔位後綴）多筆同組號；
+  // 編號寫回 queue_no 固定，之後新增持有人接續最大號，不因狀態改變重編。
+  const holderKey = (name) => s(name).replace(/\+\d+$/, "").trim().toLowerCase();
+  const rows = results || [];
+  let maxNo = Math.max(0, ...rows.map((r) => Number(r.queue_no) || 0));
+  const byHolder = new Map();
+  for (const r of rows) if (Number(r.queue_no) > 0) byHolder.set(holderKey(r.display_name), Number(r.queue_no));
+  const assign = [];
+  for (const r of rows) {
+    const k = holderKey(r.display_name);
+    if (!byHolder.has(k)) byHolder.set(k, ++maxNo);
+    if (Number(r.queue_no) !== byHolder.get(k)) { r.queue_no = byHolder.get(k); assign.push(r); }
+  }
+  for (const r of assign) {
+    await env.DB.prepare("UPDATE poll_entries SET queue_no=? WHERE id=?").bind(r.queue_no, r.id).run().catch(() => {});
+  }
   const out = [];
-  for (const r of results || []) {
+  for (const r of rows) {
     let choices = {};
     try { choices = JSON.parse(r.choices_json || "{}") || {}; } catch {}
-    if (!r.pickup_code) {
-      r.pickup_code = String(Math.floor(1000 + Math.random() * 9000));
-      await env.DB.prepare("UPDATE poll_entries SET pickup_code=? WHERE id=?").bind(r.pickup_code, r.id).run().catch(() => {});
-    }
     out.push({ id: r.id, userId: s(r.user_id), displayName: s(r.display_name),
       qty: Number(r.qty) || 1, soup: soupKey ? s(choices[soupKey]) : "", meat: meatKey ? s(choices[meatKey]) : "",
       choices, commentedAt: s(r.commented_at), imported: s(r.note_names) === "記事本匯入",
-      bound: !s(r.user_id).startsWith("import:"),
-      shopStatus: s(r.shop_status) || "pending", pickupCode: s(r.pickup_code),
+      queueNo: Number(r.queue_no) || 0,
+      boundUserId: s(r.bound_user_id), boundName: s(r.bound_name),
+      bound: Boolean(s(r.bound_user_id)) || !s(r.user_id).startsWith("import:"),
+      notifyUserId: s(r.bound_user_id) || (!s(r.user_id).startsWith("import:") ? s(r.user_id) : ""),
+      shopStatus: s(r.shop_status) || "pending",
       arrivedAt: s(r.arrived_at), pickedAt: s(r.picked_at), pickedBy: s(r.picked_by),
       proxyName: s(r.proxy_name) });
   }
@@ -167,6 +184,24 @@ function shopInviteFlex(env, act) {
         action: { type: "uri", label: "申請店家", uri: applyUrl } },
       { type: "button", style: "secondary", height: "sm",
         action: { type: "uri", label: "分享給員工", uri: shareUrl } },
+    ] } };
+}
+
+// 叫號卡（v194）：第N組可以來取餐。店家完成時推播綁定人，也可手動分享到活動群（不自動洗頻）。
+function shopReadyFlex(env, act, entry) {
+  const mineUrl = liffUrl(env, `page=shop&activityId=${encodeURIComponent(act.id)}&view=mine`);
+  const txt = (text, o = {}) => ({ type: "text", text, wrap: true, ...o });
+  return { type: "bubble", size: "mega",
+    header: { type: "box", layout: "vertical", backgroundColor: "#06C755", paddingAll: "14px",
+      contents: [txt(`🍲 第${entry.queueNo}組客人可以來取餐了`, { color: "#FFFFFF", weight: "bold", size: "lg" })] },
+    body: { type: "box", layout: "vertical", spacing: "md", paddingAll: "16px", contents: [
+      txt(s(act.title), { weight: "bold", size: "md" }),
+      txt(`${entry.displayName}・${entry.soup || "未選湯底"}／${entry.meat || "未選肉品"}・${entry.qty}份`, { size: "md" }),
+      txt("到店請按「我到了」，店家核對流水號與稱呼後領取。", { size: "sm", color: "#555555" }),
+    ] },
+    footer: { type: "box", layout: "vertical", spacing: "sm", paddingAll: "14px", contents: [
+      { type: "button", style: "primary", color: "#06C755", height: "sm",
+        action: { type: "uri", label: "開啟我的鍋（我到了）", uri: mineUrl } },
     ] } };
 }
 
@@ -5607,7 +5642,7 @@ export default {
             for (const r of results || []) { myNames.push(s(r.roster_name), s(r.line_name)); }
           } catch {}
           myNames = [...new Set(myNames.filter(Boolean))];
-          const isMine = (e) => e.userId === user.userId
+          const isMine = (e) => e.userId === user.userId || e.boundUserId === user.userId
             || myNames.some((n) => e.displayName === n || e.displayName.startsWith(n + "+"));
           const isProxy = (e) => e.proxyName && myNames.includes(e.proxyName);
           const myEntries = entries.filter((e) => isMine(e) || isProxy(e))
@@ -5632,14 +5667,20 @@ export default {
               totalPortions: active.reduce((a, e) => a + e.qty, 0),
               byStatus: Object.fromEntries(["pending","making","ready","picked","cancelled"].map((st) =>
                 [st, entries.filter((e) => e.shopStatus === st).reduce((a, e) => a + e.qty, 0)])) };
-            queue = entries.map((e) => ({ ...e, pickupCode: undefined }));
+            queue = entries;
           }
           return json({ ok: true, activity: { id: act.id, title: s(act.title) },
             poll: poll ? { id: poll.id, title: s(poll.title) } : null,
             isManager: role.isManager, isShop: role.isShop,
             application: role.application ? { shopName: s(role.application.shop_name),
               name: s(role.application.name), role: s(role.application.role), status: s(role.application.status) } : null,
-            myEntries, rosterNames, stats, queue });
+            myEntries, rosterNames, stats, queue,
+            // 可認領：記事本匯入、尚未綁定、未領未退的訂單（1人可綁多筆，幫同行綁）
+            claimable: entries.filter((e) => e.userId.startsWith("import:") && !e.boundUserId
+              && !["picked", "cancelled"].includes(e.shopStatus))
+              .map((e) => ({ id: e.id, queueNo: e.queueNo, displayName: e.displayName,
+                soup: e.soup, meat: e.meat, qty: e.qty, commentedAt: e.commentedAt,
+                shopStatus: e.shopStatus })) });
         }
         if (seg[3] === "shop-entries" && seg[4] && method === "POST") {
           const entryId = Number(seg[4]);
@@ -5656,9 +5697,27 @@ export default {
               .bind(id, user.userId).all();
             for (const r of results || []) myNames.push(s(r.roster_name), s(r.line_name));
           } catch {}
-          const isOwner = entry.userId === user.userId
+          const isOwner = entry.userId === user.userId || entry.boundUserId === user.userId
             || myNames.some((n) => n && (entry.displayName === n || entry.displayName.startsWith(n + "+")));
           const isProxy = entry.proxyName && myNames.includes(entry.proxyName);
+          if (action === "claim") {
+            // 認領綁定自己的餐點：只限記事本匯入且未綁定的筆；1人可綁多筆（幫同行綁），
+            // 綁定後店家按完成 LINE 通知送到綁定人。
+            if (!entry.userId.startsWith("import:")) throw new ApiError(409, "這筆是本人填寫，不用認領");
+            if (entry.boundUserId && entry.boundUserId !== user.userId)
+              throw new ApiError(409, `這筆已被 ${entry.boundName || "其他人"} 綁定`);
+            if (["picked", "cancelled"].includes(entry.shopStatus)) throw new ApiError(409, "這筆已領取或退單，不能綁定");
+            await env.DB.prepare("UPDATE poll_entries SET bound_user_id=?,bound_name=?,bound_at=? WHERE id=?")
+              .bind(user.userId, s(user.displayName).slice(0, 50), nowIso(), entryId).run();
+            return json({ ok: true, queueNo: entry.queueNo, boundName: s(user.displayName) });
+          }
+          if (action === "unclaim") {
+            if (entry.boundUserId !== user.userId && !role.isManager)
+              throw new ApiError(403, "只有綁定人或管理者可以解除綁定");
+            await env.DB.prepare("UPDATE poll_entries SET bound_user_id='',bound_name='',bound_at='' WHERE id=?")
+              .bind(entryId).run();
+            return json({ ok: true });
+          }
           if (action === "arrive") {
             if (!isOwner && !isProxy) throw new ApiError(403, "只有本人或被授權代領的人可以按我到了");
             if (entry.shopStatus === "picked") throw new ApiError(409, "這鍋已領取");
@@ -5675,13 +5734,26 @@ export default {
           }
           // 以下店家/管理者操作
           if (!role.isManager && !role.isShop) throw new ApiError(403, "只有核准店家或管理者可以操作");
+          if (action === "ready-card") {
+            // 店家手動分享做好的叫號 Flex 到活動群（按才分享，不自動洗頻）
+            return json({ ok: true, queueNo: entry.queueNo,
+              altText: `第${entry.queueNo}組可以來取餐了｜${entry.displayName}`.slice(0, 100),
+              flex: shopReadyFlex(env, act, entry) });
+          }
           if (action === "status") {
             const st = s(body.status);
             if (!["pending", "making", "ready", "cancelled"].includes(st)) throw new ApiError(400, "狀態不正確");
             if (entry.shopStatus === "picked") throw new ApiError(409, "已領取不能改狀態");
             await env.DB.prepare("UPDATE poll_entries SET shop_status=?,shop_updated_at=?,shop_updated_by=? WHERE id=?")
               .bind(st, nowIso(), user.userId, entryId).run();
-            return json({ ok: true, shopStatus: st });
+            let notified = false;
+            if (st === "ready" && entry.notifyUserId) {
+              // 完成通知送綁定人（或本人填寫者）；未綁定不推播，店家可手動分享叫號卡到活動群
+              const r = await pushFlex(env, entry.notifyUserId, shopReadyFlex(env, act, entry),
+                `第${entry.queueNo}組可以來取餐了｜${entry.displayName}`.slice(0, 100)).catch(() => ({ ok: false }));
+              notified = Boolean(r && r.ok);
+            }
+            return json({ ok: true, shopStatus: st, queueNo: entry.queueNo, notified });
           }
           if (action === "pickup") {
             if (entry.shopStatus === "picked") throw new ApiError(409, "這鍋已領取");
@@ -5689,7 +5761,11 @@ export default {
             const managerProxy = role.isManager && body.managerProxy === true; // 未綁LINE匯入筆管理者現場核對代按
             if (!managerProxy) {
               if (!entry.arrivedAt) throw new ApiError(409, "客人還沒按「我到了」，請先請客人到店按我到了");
-              if (s(body.code).trim() !== entry.pickupCode) throw new ApiError(403, "核對碼不正確");
+              // 流水號＋稱呼核對（防冒領靠綁定人按我到了，流水號本身公開叫號）
+              if (Number(body.queueNo) !== entry.queueNo) throw new ApiError(403, "流水號不正確");
+              const nameIn = s(body.name).trim();
+              if (nameIn && nameIn !== entry.displayName && nameIn !== entry.boundName)
+                throw new ApiError(403, "稱呼不正確");
             }
             const pickedBy = s(body.pickedBy).trim().slice(0, 50) || entry.proxyName || entry.displayName;
             await env.DB.prepare(`UPDATE poll_entries SET shop_status='picked',picked_at=?,picked_by=?,
