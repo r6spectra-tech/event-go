@@ -82,6 +82,94 @@ async function requireManager(env, user) {
   if (!row || row.status !== "approved") throw new ApiError(403, "此帳號沒有管理權限");
 }
 
+// ---------- 店家火鍋系統（v193）：邀請申請核准／統計佇列／我到了核對碼領取 ----------
+async function ensureShopTables(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS shop_staff (
+    activity_id TEXT NOT NULL, user_id TEXT NOT NULL, shop_name TEXT DEFAULT '',
+    name TEXT DEFAULT '', role TEXT DEFAULT '員工', status TEXT DEFAULT 'pending',
+    created_at TEXT DEFAULT '', decided_at TEXT DEFAULT '', decided_by TEXT DEFAULT '',
+    PRIMARY KEY(activity_id, user_id))`).run();
+  for (const [col, def] of [["shop_status","TEXT DEFAULT 'pending'"],["pickup_code","TEXT DEFAULT ''"],
+    ["arrived_at","TEXT DEFAULT ''"],["picked_at","TEXT DEFAULT ''"],["picked_by","TEXT DEFAULT ''"],
+    ["proxy_name","TEXT DEFAULT ''"],["proxy_at","TEXT DEFAULT ''"],
+    ["shop_updated_at","TEXT DEFAULT ''"],["shop_updated_by","TEXT DEFAULT ''"]]) {
+    try { await env.DB.prepare(`ALTER TABLE poll_entries ADD COLUMN ${col} ${def}`).run(); } catch {}
+  }
+  try { await env.DB.prepare("ALTER TABLE poll_entries ADD COLUMN commented_at TEXT DEFAULT ''").run(); } catch {}
+}
+async function shopPollRow(env, activityId) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM polls WHERE activity_id=? AND options_json IS NOT NULL AND options_json<>'' ORDER BY id DESC"
+  ).bind(activityId).all();
+  let best = null, bestScore = -1;
+  for (const p of results || []) {
+    const groups = parsePollGroups(p.options_json) || [];
+    let score = 0;
+    if (/火鍋/.test(s(p.title))) score += 3;
+    if (groups.some((g) => /湯|鍋底/.test(g.name))) score += 2;
+    if (groups.some((g) => /肉|主餐/.test(g.name))) score += 2;
+    if (score > bestScore) { bestScore = score; best = p; }
+  }
+  return bestScore >= 2 ? best : null;
+}
+function shopChoiceKeys(poll) {
+  const groups = parsePollGroups(poll.options_json) || [];
+  const soup = groups.find((g) => /湯|鍋底/.test(g.name));
+  const meat = groups.find((g) => /肉|主餐/.test(g.name));
+  return { groups, soupKey: soup ? soup.name : null, meatKey: meat ? meat.name : null,
+    soups: soup ? soup.options : [], meats: meat ? meat.options : [] };
+}
+async function shopEntries(env, poll) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM poll_entries WHERE poll_id=? AND status='active' ORDER BY id"
+  ).bind(poll.id).all();
+  const { soupKey, meatKey } = shopChoiceKeys(poll);
+  const out = [];
+  for (const r of results || []) {
+    let choices = {};
+    try { choices = JSON.parse(r.choices_json || "{}") || {}; } catch {}
+    if (!r.pickup_code) {
+      r.pickup_code = String(Math.floor(1000 + Math.random() * 9000));
+      await env.DB.prepare("UPDATE poll_entries SET pickup_code=? WHERE id=?").bind(r.pickup_code, r.id).run().catch(() => {});
+    }
+    out.push({ id: r.id, userId: s(r.user_id), displayName: s(r.display_name),
+      qty: Number(r.qty) || 1, soup: soupKey ? s(choices[soupKey]) : "", meat: meatKey ? s(choices[meatKey]) : "",
+      choices, commentedAt: s(r.commented_at), imported: s(r.note_names) === "記事本匯入",
+      bound: !s(r.user_id).startsWith("import:"),
+      shopStatus: s(r.shop_status) || "pending", pickupCode: s(r.pickup_code),
+      arrivedAt: s(r.arrived_at), pickedAt: s(r.picked_at), pickedBy: s(r.picked_by),
+      proxyName: s(r.proxy_name) });
+  }
+  return out;
+}
+async function shopRole(env, activityId, userId) {
+  const [mgr, staff] = await Promise.all([
+    isManagerUser(env, userId).catch(() => false),
+    env.DB.prepare("SELECT * FROM shop_staff WHERE activity_id=? AND user_id=?").bind(activityId, userId).first().catch(() => null),
+  ]);
+  return { isManager: mgr, application: staff || null,
+    isShop: Boolean(staff && staff.status === "approved") };
+}
+function shopInviteFlex(env, act) {
+  const applyUrl = liffUrl(env, `page=shop&activityId=${encodeURIComponent(act.id)}&view=apply`);
+  const shareUrl = liffUrl(env, `page=shop&activityId=${encodeURIComponent(act.id)}&view=share`);
+  const txt = (text, o = {}) => ({ type: "text", text, wrap: true, ...o });
+  return { type: "bubble", size: "mega",
+    header: { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "14px",
+      contents: [txt("🍲 店家邀請", { color: "#FFFFFF", weight: "bold", size: "lg" })] },
+    body: { type: "box", layout: "vertical", spacing: "md", paddingAll: "16px", contents: [
+      txt(s(act.title), { weight: "bold", size: "md" }),
+      txt("店家後台可看鍋物統計（湯底×肉品份數）、出餐佇列、客人到了核對領取。只看這個活動，看不到匯款帳號與其他活動。", { size: "sm", color: "#555555" }),
+      txt("點「申請店家」填店名送出，管理者確認後即可使用；員工請各自用自己的 LINE 申請。", { size: "sm", color: "#555555" }),
+    ] },
+    footer: { type: "box", layout: "vertical", spacing: "sm", paddingAll: "14px", contents: [
+      { type: "button", style: "primary", color: "#06C755", height: "sm",
+        action: { type: "uri", label: "申請店家", uri: applyUrl } },
+      { type: "button", style: "secondary", height: "sm",
+        action: { type: "uri", label: "分享給員工", uri: shareUrl } },
+    ] } };
+}
+
 async function ensureOrganizerPresets(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS organizer_presets (
     name TEXT DEFAULT '', line_url TEXT DEFAULT '', bank_code TEXT DEFAULT '',
@@ -5464,6 +5552,154 @@ export default {
         if (!row) throw new ApiError(404, "找不到這個活動");
         return json({ ok: true, altText: `${tripNumberLabel(row)} ${s(row.title)}`.slice(0, 100),
           flex: originalFlexBubble(env, row) });
+      }
+      // ===== 店家火鍋系統（v193）=====
+      if (id && seg[3] === "shop-invite-card" && seg.length === 4 && method === "GET") {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        return json({ ok: true, altText: `店家邀請｜${s(act.title)}`.slice(0, 100), flex: shopInviteFlex(env, act) });
+      }
+      if (id && seg[3] && seg[3].startsWith("shop")) {
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        const user = await authenticate(request, env);
+        await ensureShopTables(env);
+        const role = await shopRole(env, id, user.userId);
+        if (seg[3] === "shop-apply" && method === "POST") {
+          const shopName = s(body.shopName).trim().slice(0, 50);
+          const name = s(body.name).trim().slice(0, 50) || s(user.displayName);
+          const staffRole = ["店長", "員工"].includes(s(body.role)) ? s(body.role) : "員工";
+          if (!shopName) throw new ApiError(400, "請填店名");
+          if (role.application && role.application.status === "approved") return json({ ok: true, status: "approved" });
+          await env.DB.prepare(`INSERT INTO shop_staff (activity_id,user_id,shop_name,name,role,status,created_at)
+            VALUES (?,?,?,?,?,'pending',?) ON CONFLICT(activity_id,user_id) DO UPDATE SET
+            shop_name=excluded.shop_name,name=excluded.name,role=excluded.role,status='pending',created_at=excluded.created_at`)
+            .bind(id, user.userId, shopName, name, staffRole, nowIso()).run();
+          return json({ ok: true, status: "pending" });
+        }
+        if (seg[3] === "shop-applications" && method === "GET") {
+          await requireManager(env, user);
+          const { results } = await env.DB.prepare(
+            "SELECT * FROM shop_staff WHERE activity_id=? ORDER BY status='pending' DESC, created_at DESC").bind(id).all();
+          return json({ ok: true, applications: (results || []).map((r) => ({
+            userId: r.user_id, shopName: s(r.shop_name), name: s(r.name), role: s(r.role),
+            status: s(r.status), createdAt: formatTaipei(r.created_at) })) });
+        }
+        if (seg[3] === "shop-applications" && seg[4] && seg[5] === "decide" && method === "POST") {
+          await requireManager(env, user);
+          const decision = s(body.decision);
+          if (!["approved", "rejected", "revoked"].includes(decision)) throw new ApiError(400, "決定不正確");
+          const r = await env.DB.prepare(
+            "UPDATE shop_staff SET status=?,decided_at=?,decided_by=? WHERE activity_id=? AND user_id=?")
+            .bind(decision, nowIso(), user.userId, id, decodeURIComponent(seg[4])).run();
+          if (!Number(r.meta.changes)) throw new ApiError(404, "找不到這筆申請");
+          return json({ ok: true, status: decision });
+        }
+        if (seg[3] === "shop-home" && method === "GET") {
+          const poll = await shopPollRow(env, id);
+          const entries = poll ? await shopEntries(env, poll) : [];
+          // 我的鍋：user_id 是我，或名單稱呼是我（含 +N 佔位筆），或被授權代領
+          let myNames = [s(user.displayName)].filter(Boolean);
+          try {
+            const { results } = await env.DB.prepare(
+              "SELECT roster_name,line_name FROM activity_bus_members WHERE activity_id=? AND user_id=? AND status='matched'")
+              .bind(id, user.userId).all();
+            for (const r of results || []) { myNames.push(s(r.roster_name), s(r.line_name)); }
+          } catch {}
+          myNames = [...new Set(myNames.filter(Boolean))];
+          const isMine = (e) => e.userId === user.userId
+            || myNames.some((n) => e.displayName === n || e.displayName.startsWith(n + "+"));
+          const isProxy = (e) => e.proxyName && myNames.includes(e.proxyName);
+          const myEntries = entries.filter((e) => isMine(e) || isProxy(e))
+            .map((e) => ({ ...e, mine: isMine(e), proxyForMe: isProxy(e) }));
+          let rosterNames = [];
+          try {
+            const { results } = await env.DB.prepare(
+              "SELECT DISTINCT roster_name FROM activity_bus_members WHERE activity_id=? ORDER BY roster_name").bind(id).all();
+            rosterNames = (results || []).map((r) => s(r.roster_name)).filter(Boolean);
+          } catch {}
+          const canBackend = role.isManager || role.isShop;
+          let stats = null, queue = null;
+          if (canBackend && poll) {
+            const { soups, meats } = shopChoiceKeys(poll);
+            const active = entries.filter((e) => e.shopStatus !== "cancelled");
+            const matrix = {};
+            for (const e of active) {
+              const k = (e.soup || "未選湯底") + "|" + (e.meat || "未選肉品");
+              matrix[k] = (matrix[k] || 0) + e.qty;
+            }
+            stats = { soups, meats, matrix,
+              totalPortions: active.reduce((a, e) => a + e.qty, 0),
+              byStatus: Object.fromEntries(["pending","making","ready","picked","cancelled"].map((st) =>
+                [st, entries.filter((e) => e.shopStatus === st).reduce((a, e) => a + e.qty, 0)])) };
+            queue = entries.map((e) => ({ ...e, pickupCode: undefined }));
+          }
+          return json({ ok: true, activity: { id: act.id, title: s(act.title) },
+            poll: poll ? { id: poll.id, title: s(poll.title) } : null,
+            isManager: role.isManager, isShop: role.isShop,
+            application: role.application ? { shopName: s(role.application.shop_name),
+              name: s(role.application.name), role: s(role.application.role), status: s(role.application.status) } : null,
+            myEntries, rosterNames, stats, queue });
+        }
+        if (seg[3] === "shop-entries" && seg[4] && method === "POST") {
+          const entryId = Number(seg[4]);
+          const poll = await shopPollRow(env, id);
+          if (!poll) throw new ApiError(404, "找不到鍋物調查");
+          const entries = await shopEntries(env, poll);
+          const entry = entries.find((e) => e.id === entryId);
+          if (!entry) throw new ApiError(404, "找不到這筆鍋物");
+          const action = s(seg[5]);
+          let myNames = [s(user.displayName)].filter(Boolean);
+          try {
+            const { results } = await env.DB.prepare(
+              "SELECT roster_name,line_name FROM activity_bus_members WHERE activity_id=? AND user_id=? AND status='matched'")
+              .bind(id, user.userId).all();
+            for (const r of results || []) myNames.push(s(r.roster_name), s(r.line_name));
+          } catch {}
+          const isOwner = entry.userId === user.userId
+            || myNames.some((n) => n && (entry.displayName === n || entry.displayName.startsWith(n + "+")));
+          const isProxy = entry.proxyName && myNames.includes(entry.proxyName);
+          if (action === "arrive") {
+            if (!isOwner && !isProxy) throw new ApiError(403, "只有本人或被授權代領的人可以按我到了");
+            if (entry.shopStatus === "picked") throw new ApiError(409, "這鍋已領取");
+            if (entry.shopStatus === "cancelled") throw new ApiError(409, "這鍋已退單");
+            await env.DB.prepare("UPDATE poll_entries SET arrived_at=? WHERE id=?").bind(nowIso(), entryId).run();
+            return json({ ok: true, arrivedAt: formatTaipei(nowIso()) });
+          }
+          if (action === "proxy") {
+            if (!isOwner) throw new ApiError(403, "只有本人可以授權代領");
+            const proxyName = s(body.proxyName).trim().slice(0, 50);
+            await env.DB.prepare("UPDATE poll_entries SET proxy_name=?,proxy_at=? WHERE id=?")
+              .bind(proxyName, proxyName ? nowIso() : "", entryId).run();
+            return json({ ok: true, proxyName });
+          }
+          // 以下店家/管理者操作
+          if (!role.isManager && !role.isShop) throw new ApiError(403, "只有核准店家或管理者可以操作");
+          if (action === "status") {
+            const st = s(body.status);
+            if (!["pending", "making", "ready", "cancelled"].includes(st)) throw new ApiError(400, "狀態不正確");
+            if (entry.shopStatus === "picked") throw new ApiError(409, "已領取不能改狀態");
+            await env.DB.prepare("UPDATE poll_entries SET shop_status=?,shop_updated_at=?,shop_updated_by=? WHERE id=?")
+              .bind(st, nowIso(), user.userId, entryId).run();
+            return json({ ok: true, shopStatus: st });
+          }
+          if (action === "pickup") {
+            if (entry.shopStatus === "picked") throw new ApiError(409, "這鍋已領取");
+            if (entry.shopStatus === "cancelled") throw new ApiError(409, "這鍋已退單");
+            const managerProxy = role.isManager && body.managerProxy === true; // 未綁LINE匯入筆管理者現場核對代按
+            if (!managerProxy) {
+              if (!entry.arrivedAt) throw new ApiError(409, "客人還沒按「我到了」，請先請客人到店按我到了");
+              if (s(body.code).trim() !== entry.pickupCode) throw new ApiError(403, "核對碼不正確");
+            }
+            const pickedBy = s(body.pickedBy).trim().slice(0, 50) || entry.proxyName || entry.displayName;
+            await env.DB.prepare(`UPDATE poll_entries SET shop_status='picked',picked_at=?,picked_by=?,
+              arrived_at=CASE WHEN arrived_at='' THEN ? ELSE arrived_at END WHERE id=?`)
+              .bind(nowIso(), pickedBy, nowIso(), entryId).run();
+            return json({ ok: true, pickedBy, pickedAt: formatTaipei(nowIso()) });
+          }
+          throw new ApiError(404, "未知操作");
+        }
+        throw new ApiError(404, "未知店家操作");
       }
       if (method === "GET" && id && seg.length === 3 && id !== "next-id") {
         const row = await getActivityRow(env, id);
