@@ -7663,11 +7663,15 @@ export default {
               : s(body.text).split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
             const lines = entryLines.slice(0, 500);
             if (!lines.length) throw new ApiError(400, "沒有可匯入的名單");
+            // 匯入模式：append 累積（預設，去重累加）／replace 取代（清舊名單後匯入，
+            // DELETE 與 INSERT 同一 D1 batch 原子完成，失敗不留空名單；已綁 userId
+            // 隨舊名單清除，匯入時自動再配對）。
+            const replaceMode = s(body.mode) === "replace";
             // 批次匯入（v185）：舊版逐筆 INSERT＋逐筆比對，每筆約 9 次 D1 往返，
             // 163 筆逾 1400 次循序查詢超過前端 15 秒逾時。改為：既有名單與候選
             // 一次載入記憶體比對，新筆連同配對結果以 D1 batch 一次寫入。
             // 重複匯入冪等：已存在（稱呼+LINE名稱相同）直接略過。
-            const summary = { added: 0, skipped: 0, matched: 0, pending: 0, ambiguous: 0 };
+            const summary = { added: 0, skipped: 0, matched: 0, pending: 0, ambiguous: 0, cleared: 0 };
             const parsed = [];
             const seenPair = new Set();
             for (const line of lines) {
@@ -7680,9 +7684,13 @@ export default {
               seenPair.add(key);
               parsed.push({ rosterName, lineName });
             }
-            const { results: existing } = await env.DB.prepare(
+            if (!parsed.length) throw new ApiError(400, "沒有可匯入的名單");
+            const { results: existingAll } = await env.DB.prepare(
               "SELECT id,roster_name,line_name,status,user_id,sort_order FROM activity_bus_members WHERE activity_id=?"
             ).bind(activityId).all();
+            // 取代模式：比對視同無既有名單（舊綁定不保留），舊筆數記 cleared
+            const existing = replaceMode ? [] : existingAll;
+            if (replaceMode) summary.cleared = existingAll.length;
             const existingPair = new Set(existing.map((r) => s(r.roster_name) + "\u0000" + s(r.line_name)));
             const fresh = parsed.filter((p) => {
               if (existingPair.has(p.rosterName + "\u0000" + p.lineName)) { summary.skipped++; return false; }
@@ -7747,8 +7755,15 @@ export default {
                 status === "matched" ? candidates[0] : null,
                 status === "matched" ? now : null, ++sortOrder, now));
             }
-            for (let i = 0; i < insertStmts.length; i += 50)
-              await env.DB.batch(insertStmts.slice(i, i + 50));
+            if (replaceMode) {
+              // DELETE＋全部 INSERT 同一 batch：D1 batch 為交易，任一失敗全數回復
+              await env.DB.batch([
+                env.DB.prepare("DELETE FROM activity_bus_members WHERE activity_id=?").bind(activityId),
+                ...insertStmts]);
+            } else {
+              for (let i = 0; i < insertStmts.length; i += 50)
+                await env.DB.batch(insertStmts.slice(i, i + 50));
+            }
             // 同 line_name 多筆時，先前已配對者也要降為待確認（兩位 Jeff 情境）：
             // 本次新筆因 sameLine>1 不會配對，只需處理既有已配對列，批次更新。
             const demoteStmts = [];
