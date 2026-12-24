@@ -6000,6 +6000,7 @@ export default {
       // 依 line_name 對活動綁 LINE 名單（activity_bus_members）配對：
       // 配到已綁 userId 用該 userId、配到名單未綁用 import:稱呼、配不到用 import:line_name 並回報未配對。
       // confidence=low 不寫入（不要猜），回報 skippedLow。mode=replace 只清先前匯入（note_names 標記），不動本人填的。
+      // 份數：同人同鍋合併 quantity、不同鍋拆佔位筆（稱呼+1…）、多次留言全計（退單店家處理）、for_name 為幫報持有人。
       if (pollId && method === "POST" && seg[3] === "import-entries") {
         const poll = await getPollRow(env, pollId);
         if (!poll) throw new ApiError(404, "找不到這個調查");
@@ -6037,16 +6038,13 @@ export default {
         };
         const soupKeys = ["soup", "湯底", "湯頭", "鍋底"], meatKeys = ["meat", "肉品", "肉類", "主餐"];
         const stmts = [], unmatched = [], skippedLow = [], badChoice = [], addedOptions = [];
-        let matched = 0, imported = 0, withCommentedAt = 0;
-        const seenUser = new Set();
-        // 同人多筆取最後一筆
-        const dedup = new Map();
+        let matched = 0, imported = 0, portions = 0, withCommentedAt = 0;
+        // 份數規則（Chuan 定案）：每則留言一筆、同人多次留言全部計入不取最後（退單店家處理）；
+        // 同人同鍋物合併 quantity 計份，不同鍋物拆佔位筆（稱呼+1、+2…）；幫報用 for_name 當持有人。
+        const holders = new Map(); // baseUserId -> {displayName, matched, rows: Map(sig -> {choices, qty, commentedAts})}
         for (const e of entries) {
-          const ln = s(e && (e.line_name || e.lineName || e.name)).trim();
-          if (ln) dedup.set(normName(ln), e);
-        }
-        for (const e of dedup.values()) {
-          const lineName = s(e.line_name || e.lineName || e.name).trim().slice(0, 60);
+          const lineName = s(e && (e.line_name || e.lineName || e.name)).trim().slice(0, 60);
+          if (!lineName) continue;
           if (s(e.confidence).toLowerCase() === "low") { skippedLow.push(lineName); continue; }
           const srcChoices = (e.choices && typeof e.choices === "object") ? e.choices : {};
           const choices = {};
@@ -6064,31 +6062,52 @@ export default {
             if (picked) choices[g.name] = picked;
           }
           if (!Object.keys(choices).length) { badChoice.push(lineName); continue; }
-          const hits = byLine.get(normName(lineName)) || byRoster.get(normName(lineName)) || [];
-          let userId, displayName;
+          const forName = s(e.for_name || e.forName || e["幫報對象"]).trim().slice(0, 60);
+          const holderName = forName || lineName;
+          const hits = byLine.get(normName(holderName)) || byRoster.get(normName(holderName)) || [];
+          let userId, displayName, isMatched = false;
           if (hits.length === 1) {
-            matched++;
-            displayName = s(hits[0].roster_name) || lineName;
+            isMatched = true;
+            displayName = s(hits[0].roster_name) || holderName;
             userId = (hits[0].status === "matched" && hits[0].user_id)
               ? hits[0].user_id : "import:" + normName(displayName);
           } else {
-            unmatched.push(lineName);
-            displayName = lineName;
-            userId = "import:" + normName(lineName);
+            if (!unmatched.includes(holderName)) unmatched.push(holderName);
+            displayName = holderName;
+            userId = "import:" + normName(holderName);
           }
-          if (seenUser.has(userId)) continue;
-          seenUser.add(userId);
-          imported++;
-          // 同人舊列先刪再插（累積重匯更新選擇、不重複；本人已填的也會被記事本回報取代）
-          stmts.push(env.DB.prepare(
-            "DELETE FROM poll_entries WHERE poll_id=? AND user_id=? AND status='active'"
-          ).bind(pollId, userId));
+          const qtyRaw = Number(e.quantity ?? e.qty ?? e["份數"]);
+          const qty = Number.isInteger(qtyRaw) ? Math.min(20, Math.max(1, qtyRaw)) : 1;
+          if (!holders.has(userId)) holders.set(userId, { displayName, isMatched, rows: new Map() });
+          const holder = holders.get(userId);
+          const sig = JSON.stringify(choices);
+          if (!holder.rows.has(sig)) holder.rows.set(sig, { choices, qty: 0, commentedAts: [] });
+          const row = holder.rows.get(sig);
+          row.qty += qty;
           const commentedAt = s(e.commented_at || e.commentedAt).trim().slice(0, 30);
-          if (commentedAt) withCommentedAt++;
+          if (commentedAt && !row.commentedAts.includes(commentedAt)) row.commentedAts.push(commentedAt);
+        }
+        for (const [baseUserId, holder] of holders) {
+          // 同持有人舊匯入列（本體＋佔位）先刪再插：重匯不重複、其他人不受影響；本人已填的本體列也由記事本回報取代
           stmts.push(env.DB.prepare(
-            `INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,choices_json,commented_at,status,created_at,updated_at)
-             VALUES (?,?,?,1,'記事本匯入',?,?,'active',?,?)`
-          ).bind(pollId, userId, displayName, JSON.stringify(choices), commentedAt, nowIso(), nowIso()));
+            "DELETE FROM poll_entries WHERE poll_id=? AND status='active' AND (user_id=? OR (note_names='記事本匯入' AND user_id LIKE ?))"
+          ).bind(pollId, baseUserId, "import:" + normName(holder.displayName) + "+%"));
+          let idx = 0;
+          for (const row of holder.rows.values()) {
+            const isBase = idx === 0;
+            const displayName = isBase ? holder.displayName : holder.displayName + "+" + idx;
+            const userId = isBase ? baseUserId : "import:" + normName(holder.displayName) + "+" + idx;
+            idx++;
+            imported++;
+            portions += row.qty;
+            if (holder.isMatched) matched++;
+            const commentedAt = row.commentedAts.join("、").slice(0, 60);
+            if (commentedAt) withCommentedAt++;
+            stmts.push(env.DB.prepare(
+              `INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,choices_json,commented_at,status,created_at,updated_at)
+               VALUES (?,?,?,?, '記事本匯入',?,?,'active',?,?)`
+            ).bind(pollId, userId, displayName, row.qty, JSON.stringify(row.choices), commentedAt, nowIso(), nowIso()));
+          }
         }
         let cleared = 0;
         try {
@@ -6109,7 +6128,7 @@ export default {
           if (pollOptionsSchemaMissing(err)) throw new ApiError(503, POLL_OPTIONS_503);
           throw err;
         }
-        return json({ ok: true, mode, imported, matched, cleared,
+        return json({ ok: true, mode, imported, portions, matched, cleared,
           unmatched, skippedLow, badChoice, addedOptions, withCommentedAt });
       }
 
