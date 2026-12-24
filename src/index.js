@@ -3553,22 +3553,25 @@ async function knownDisplayNames(env, userIds) {
   const out = {};
   const ids = [...new Set((userIds || []).filter(Boolean))];
   if (!ids.length) return out;
-  const ph = ids.map(() => "?").join(",");
-  const queries = [
-    `SELECT user_id,display_name FROM registrations WHERE user_id IN (${ph}) AND display_name<>''`,
-    `SELECT user_id,display_name FROM waitlist WHERE user_id IN (${ph}) AND display_name<>''`,
-    `SELECT user_id,display_name FROM poll_entries WHERE user_id IN (${ph}) AND display_name<>''`,
-    `SELECT user_id,display_name FROM share_token_clicks WHERE user_id IN (${ph}) AND display_name<>''`,
-    `SELECT user_id,display_name FROM activity_members WHERE user_id IN (${ph}) AND display_name<>''`,
-    `SELECT user_id,display_name FROM visits WHERE user_id IN (${ph}) AND display_name<>''`,
-    `SELECT user_id,line_name AS display_name FROM activity_bus_members WHERE user_id IN (${ph}) AND line_name<>''`,
+  // v187：分段（D1 綁定參數上限）＋7 來源平行查，不再循序等
+  const tables = [
+    ["registrations", "display_name"], ["waitlist", "display_name"],
+    ["poll_entries", "display_name"], ["share_token_clicks", "display_name"],
+    ["activity_members", "display_name"], ["visits", "display_name"],
+    ["activity_bus_members", "line_name"],
   ];
-  for (const q of queries) {
-    try {
-      const { results } = await env.DB.prepare(q).bind(...ids).all();
-      for (const r of results) if (!out[r.user_id] && s(r.display_name)) out[r.user_id] = s(r.display_name);
-    } catch { /* 表未建就略過 */ }
+  const jobs = [];
+  for (let i = 0; i < ids.length; i += 90) {
+    const chunk = ids.slice(i, i + 90);
+    const ph = chunk.map(() => "?").join(",");
+    for (const [tbl, col] of tables) jobs.push(
+      env.DB.prepare(
+        `SELECT user_id,${col} AS display_name FROM ${tbl} WHERE user_id IN (${ph}) AND ${col}<>''`
+      ).bind(...chunk).all().then(({ results }) => results).catch(() => []));
   }
+  for (const results of await Promise.all(jobs))
+    for (const r of results)
+      if (!out[r.user_id] && s(r.display_name)) out[r.user_id] = s(r.display_name);
   return out;
 }
 // 補查還沒有顯示名稱的已見成員：先本地已知名稱，再逐人打 LINE API（含 profile fallback）。
@@ -3809,6 +3812,72 @@ async function matchBusOnSpeak(env, groupId, userId) {
          AND ? LIKE substr(bm.line_name,1,length(bm.line_name)-1) || '%'))`
   ).bind(groupId, name, name).all();
   for (const e of entries) await matchBusEntry(env, e);
+}
+
+// v187 開頁 rematch 批次版：舊版逐筆 matchBusEntry（每筆約 5 次循序查詢），
+// 匯入 173 筆多數 pending 時開群組記錄逾 800 次往返、超過前端 15 秒逾時。
+// 改為候選一次載入記憶體比對（規則同 matchBusEntry：同 line_name 多筆或
+// 候選多人 ambiguous、已配對 userId 不重複配、截斷名稱前綴比對），
+// 只把有變化的列以 D1 batch 寫回；匯入/發言配對維持原路徑。
+async function rematchBusRowsBatch(env, busRows) {
+  const pending = (busRows || []).filter((r) => r.status !== "matched");
+  if (!pending.length) return busRows;
+  const actIds = [...new Set(busRows.map((r) => r.activity_id))];
+  const ph = actIds.map(() => "?").join(",");
+  const safeAll = (sql, binds) => env.DB.prepare(sql).bind(...binds).all()
+    .then(({ results }) => results).catch(() => []);
+  const [bindings, members, regs] = await Promise.all([
+    safeAll(`SELECT activity_id,group_id FROM activity_group_bindings WHERE activity_id IN (${ph})`, actIds),
+    safeAll(`SELECT activity_id,user_id,display_name FROM activity_members WHERE activity_id IN (${ph})`, actIds),
+    safeAll(`SELECT activity_id,user_id,display_name FROM registrations WHERE activity_id IN (${ph})`, actIds),
+  ]);
+  const groupByAct = {};
+  for (const b of bindings) groupByAct[b.activity_id] = b.group_id;
+  const groupIds = [...new Set(Object.values(groupByAct))];
+  const seen = groupIds.length ? await safeAll(
+    `SELECT group_id,user_id,display_name FROM group_members_seen
+     WHERE group_id IN (${groupIds.map(() => "?").join(",")}) AND left_at IS NULL`, groupIds) : [];
+  // 候選：activity -> [{name,userId}]（群組已見歸綁定該群的活動）
+  const candByAct = {};
+  const addCand = (act, name, userId) => {
+    if (!act || !userId || !s(name).trim()) return;
+    (candByAct[act] ||= []).push({ name: s(name), userId });
+  };
+  for (const m of seen)
+    for (const act of actIds) if (groupByAct[act] === m.group_id) addCand(act, m.display_name, m.user_id);
+  for (const m of members) addCand(m.activity_id, m.display_name, m.user_id);
+  for (const m of regs) addCand(m.activity_id, m.display_name, m.user_id);
+  const sameLineCount = {}, takenByAct = {};
+  for (const r of busRows) {
+    const ln = s(r.line_name).trim() || s(r.roster_name).trim();
+    const k = r.activity_id + "|" + ln;
+    sameLineCount[k] = (sameLineCount[k] || 0) + 1;
+    if (r.status === "matched" && r.user_id) (takenByAct[r.activity_id] ||= new Set()).add(r.user_id);
+  }
+  const updates = [];
+  for (const r of pending) {
+    const lineName = s(r.line_name).trim() || s(r.roster_name).trim();
+    const truncated = /[…]$|\.\.\.$/.test(lineName);
+    const prefix = truncated ? lineName.replace(/[…]$|\.\.\.$/, "") : "";
+    const taken = takenByAct[r.activity_id] || new Set();
+    const candIds = [...new Set((candByAct[r.activity_id] || [])
+      .filter((c) => truncated ? c.name.startsWith(prefix) : c.name === lineName)
+      .map((c) => c.userId))].filter((id) => !taken.has(id));
+    const same = sameLineCount[r.activity_id + "|" + lineName] || 0;
+    const status = (candIds.length === 1 && same <= 1) ? "matched"
+      : (candIds.length > 1 || (candIds.length === 1 && same > 1)) ? "ambiguous" : "pending";
+    const userId = status === "matched" ? candIds[0] : null;
+    if (status !== r.status || (userId || null) !== (r.user_id || null)) {
+      updates.push(env.DB.prepare(
+        "UPDATE activity_bus_members SET user_id=?,status=?,matched_at=? WHERE id=?")
+        .bind(userId, status, status === "matched" ? nowIso() : null, r.id));
+      r.status = status; r.user_id = userId;
+      if (status === "matched") (takenByAct[r.activity_id] ||= new Set()).add(userId);
+    }
+  }
+  for (let i = 0; i < updates.length; i += 50)
+    await env.DB.batch(updates.slice(i, i + 50)).catch(() => {});
+  return busRows;
 }
 
 // 群組名稱/頭像/人數：GET summary + members/count（room 用 /room/ 路徑）。
@@ -7171,13 +7240,17 @@ export default {
           const missingNames = seen.filter((m) => !s(m.display_name));
           if (missingNames.length) {
             const known = await knownDisplayNames(env, missingNames.map((m) => m.user_id));
+            const nameStmts = [];
             for (const m of missingNames) {
               if (known[m.user_id]) {
                 m.display_name = known[m.user_id];
-                await recordGroupSeen(env, m.group_id, m.user_id,
-                  { displayName: known[m.user_id], source: s(m.source) || "check" }).catch(() => {});
+                nameStmts.push(env.DB.prepare(
+                  "UPDATE group_members_seen SET display_name=? WHERE group_id=? AND user_id=?")
+                  .bind(known[m.user_id], m.group_id, m.user_id));
               }
             }
+            for (let i = 0; i < nameStmts.length; i += 50)
+              await env.DB.batch(nameStmts.slice(i, i + 50)).catch(() => {});
             if (url.searchParams.get("refresh") === "1") {
               nameBackfill = await backfillGroupMemberNames(env, 50).catch((e) =>
                 ({ checked: 0, updated: 0, fromLocal: 0,
@@ -7199,9 +7272,10 @@ export default {
             firstSeenAt: formatTaipei(m.first_seen_at), lastSeenAt: formatTaipei(m.last_seen_at),
             leftAt: formatTaipei(m.left_at),
           });
-          // 群組名稱/人數即時查 LINE API 並快取；?refresh=1 強制重查
-          await refreshGroupChatSummaries(env, chats,
-            { force: url.searchParams.get("refresh") === "1" }).catch(() => {});
+          // 群組名稱/人數：v187 讀取只用快取，按重新整理（refresh=1）才打 LINE API，
+          // 避免開頁等外部 API（每群 summary+count，逾時 5 秒）拖慢讀取
+          if (url.searchParams.get("refresh") === "1")
+            await refreshGroupChatSummaries(env, chats, { force: true }).catch(() => {});
           // 人數設定 v2：bot 數（群組）/不搭車名單+未列名+手動覆寫（活動）/換算
           let countSchemaReady = true, noBusRows = [];
           const botCounts = await botCountMap(env).catch(() => ({}));
@@ -7218,13 +7292,10 @@ export default {
           } catch (e) {
             if (busSchemaMissing(e)) busSchemaReady = false; else throw e;
           }
-          // 種子/匯入後已取得 ID 者開頁自動配對（不必等發言）
+          // 種子/匯入後已取得 ID 者開頁自動配對（不必等發言）：
+          // v187 批次記憶體比對，不再逐筆查詢（173 筆 pending 曾逾時）
           if (busSchemaReady && busRows.some((r) => r.status !== "matched")) {
-            for (const r of busRows.filter((x) => x.status !== "matched").slice(0, 500)) {
-              await matchBusEntry(env, r).catch(() => {});
-            }
-            busRows = (await env.DB.prepare(
-              `SELECT * FROM activity_bus_members${actIn} ORDER BY activity_id, sort_order, id`).bind(...gBind).all()).results;
+            await rematchBusRowsBatch(env, busRows).catch(() => {});
           }
           const seatMap = await seatDataMap(env).catch(() => ({}));
           if (!Object.keys(seatMap).length) countSchemaReady = false;

@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261224-186";
+const ASSETS_VERSION = "20261224-187";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -974,16 +974,16 @@ async function fetchGroupBinding(activityId) {
 }
 async function fetchGroupLog(refresh) {
   // refresh=true 時後端強制重查群組名稱/人數（略過 10 分鐘快取）
-  return cfApi(`/api/admin/group-log${refresh ? "?refresh=1" : ""}`, { auth: true });
+  return cfApi(`/api/admin/group-log${refresh ? "?refresh=1" : ""}`, { auth: true, timeoutMs: 60000 });
 }
 // 瘦身版：清單頁先只載概要，展開群組才載該群組明細
 async function fetchGroupLogSummary(refresh) {
-  return cfApi(`/api/admin/group-log?summary=1${refresh ? "&refresh=1" : ""}`, { auth: true });
+  return cfApi(`/api/admin/group-log?summary=1${refresh ? "&refresh=1" : ""}`, { auth: true, timeoutMs: 60000 });
 }
 async function fetchGroupLogDetail(groupId, activityId) {
   const q = groupId ? `groupId=${encodeURIComponent(groupId)}`
     : `activityId=${encodeURIComponent(activityId || "")}`;
-  return cfApi(`/api/admin/group-log?${q}`, { auth: true });
+  return cfApi(`/api/admin/group-log?${q}`, { auth: true, timeoutMs: 60000 });
 }
 async function fetchAiLog(feature, status) {
   const q = new URLSearchParams();
@@ -993,7 +993,7 @@ async function fetchAiLog(feature, status) {
   return cfApi(`/api/admin/ai-log${qs ? "?" + qs : ""}`, { auth: true });
 }
 async function refreshGroupLogNames() {
-  return cfApi("/api/admin/group-log/refresh-names", { method: "POST", auth: true, body: {} });
+  return cfApi("/api/admin/group-log/refresh-names", { method: "POST", auth: true, timeoutMs: 120000, body: {} });
 }
 // Telegram 通知設定（彩虹出任務）：查設定狀態/最近聊天 chat_id、送測試通知
 async function fetchTelegramStatus() {
