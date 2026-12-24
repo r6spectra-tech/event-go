@@ -1344,9 +1344,26 @@ function originalSegmentContents(seg, isFirst, cap) {
   } else if (/^☆\s*行程[：:]?/.test(text) && text.length > 12) {
     const route = text.replace(/^☆\s*行程[：:]?\s*/, "");
     out.push(txt("☆行程：", { size: "sm", margin: "md" }));
-    out.push({ type: "box", layout: "vertical", margin: "sm", backgroundColor: "#F7F5EE",
-      cornerRadius: "10px", paddingAll: "12px",
-      contents: [txt(route, { size: "sm" })] });
+    // v184 行程段內依天拆區塊：第一天/第二天…各一米底框＋天標題；
+    // 只拆 ☆行程：段（費用段「第一天不住宿減700」不在此段，不誤拆）
+    const dayRe = /第[一二三四五六七八九十百\d]+天/g;
+    const marks = [...route.matchAll(dayRe)];
+    const dayBox = (title, body) => ({ type: "box", layout: "vertical", margin: "sm",
+      backgroundColor: "#F7F5EE", cornerRadius: "10px", paddingAll: "12px",
+      contents: [...(title ? [txt(title, { size: "sm", weight: "bold", color: "#1D4E79" })] : []),
+        ...(body ? [txt(body, { size: "sm", margin: title ? "xs" : "none" })] : [])] });
+    if (marks.length >= 2) {
+      const pre = route.slice(0, marks[0].index).trim().replace(/[→\s]+$/, "");
+      if (pre) out.push(dayBox("", pre));
+      marks.forEach((m, i) => {
+        const end = i + 1 < marks.length ? marks[i + 1].index : route.length;
+        const body = route.slice(m.index + m[0].length, end).trim()
+          .replace(/^[：:、\s]+/, "").replace(/[→\s]+$/, "");
+        out.push(dayBox(m[0], body));
+      });
+    } else {
+      out.push(dayBox("", route));
+    }
   } else if (chips.length && text.length <= 40) {
     out.push({ type: "box", layout: "horizontal", margin: "md", alignItems: "center",
       contents: [txt(text || "☆連結", { size: "sm", flex: 1 }),

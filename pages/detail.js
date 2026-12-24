@@ -141,7 +141,6 @@ window.PAGES["detail"] = {
         <p class="detail-meta">${a.area}｜${a.date}${a.price ? `｜NT$ ${a.price}` : ""}</p>
 
         ${a.notes ? `<span class="section-label">備註</span><div class="notes-box">${a.notes.split("\n").map(l=>`<p>${l}</p>`).join("")}</div>` : ""}
-        ${a.originalText ? `<span class="section-label">主辦人原文</span><div class="notes-box">${escHtml(a.originalText).split("\n").map(l=>`<p>${l.replace(/(https?:\/\/[^\s]+)/g,'<a href="$1" target="_blank" rel="noopener">$1</a>')}</p>`).join("")}</div>` : ""}
 
         <span class="section-label">活動行程</span>
         ${itineraryBlock(a)}
