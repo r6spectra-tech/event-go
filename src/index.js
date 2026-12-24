@@ -3349,6 +3349,9 @@ function normalizePollGroups(raw) {
     return { name, options };
   });
 }
+async function ensurePollCommentedAt(env) {
+  try { await env.DB.prepare("ALTER TABLE poll_entries ADD COLUMN commented_at TEXT DEFAULT ''").run(); } catch {}
+}
 function parsePollGroups(raw) {
   if (!raw) return null;
   try { return normalizePollGroups(JSON.parse(raw)); } catch { return null; }
@@ -5868,6 +5871,7 @@ export default {
         const poll = await getPollRow(env, pollId);
         if (!poll) throw new ApiError(404, "找不到這個調查");
         const act = await getActivityRow(env, poll.activity_id);
+        await ensurePollCommentedAt(env);
         const [{ results: entries }, { results: events }] = await Promise.all([
           env.DB.prepare("SELECT * FROM poll_entries WHERE poll_id=? ORDER BY created_at, id").bind(pollId).all(),
           env.DB.prepare("SELECT * FROM poll_events WHERE poll_id=? ORDER BY created_at, id").bind(pollId).all(),
@@ -5888,7 +5892,7 @@ export default {
           return {
             id: Number(e.id), seq: active ? ++seq : null,
             displayName: s(e.display_name), qty: Number(e.qty) || 1,
-            noteNames: s(e.note_names), status: e.status,
+            noteNames: s(e.note_names), commentedAt: s(e.commented_at), status: e.status,
             choices: (() => { try { return e.choices_json ? JSON.parse(e.choices_json) : null; } catch { return null; } })(),
             isMine: e.user_id === user.userId,
             groupCheck: e.group_check || (Number(e.in_group) === 1 ? "member" : null),
@@ -6004,6 +6008,7 @@ export default {
         }
         const groups = parsePollGroups(poll.options_json);
         if (!groups) throw new ApiError(400, "這個調查沒有選項分類，無法匯入回報");
+        await ensurePollCommentedAt(env);
         const entries = Array.isArray(body.entries) ? body.entries : [];
         if (!entries.length) throw new ApiError(400, "沒有可匯入的資料");
         if (entries.length > 500) throw new ApiError(400, "一次最多匯入 500 筆");
@@ -6032,7 +6037,7 @@ export default {
         };
         const soupKeys = ["soup", "湯底", "湯頭", "鍋底"], meatKeys = ["meat", "肉品", "肉類", "主餐"];
         const stmts = [], unmatched = [], skippedLow = [], badChoice = [], addedOptions = [];
-        let matched = 0, imported = 0;
+        let matched = 0, imported = 0, withCommentedAt = 0;
         const seenUser = new Set();
         // 同人多筆取最後一筆
         const dedup = new Map();
@@ -6078,10 +6083,12 @@ export default {
           stmts.push(env.DB.prepare(
             "DELETE FROM poll_entries WHERE poll_id=? AND user_id=? AND status='active'"
           ).bind(pollId, userId));
+          const commentedAt = s(e.commented_at || e.commentedAt).trim().slice(0, 30);
+          if (commentedAt) withCommentedAt++;
           stmts.push(env.DB.prepare(
-            `INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,choices_json,status,created_at,updated_at)
-             VALUES (?,?,?,1,'記事本匯入',?,'active',?,?)`
-          ).bind(pollId, userId, displayName, JSON.stringify(choices), nowIso(), nowIso()));
+            `INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,choices_json,commented_at,status,created_at,updated_at)
+             VALUES (?,?,?,1,'記事本匯入',?,?,'active',?,?)`
+          ).bind(pollId, userId, displayName, JSON.stringify(choices), commentedAt, nowIso(), nowIso()));
         }
         let cleared = 0;
         try {
@@ -6103,7 +6110,7 @@ export default {
           throw err;
         }
         return json({ ok: true, mode, imported, matched, cleared,
-          unmatched, skippedLow, badChoice, addedOptions });
+          unmatched, skippedLow, badChoice, addedOptions, withCommentedAt });
       }
 
       // ===== 群組綁定 / 車長申請（管理者或車長；申請限非管理成員）=====
