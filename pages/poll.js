@@ -89,6 +89,7 @@ window.PAGES["poll"] = {
     let leaderApps = null;    // 管理者看的待審車長申請
     let bindHandled = false;
     let applyDismissed = false;
+    let shopStatus = null;    // 店家身分（火鍋調查頁店家選單）：null=讀取中
 
     function shortDate(formatted) {
       // formatTaipei: yyyy/M/d HH:mm:ss → M/d
@@ -191,6 +192,29 @@ window.PAGES["poll"] = {
       return "";
     }
 
+    function shopMenuHtml(activity) {
+      if (!activity || !(data.poll.optionGroups && data.poll.optionGroups.length)) return "";
+      const base = `index.html?page=shop&activityId=${encodeURIComponent(activity.id)}`;
+      let inner;
+      if (!shopStatus) {
+        inner = `<span class="poll-note">🏪 店家身分讀取中…</span>`;
+      } else if (shopStatus.isManager) {
+        inner = `<a class="btn btn-teal" href="${base}&view=backend" style="flex:1;">🏪 進入店家後台</a>
+          <a class="btn btn-ghost" href="${base}&view=manage">✅ 店家申請確認</a>`;
+      } else if (shopStatus.isShop) {
+        const app = shopStatus.application || {};
+        inner = `<a class="btn btn-teal" href="${base}&view=backend" style="flex:1;">🏪 進入店家後台（${escHtml(app.shopName || "店家")}・${escHtml(app.role || "員工")}）</a>`;
+      } else if (shopStatus.application && shopStatus.application.status === "pending") {
+        inner = `<span class="btn btn-ghost" style="flex:1;text-align:center;opacity:.75;">⏳ 店家申請審核中（${escHtml(shopStatus.application.shopName || "")}・${escHtml(shopStatus.application.role || "")}），待管理者確認</span>`;
+      } else {
+        inner = `<a class="btn btn-ghost" href="${base}&view=apply" style="flex:1;">🏪 申請店家員工身分</a>`;
+      }
+      return `<div class="poll-group-area" style="margin-top:12px;">
+        <p style="font-weight:800;margin:0 0 8px;">🏪 店家</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">${inner}</div>
+      </div>`;
+    }
+
     function render() {
       const { poll, activity, entries, events } = data;
       document.title = poll.title;
@@ -217,6 +241,7 @@ window.PAGES["poll"] = {
           ${canManage ? `<button type="button" class="btn btn-ghost" id="pollEditBtn">✏️ 修改調查</button>
           <button type="button" class="btn btn-ghost poll-danger" id="pollDeleteBtn">刪除調查</button>` : ""}
         </div>
+        ${shopMenuHtml(activity)}
         ${groupAreaHtml()}
         ${canManage ? `<div id="pollEditForm" style="display:none;text-align:left;margin-top:14px;">
           <label style="display:block;font-size:.85rem;font-weight:700;margin:0 0 6px;">調查標題</label>
@@ -615,6 +640,13 @@ window.PAGES["poll"] = {
         recordPageOpen(activityIdOf(), "poll_open", data && data.poll ? data.poll.title : "");
         // 群組綁定狀態/車長申請提示；bind=1（管理按鈕）時引導選群組綁定
         refreshGroupBinding(true).catch(() => {});
+        // 店家選單身分（火鍋/選項調查才顯示，背景讀不擋名單）
+        const shopActId = activityIdOf();
+        if (shopActId && data.poll.optionGroups && data.poll.optionGroups.length) {
+          cfApi(`/api/activities/${encodeURIComponent(shopActId)}/shop-status`, { auth: true })
+            .then((r) => { shopStatus = r; render(); })
+            .catch(() => { shopStatus = { isManager: false, isShop: false, application: null }; render(); });
+        }
       } catch (e) {
         document.getElementById("pollContent").innerHTML =
           `<div class="empty">調查讀取失敗：${escHtml(e.message || e)}</div>`;

@@ -5646,6 +5646,13 @@ export default {
           if (!Number(r.meta.changes)) throw new ApiError(404, "找不到這筆申請");
           return json({ ok: true, status: decision });
         }
+        if (seg[3] === "shop-status" && method === "GET") {
+          // 輕量身分查詢：火鍋調查頁店家選單用，不載佇列/統計
+          return json({ ok: true, isManager: role.isManager, isShop: role.isShop,
+            application: role.application ? { shopName: s(role.application.shop_name),
+              name: s(role.application.name), role: s(role.application.role),
+              status: s(role.application.status) } : null });
+        }
         if (seg[3] === "shop-home" && method === "GET") {
           const poll = await shopPollRow(env, id);
           const entries = poll ? await shopEntries(env, poll) : [];
