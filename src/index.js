@@ -7592,36 +7592,116 @@ export default {
               : s(body.text).split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
             const lines = entryLines.slice(0, 500);
             if (!lines.length) throw new ApiError(400, "沒有可匯入的名單");
+            // 批次匯入（v185）：舊版逐筆 INSERT＋逐筆比對，每筆約 9 次 D1 往返，
+            // 163 筆逾 1400 次循序查詢超過前端 15 秒逾時。改為：既有名單與候選
+            // 一次載入記憶體比對，新筆連同配對結果以 D1 batch 一次寫入。
+            // 重複匯入冪等：已存在（稱呼+LINE名稱相同）直接略過。
             const summary = { added: 0, skipped: 0, matched: 0, pending: 0, ambiguous: 0 };
+            const parsed = [];
+            const seenPair = new Set();
             for (const line of lines) {
               const parts = line.split(/[|\t]/).map((x) => x.trim()).filter(Boolean);
               const rosterName = (parts[0] || "").slice(0, 100);
               const lineName = (parts[1] || parts[0] || "").slice(0, 100);
               if (!rosterName) { summary.skipped++; continue; }
-              const r = await insertBusMember(activityId, rosterName, lineName);
-              if (r.skipped) summary.skipped++;
-              else { summary.added++; summary[r.status] = (summary[r.status] || 0) + 1; }
+              const key = rosterName + "\u0000" + lineName;
+              if (seenPair.has(key)) { summary.skipped++; continue; }
+              seenPair.add(key);
+              parsed.push({ rosterName, lineName });
             }
-            // 同 line_name 多筆時，先前已配對者也要降為待確認（兩位 Jeff 情境）
-            const { results: dupLines } = await env.DB.prepare(
-              `SELECT line_name FROM activity_bus_members WHERE activity_id=?
-               GROUP BY line_name HAVING COUNT(*) > 1`).bind(activityId).all();
-            for (const d of dupLines) {
-              const { results: dupRows } = await env.DB.prepare(
-                "SELECT * FROM activity_bus_members WHERE activity_id=? AND line_name=?"
-              ).bind(activityId, d.line_name).all();
-              const matchedRows = dupRows.filter((r) => r.status === "matched");
-              const distinctUsers = [...new Set(matchedRows.map((r) => r.user_id))];
-              if (matchedRows.length >= 1 && distinctUsers.length < dupRows.length) {
-                for (const r of matchedRows) {
-                  await env.DB.prepare(
-                    "UPDATE activity_bus_members SET user_id=NULL,status='ambiguous',matched_at=NULL WHERE id=?"
-                  ).bind(r.id).run();
-                }
+            const { results: existing } = await env.DB.prepare(
+              "SELECT id,roster_name,line_name,status,user_id,sort_order FROM activity_bus_members WHERE activity_id=?"
+            ).bind(activityId).all();
+            const existingPair = new Set(existing.map((r) => s(r.roster_name) + "\u0000" + s(r.line_name)));
+            const fresh = parsed.filter((p) => {
+              if (existingPair.has(p.rosterName + "\u0000" + p.lineName)) { summary.skipped++; return false; }
+              return true;
+            });
+            // 候選一次載入：綁定群組已見成員＋活動成員＋網頁報名，名稱→userId 集合
+            const candByName = new Map();
+            const addCand = (name, userId) => {
+              const n = s(name).trim();
+              if (!n || !userId) return;
+              if (!candByName.has(n)) candByName.set(n, new Set());
+              candByName.get(n).add(userId);
+            };
+            const bound = await boundGroupRow(env, activityId).catch(() => null);
+            const candQueries = [];
+            if (bound) candQueries.push({
+              sql: "SELECT display_name,user_id FROM group_members_seen WHERE group_id=? AND left_at IS NULL",
+              binds: [bound.group_id] });
+            candQueries.push(
+              { sql: "SELECT display_name,user_id FROM activity_members WHERE activity_id=?", binds: [activityId] },
+              { sql: "SELECT display_name,user_id FROM registrations WHERE activity_id=?", binds: [activityId] });
+            for (const q of candQueries) {
+              try {
+                const { results } = await env.DB.prepare(q.sql).bind(...q.binds).all();
+                for (const r of results) addCand(r.display_name, r.user_id);
+              } catch { /* 表未建就略過該來源 */ }
+            }
+            const candidatesFor = (lineName) => {
+              // 名稱以 … 結尾（截圖比對截斷）時改前綴比對，與 noBusCandidates 一致
+              if (/[…]$|\.\.\.$/.test(lineName)) {
+                const prefix = lineName.replace(/[…]$|\.\.\.$/, "");
+                const ids = new Set();
+                for (const [name, set] of candByName)
+                  if (name.startsWith(prefix)) for (const id of set) ids.add(id);
+                return [...ids];
               }
+              return [...(candByName.get(lineName) || [])];
+            };
+            // 同 line_name 筆數（既有＋本次新筆）與已配對 userId，記憶體內逐筆判定
+            const lineCount = new Map();
+            for (const r of existing) lineCount.set(s(r.line_name), (lineCount.get(s(r.line_name)) || 0) + 1);
+            for (const p of fresh) lineCount.set(p.lineName, (lineCount.get(p.lineName) || 0) + 1);
+            const takenIds = new Set(existing
+              .filter((r) => r.status === "matched" && r.user_id).map((r) => r.user_id));
+            let sortOrder = existing.reduce((m, r) => Math.max(m, Number(r.sort_order) || 0), 0);
+            const now = nowIso();
+            const insertStmts = [];
+            for (const p of fresh) {
+              let candidates = candidatesFor(p.lineName).filter((id) => !takenIds.has(id));
+              const sameLine = lineCount.get(p.lineName) || 1;
+              const status = (candidates.length === 1 && sameLine <= 1) ? "matched"
+                : (candidates.length > 1 || (candidates.length === 1 && sameLine > 1)) ? "ambiguous"
+                : "pending";
+              if (status === "matched") takenIds.add(candidates[0]);
+              summary.added++; summary[status]++;
+              insertStmts.push(env.DB.prepare(
+                `INSERT INTO activity_bus_members
+                   (activity_id,roster_name,line_name,status,user_id,matched_at,sort_order,created_at)
+                 VALUES (?,?,?,?,?,?,?,?)
+                 ON CONFLICT(activity_id,roster_name,line_name) DO NOTHING`
+              ).bind(activityId, p.rosterName, p.lineName, status,
+                status === "matched" ? candidates[0] : null,
+                status === "matched" ? now : null, ++sortOrder, now));
             }
+            for (let i = 0; i < insertStmts.length; i += 50)
+              await env.DB.batch(insertStmts.slice(i, i + 50));
+            // 同 line_name 多筆時，先前已配對者也要降為待確認（兩位 Jeff 情境）：
+            // 本次新筆因 sameLine>1 不會配對，只需處理既有已配對列，批次更新。
+            const demoteStmts = [];
+            const byLine = new Map();
+            for (const r of existing) {
+              const ln = s(r.line_name);
+              if (!byLine.has(ln)) byLine.set(ln, []);
+              byLine.get(ln).push(r);
+            }
+            for (const [ln, rows] of byLine) {
+              const total = lineCount.get(ln) || rows.length;
+              if (total <= 1) continue;
+              const matchedRows = rows.filter((r) => r.status === "matched");
+              const distinctUsers = [...new Set(matchedRows.map((r) => r.user_id))];
+              if (matchedRows.length >= 1 && distinctUsers.length < total)
+                for (const r of matchedRows)
+                  demoteStmts.push(env.DB.prepare(
+                    "UPDATE activity_bus_members SET user_id=NULL,status='ambiguous',matched_at=NULL WHERE id=?"
+                  ).bind(r.id));
+            }
+            for (let i = 0; i < demoteStmts.length; i += 50)
+              await env.DB.batch(demoteStmts.slice(i, i + 50));
             ctx.waitUntil(purgeActivityCache(request, activityId));
-            return json({ ok: true, activityId, ...summary });
+            return json({ ok: true, activityId, total: lines.length, ...summary });
           }
           if (method === "POST" && path === "/api/admin/group-count/bus-members") {
             const activityId = s(body.activityId).trim();

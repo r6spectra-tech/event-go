@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261224-184";
+const ASSETS_VERSION = "20261224-185";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -1055,7 +1055,7 @@ async function confirmNoBusMember(id, userId) {
 // 乘車名單預建：稱呼（乘車表）＋LINE 名稱，匯入/移除/同名確認
 async function importBusMembers(activityId, text) {
   return cfApi("/api/admin/group-count/bus-members/import",
-    { method: "POST", auth: true, body: { activityId, text } });
+    { method: "POST", auth: true, timeoutMs: 60000, body: { activityId, text } });
 }
 async function removeBusMember(id) {
   return cfApi(`/api/admin/group-count/bus-members/${encodeURIComponent(id)}`,
@@ -1075,7 +1075,7 @@ async function ocrBusRoster(activityId, groupImages, rosterImages) {
 }
 async function importBusEntries(activityId, entries) {
   return cfApi("/api/admin/group-count/bus-members/import",
-    { method: "POST", auth: true, body: { activityId, entries } });
+    { method: "POST", auth: true, timeoutMs: 60000, body: { activityId, entries } });
 }
 // 車長申請：非管理成員點「管理」可申請；管理者審核待審清單
 async function fetchCheckinGate(activityId) {

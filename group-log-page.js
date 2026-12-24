@@ -86,6 +86,29 @@ function sectionHtml(key, title, right, inner) {
 let summaryData = null, detailData = null, detailGroupId = "";
 const targetActivityId = new URLSearchParams(location.search).get("activityId") || "";
 let targetHandled = false;
+// 未綁定卡帶入的原指令（如 /行程2）：綁定完成提示回群組再打一次（不推播）。
+// 只接受群組專用指令白名單，避免任意文字被塞進提示/複製內容。
+const pendingCmd = (() => {
+  const raw = (new URLSearchParams(location.search).get("cmd") || "").trim();
+  return /^\/(行程|當日行程|調查|點歌|分組|烤肉|繳費)\s*\d{0,3}$/.test(raw) ? raw : "";
+})();
+let bindDoneHtml = "";
+function bindDoneBannerHtml() {
+  return bindDoneHtml
+    ? `<div style="background:#e6f4ec;border:1px solid #bfe3cf;border-radius:12px;padding:12px 14px;margin-bottom:12px;font-size:.95rem;line-height:1.7;">${bindDoneHtml}</div>`
+    : (pendingCmd
+      ? `<div style="background:#fff7e6;border:1px solid #f0dcb0;border-radius:12px;padding:12px 14px;margin-bottom:12px;font-size:.95rem;line-height:1.7;">📌 群組尚未綁定，展開下方群組選擇活動綁定後，回群組再打一次 <strong>${escHtml(pendingCmd)}</strong> 即可。</div>`
+      : "");
+}
+async function copyPendingCmd(btn) {
+  try { await navigator.clipboard.writeText(pendingCmd); }
+  catch {
+    const ta = document.createElement("textarea");
+    ta.value = pendingCmd; document.body.appendChild(ta);
+    ta.select(); document.execCommand("copy"); ta.remove();
+  }
+  if (btn) { btn.textContent = "✅ 已複製，回群組貼上送出"; }
+}
 function mergedData() {
   const groups = (summaryData.groups || []).map((g) => {
     if (detailData && g.groupId === detailGroupId) {
@@ -236,20 +259,25 @@ function bindCountHandlers(data) {
     const ta = document.getElementById("busImport-" + btn.dataset.busImport);
     const text = ta && ta.value.trim();
     if (!text) { alert("請貼上名單（每行一位「稱呼|LINE名稱」，或 Gemini 配對 JSON）"); return; }
+    const origLabel = btn.textContent;
     btn.disabled = true;
     try {
-      let r;
+      let r, count;
       if (text.startsWith("[")) {
         const arr = JSON.parse(text);
+        count = arr.length;
+        btn.textContent = `匯入中…（${count} 筆）`;
         r = await importBusEntries(btn.dataset.busImport, arr.map((e) => ({
           rosterName: e.roster_name || e.rosterName || "",
           lineName: e.line_name || e.lineName || "" })));
       } else {
+        count = text.split(/\r?\n/).filter((x) => x.trim()).length;
+        btn.textContent = `匯入中…（${count} 筆）`;
         r = await importBusMembers(btn.dataset.busImport, text);
       }
       alert(`匯入完成：新增 ${r.added} 人（已綁定 ${r.matched}、待發言綁定 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
       await load();
-    } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; }
+    } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; btn.textContent = origLabel; }
   }));
   app.querySelectorAll("[data-bus-remove]").forEach((btn) => btn.addEventListener("click", async () => {
     if (!confirm("從綁 LINE 名單移除這位？")) return;
@@ -325,13 +353,14 @@ function bindCountHandlers(data) {
       lineName: row.querySelector("[data-ocr-line]").value.trim(),
     })).filter((e) => e.rosterName);
     if (!entries.length) { alert("確認清單是空的"); return; }
-    btn.disabled = true;
+    const origLabel = btn.textContent;
+    btn.disabled = true; btn.textContent = `匯入中…（${entries.length} 筆）`;
     try {
       const r = await importBusEntries(activityId, entries);
       delete ocrState[activityId];
       alert(`匯入完成：新增 ${r.added} 人（已綁定 ${r.matched}、待發言綁定 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
       await load();
-    } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; }
+    } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; btn.textContent = origLabel; }
   }));
   app.querySelectorAll("[data-override]").forEach((btn) => btn.addEventListener("click", async () => {
     const [activityId, override] = btn.dataset.override.split("|");
@@ -679,6 +708,7 @@ function render(data) {
     </div>` : "";
   app.innerHTML = `
     ${GROUP_LOG_CSS}
+    ${bindDoneBannerHtml()}
     ${warnHtml}
     <div class="panel" style="padding-top:12px;padding-bottom:12px;">
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
@@ -733,7 +763,14 @@ function render(data) {
     btn.disabled = true;
     try {
       await bindActivityGroup(activityId, btn.dataset.bindGroup, Boolean(boundMasked));
+      bindDoneHtml = pendingCmd
+        ? `✅ 已綁定「${escHtml(title)}」，回群組再打一次 <strong>${escHtml(pendingCmd)}</strong> 就會出現了。` +
+          `<br><button class="btn btn-primary" id="copyCmdBtn" style="margin-top:8px;">📋 複製 ${escHtml(pendingCmd)}</button>`
+        : `✅ 已綁定「${escHtml(title)}」，群組專用指令（/行程、/調查、/點歌、/分組、/繳費）現在可以在該群組使用了。`;
       await load();
+      const copyBtn = document.getElementById("copyCmdBtn");
+      if (copyBtn) copyBtn.addEventListener("click", () => copyPendingCmd(copyBtn));
+      window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) { alert("綁定失敗：" + (e.message || e)); btn.disabled = false; }
   }));
   app.querySelectorAll("[data-unbind-activity]").forEach((btn) => btn.addEventListener("click", async () => {
