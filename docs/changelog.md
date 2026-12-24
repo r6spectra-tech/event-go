@@ -6,6 +6,7 @@
 
 ### Added
 
+- v189 火鍋記事本回報 JSON 匯入（Chuan 指示）：選項調查頁管理者/發起人區加匯入（複製 AI 描述詞、貼上或選 .json 檔、累積/取代可選、每 25 筆進度百分比）。後端 POST /api/polls/:id/import-entries：entries 依 line_name 對活動綁 LINE 名單配對（已綁用 userId、未綁/未配對用 import: 佔位並回報未配對清單），soup/meat 對調查選項模糊配對（昆布→昆布高湯），confidence=low 與選項對不到不寫入並回報，同人多筆取最後一筆，重匯更新不重複；取代只清先前匯入（note_names=記事本匯入），本人自己填的不受影響。mock 9 項全過。
 - v188 綁 LINE 名單匯入模式選擇（Chuan 指示）：匯入區加「匯入方式」選項，累積匯入（現行去重累加）／取代匯入（清該活動舊名單後匯新名單）；JSON、文字、OCR 確認清單三入口共用同一選擇。取代模式二次確認顯示將清筆數與新筆數，整批一次送、後端 DELETE 與 INSERT 同一 D1 batch 原子完成（失敗不留空名單、空名單直接擋下不清），已綁 userId 隨舊名單清除、匯入自動再配對，完成訊息顯示已清除筆數。mock 9 項：累積去重、取代 173 筆清 15 舊筆再配對、空名單不清、只清本活動、無 mode 預設累積。
 
 - v187 群組記錄讀取逾時修復：匯入 173 筆名單後開群組記錄跳「讀取失敗：連線逾時（15秒）」。根因 detail 讀取開頁 rematch 逐筆 matchBusEntry（每筆約 5 次循序查詢：同名、綁定群組、3 來源候選、已配對、UPDATE），173 筆多數 pending 逾 800 次往返；另無名成員補名逐筆寫入、群組 summary 過期自動打 LINE API。修法：rematch 改批次（候選一次載入記憶體比對、規則不變、只寫有變化列 D1 batch）、補名批次 UPDATE、knownDisplayNames 分段平行查、讀取只用 summary 快取（refresh=1 才打 LINE API）、前端群組記錄讀取逾時 15 秒放寬 60 秒（補查名稱 120 秒）。mock 173 名單＋160 成員 detail 78ms、D1 往返 46 次（舊版逾 800）、配對 100/pending 73、同名 ambiguous 不誤配、summary 形狀不變；v185 匯入測試仍全過。

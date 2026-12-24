@@ -5990,6 +5990,113 @@ export default {
         return json({ ok: true, cancelledAt: formatTaipei(nowIso()) });
       }
 
+
+      // ===== 調查回報 JSON 匯入（記事本留言 AI 辨識）：管理者/發起人 =====
+      // entries=[{line_name, raw_text, soup, meat, choices, confidence}]
+      // 依 line_name 對活動綁 LINE 名單（activity_bus_members）配對：
+      // 配到已綁 userId 用該 userId、配到名單未綁用 import:稱呼、配不到用 import:line_name 並回報未配對。
+      // confidence=low 不寫入（不要猜），回報 skippedLow。mode=replace 只清先前匯入（note_names 標記），不動本人填的。
+      if (pollId && method === "POST" && seg[3] === "import-entries") {
+        const poll = await getPollRow(env, pollId);
+        if (!poll) throw new ApiError(404, "找不到這個調查");
+        if (user.userId !== poll.created_by && !(await isManagerUser(env, user.userId))) {
+          throw new ApiError(403, "只有管理者或發起人可匯入回報");
+        }
+        const groups = parsePollGroups(poll.options_json);
+        if (!groups) throw new ApiError(400, "這個調查沒有選項分類，無法匯入回報");
+        const entries = Array.isArray(body.entries) ? body.entries : [];
+        if (!entries.length) throw new ApiError(400, "沒有可匯入的資料");
+        if (entries.length > 500) throw new ApiError(400, "一次最多匯入 500 筆");
+        const mode = body.mode === "replace" ? "replace" : "append";
+        const normName = (v) => s(v).toLowerCase().replace(/[\s　·・.\-_*~～]/g, "")
+          .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, "");
+        let roster = [];
+        try {
+          roster = (await env.DB.prepare(
+            "SELECT roster_name,line_name,user_id,status FROM activity_bus_members WHERE activity_id=?"
+          ).bind(poll.activity_id).all()).results || [];
+        } catch (err) { if (!busSchemaMissing(err)) throw err; }
+        const byLine = new Map(), byRoster = new Map();
+        for (const r of roster) {
+          const ln = normName(r.line_name), rn = normName(r.roster_name);
+          if (ln) { if (!byLine.has(ln)) byLine.set(ln, []); byLine.get(ln).push(r); }
+          if (rn) { if (!byRoster.has(rn)) byRoster.set(rn, []); byRoster.get(rn).push(r); }
+        }
+        const pickOption = (g, v) => {
+          const val = s(v).trim(); if (!val) return null;
+          if (g.options.includes(val)) return val;
+          const nv = normName(val);
+          return g.options.find((o) => normName(o) === nv)
+            || g.options.find((o) => nv && (normName(o).includes(nv) || nv.includes(normName(o))))
+            || null;
+        };
+        const soupKeys = ["soup", "湯底", "湯頭", "鍋底"], meatKeys = ["meat", "肉品", "肉類", "主餐"];
+        const stmts = [], unmatched = [], skippedLow = [], badChoice = [];
+        let matched = 0, imported = 0;
+        const seenUser = new Set();
+        // 同人多筆取最後一筆
+        const dedup = new Map();
+        for (const e of entries) {
+          const ln = s(e && (e.line_name || e.lineName || e.name)).trim();
+          if (ln) dedup.set(normName(ln), e);
+        }
+        for (const e of dedup.values()) {
+          const lineName = s(e.line_name || e.lineName || e.name).trim().slice(0, 60);
+          if (s(e.confidence).toLowerCase() === "low") { skippedLow.push(lineName); continue; }
+          const srcChoices = (e.choices && typeof e.choices === "object") ? e.choices : {};
+          const choices = {}; let ok = true;
+          for (const g of groups) {
+            let v = srcChoices[g.name];
+            if (v == null && /湯|鍋底/.test(g.name)) v = soupKeys.map((k) => e[k]).find((x) => x != null);
+            if (v == null && /肉|主餐/.test(g.name)) v = meatKeys.map((k) => e[k]).find((x) => x != null);
+            const picked = pickOption(g, v);
+            if (!picked) { ok = false; break; }
+            choices[g.name] = picked;
+          }
+          if (!ok) { badChoice.push(lineName); continue; }
+          const hits = byLine.get(normName(lineName)) || byRoster.get(normName(lineName)) || [];
+          let userId, displayName;
+          if (hits.length === 1) {
+            matched++;
+            displayName = s(hits[0].roster_name) || lineName;
+            userId = (hits[0].status === "matched" && hits[0].user_id)
+              ? hits[0].user_id : "import:" + normName(displayName);
+          } else {
+            unmatched.push(lineName);
+            displayName = lineName;
+            userId = "import:" + normName(lineName);
+          }
+          if (seenUser.has(userId)) continue;
+          seenUser.add(userId);
+          imported++;
+          // 同人舊列先刪再插（累積重匯更新選擇、不重複；本人已填的也會被記事本回報取代）
+          stmts.push(env.DB.prepare(
+            "DELETE FROM poll_entries WHERE poll_id=? AND user_id=? AND status='active'"
+          ).bind(pollId, userId));
+          stmts.push(env.DB.prepare(
+            `INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,choices_json,status,created_at,updated_at)
+             VALUES (?,?,?,1,'記事本匯入',?,'active',?,?)`
+          ).bind(pollId, userId, displayName, JSON.stringify(choices), nowIso(), nowIso()));
+        }
+        let cleared = 0;
+        try {
+          if (mode === "replace" && body.firstBatch !== false) {
+            const del = await env.DB.prepare(
+              "DELETE FROM poll_entries WHERE poll_id=? AND note_names='記事本匯入'"
+            ).bind(pollId).run();
+            cleared = Number(del.meta.changes) || 0;
+          }
+          for (let i = 0; i < stmts.length; i += 50) {
+            await env.DB.batch(stmts.slice(i, i + 50));
+          }
+        } catch (err) {
+          if (pollOptionsSchemaMissing(err)) throw new ApiError(503, POLL_OPTIONS_503);
+          throw err;
+        }
+        return json({ ok: true, mode, imported, matched, cleared,
+          unmatched, skippedLow, badChoice });
+      }
+
       // ===== 群組綁定 / 車長申請（管理者或車長；申請限非管理成員）=====
       // 綁定來源是 webhook 記錄到的群組（bot 進過的群），管理者/車長從清單選。
       if (id && seg[3] === "group-binding" && seg.length === 4 &&

@@ -234,6 +234,21 @@ window.PAGES["poll"] = {
           ${[["open", "調查中"], ["ended", "結束調查"], ["booked", "已訂位"]].map(([v, label]) =>
             `<button type="button" data-status="${v}" class="${poll.status === v ? "on" : ""}">${label}</button>`).join("")}
         </div>` : ""}
+        ${canManage && poll.optionGroups && poll.optionGroups.length ? `<div class="poll-list" style="padding:14px;text-align:left;">
+          <p style="font-weight:800;margin:0 0 6px;">📥 匯入記事本回報（JSON）</p>
+          <p class="join-note" style="margin:0 0 10px;">把記事本留言截圖交給 AI 辨識：複製描述詞連同截圖貼給 AI，再把回的 JSON 貼上或選檔匯入。依 LINE 名稱對綁 LINE 名單配對；confidence=low 不匯入。</p>
+          <button type="button" class="btn btn-ghost" id="pollImportPromptBtn">📋 複製 AI 描述詞</button>
+          <div style="display:flex;gap:14px;margin:12px 0 8px;flex-wrap:wrap;">
+            <label><input type="radio" name="pollImportMode" value="append" checked> 累積匯入</label>
+            <label><input type="radio" name="pollImportMode" value="replace"> 取代匯入（清先前匯入）</label>
+          </div>
+          <textarea id="pollImportText" rows="5" placeholder='[{"line_name":"kai","raw_text":"昆布高湯豬肉","soup":"昆布高湯","meat":"豬肉","confidence":"high"}]' style="width:100%;box-sizing:border-box;padding:10px 12px;border:1.5px solid #ccc;border-radius:10px;font-size:.9rem;"></textarea>
+          <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap;align-items:center;">
+            <input type="file" id="pollImportFile" accept=".json,application/json,text/plain">
+            <button type="button" class="btn btn-teal" id="pollImportBtn" style="flex:1;">匯入回報</button>
+          </div>
+          <p class="poll-join-msg" id="pollImportMsg" style="color:var(--ink);white-space:pre-wrap;"></p>
+        </div>` : ""}
         ${poll.optionGroups && poll.optionGroups.length ? `<div class="poll-list" style="padding:14px;">
           <p style="font-weight:800;margin:0;">🍲 選項統計（依人數）・點選你的選擇</p>
           ${poll.optionGroups.map((g) => {
@@ -316,6 +331,53 @@ window.PAGES["poll"] = {
           }
         };
         form.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+      const impPromptBtn = document.getElementById("pollImportPromptBtn");
+      if (impPromptBtn) impPromptBtn.addEventListener("click", async () => {
+        const txt = "請辨認我附上的 LINE 群組記事本留言截圖（火鍋口味回報），把每一則留言整理成 JSON 陣列輸出。\n\n規則：\n1. 只輸出 JSON 陣列，不要任何說明文字、不要 markdown code block。\n2. 每筆欄位：line_name（留言者 LINE 名稱，照截圖原樣，含 emoji）、raw_text（留言原文）、soup（湯底）、meat（肉品）、confidence（\"high\" 或 \"low\"）。\n3. soup 填湯底名稱，照留言寫法補完整：留言寫「昆布」填「昆布高湯」，「牛奶起司鍋」填「牛奶起司」，「麻油雞」填「麻油雞」。留言沒寫湯底就填 null。\n4. meat 填肉品名稱：牛肉、豬肉、雞肉、海鮮、素食等，照留言填。留言沒寫肉品就填 null。\n5. 同一個人有多則留言，只保留最後一則（時間最晚的）。\n6. 名字或內容辨認不清、湯底或肉品沒寫清楚的，confidence 填 \"low\"，不要猜、不要自己補。\n7. 截圖裡看不到的不要編造；留言者名稱被截斷就照看到的寫，confidence 填 \"low\"。\n\n輸出範例：\n[{\"line_name\":\"Parker Yang\",\"raw_text\":\"昆布高湯牛肉\",\"soup\":\"昆布高湯\",\"meat\":\"牛肉\",\"confidence\":\"high\"},{\"line_name\":\"kai\",\"raw_text\":\"昆布高湯豬肉\",\"soup\":\"昆布高湯\",\"meat\":\"豬肉\",\"confidence\":\"high\"}]";
+        try { await navigator.clipboard.writeText(txt); impPromptBtn.textContent = "✓ 已複製描述詞"; }
+        catch { prompt("複製描述詞：", txt); }
+      });
+      const impFile = document.getElementById("pollImportFile");
+      if (impFile) impFile.addEventListener("change", async () => {
+        const f = impFile.files && impFile.files[0]; if (!f) return;
+        document.getElementById("pollImportText").value = await f.text();
+      });
+      const impBtn = document.getElementById("pollImportBtn");
+      if (impBtn) impBtn.addEventListener("click", async () => {
+        const msg = document.getElementById("pollImportMsg");
+        let entries;
+        try {
+          const raw = document.getElementById("pollImportText").value.trim()
+            .replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
+          entries = JSON.parse(raw);
+          if (!Array.isArray(entries)) throw new Error("需為 JSON 陣列");
+        } catch (e) { msg.textContent = "JSON 解析失敗：" + e.message; return; }
+        const mode = (document.querySelector('input[name="pollImportMode"]:checked') || {}).value || "append";
+        if (mode === "replace" && !confirm(`取代匯入：清掉先前匯入的回報，改匯入這 ${entries.length} 筆？本人自己填的不受影響。`)) return;
+        impBtn.disabled = true;
+        const agg = { imported: 0, matched: 0, cleared: 0, unmatched: [], skippedLow: [], badChoice: [] };
+        try {
+          for (let i = 0; i < entries.length; i += 25) {
+            msg.textContent = `匯入中 ${Math.min(i + 25, entries.length)}/${entries.length}（${Math.round(Math.min(i + 25, entries.length) / entries.length * 100)}%）`;
+            const r = await cfApi(`/api/polls/${pollId}/import-entries`, { method: "POST", auth: true,
+              body: { entries: entries.slice(i, i + 25), mode, firstBatch: i === 0 } });
+            agg.imported += r.imported; agg.matched += r.matched; agg.cleared += r.cleared || 0;
+            agg.unmatched.push(...(r.unmatched || [])); agg.skippedLow.push(...(r.skippedLow || []));
+            agg.badChoice.push(...(r.badChoice || []));
+          }
+          msg.textContent = `完成：匯入 ${agg.imported} 筆（配對名單 ${agg.matched}）`
+            + (agg.cleared ? `，清除先前匯入 ${agg.cleared} 筆` : "")
+            + (agg.unmatched.length ? `\n未配對名單（已匯入，顯示 LINE 名稱）：${agg.unmatched.join("、")}` : "")
+            + (agg.skippedLow.length ? `\nlow 未匯入：${agg.skippedLow.join("、")}` : "")
+            + (agg.badChoice.length ? `\n選項對不到未匯入：${agg.badChoice.join("、")}` : "");
+          await reload();
+          const m2 = document.getElementById("pollImportMsg");
+          if (m2) m2.textContent = msg.textContent;
+        } catch (e) {
+          msg.textContent = "匯入失敗：" + (e.message || e);
+          impBtn.disabled = false;
+        }
       });
       const sw = document.getElementById("pollStatusSwitch");
       if (sw) sw.querySelectorAll("[data-status]").forEach((btn) =>
