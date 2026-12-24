@@ -121,7 +121,7 @@ window.PAGES["shop"] = {
         <div id="claimList">${rows}</div></div>`;
     }
     function mineHtml() {
-      const mine = data.myEntries.map((e) => `<div class="shop-card">
+      const mine = claimHtml() + data.myEntries.map((e) => `<div class="shop-card">
         <p style="margin-top:0;">${entryLine(e)} ${e.proxyForMe && !e.mine ? `<span class="shop-badge">代領</span>` : ""}</p>
         <p>狀態：<span class="shop-badge shop-badge-${e.shopStatus}">${STATUS[e.shopStatus]}</span></p>
         ${e.shopStatus !== "picked" && e.shopStatus !== "cancelled" ? `
@@ -136,8 +136,7 @@ window.PAGES["shop"] = {
             <div style="display:flex;gap:8px;"><input class="shop-input" style="margin:0;" list="shopRoster" id="proxyInput-${e.id}" placeholder="輸入代領人稱呼（部分字可搜尋）" value="${escHtml(e.proxyName || "")}">
             <button type="button" class="btn btn-ghost" data-proxy="${e.id}">授權</button></div>` : ""}` : ""}
       </div>`).join("")
-        + (data.myEntries.length ? "" : `<div class="shop-card"><p>還沒有你的鍋。記事本回報的請在下面搜尋稱呼認領綁定。</p></div>`)
-        + claimHtml()
+        + (data.myEntries.length ? "" : `<div class="shop-card"><p>還沒有你的鍋。記事本回報的請在上面搜尋稱呼認領綁定。</p></div>`)
         + `<datalist id="shopRoster">${data.rosterNames.map((n) => `<option value="${escHtml(n)}">`).join("")}</datalist>`;
     }
 

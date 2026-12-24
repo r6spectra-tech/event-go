@@ -241,6 +241,7 @@ window.PAGES["poll"] = {
           ${canManage ? `<button type="button" class="btn btn-ghost" id="pollEditBtn">✏️ 修改調查</button>
           <button type="button" class="btn btn-ghost poll-danger" id="pollDeleteBtn">刪除調查</button>` : ""}
         </div>
+        ${activity && poll.optionGroups && poll.optionGroups.length ? `<a class="btn btn-teal" href="index.html?page=shop&activityId=${encodeURIComponent(activity.id)}&view=mine" style="display:block;text-align:center;margin-top:10px;">🔗 綁定我的餐點（認領記事本回報，店家做好通知你）</a>` : ""}
         ${shopMenuHtml(activity)}
         ${groupAreaHtml()}
         ${canManage ? `<div id="pollEditForm" style="display:none;text-align:left;margin-top:14px;">
