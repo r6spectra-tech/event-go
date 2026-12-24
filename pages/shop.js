@@ -26,6 +26,7 @@ window.PAGES["shop"] = {
     ".shop-queue-head{display:flex;align-items:flex-start;gap:8px}",
     ".shop-queue-btns{display:flex;flex-wrap:wrap;gap:8px}",
     ".shop-queue-btns .btn{flex:1 1 auto;white-space:nowrap}",
+    ".shop-order-note{margin-top:6px;padding:7px 10px;border-radius:9px;background:#FFF1E6;border:1.5px solid #D8572A;color:#B23E14;font-weight:800;line-height:1.45}",
   ].join(""),
   html: `<div class="shop-wrap" id="shopContent"><div class="loading">讀取中…</div></div>`,
   mount: function (root, document) {
@@ -47,6 +48,7 @@ window.PAGES["shop"] = {
 
     function entryLine(e) {
       return `<b>第${e.queueNo}組</b>・<b>${escHtml(e.displayName)}</b>・${escHtml(e.soup || "未選湯底")}／${escHtml(e.meat || "未選肉品")}・${e.qty}份`
+        + (e.orderNote ? `<div class="shop-order-note">📝 備註：${escHtml(e.orderNote)}</div>` : "")
         + (e.boundName ? `<div class="shop-note">🔗 已綁定：${escHtml(e.boundName)}（完成通知送他）</div>` : "")
         + (e.commentedAt ? `<div class="shop-note">留言時間：${escHtml(e.commentedAt)}</div>` : "")
         + (e.proxyName ? `<div class="shop-note">授權代領：${escHtml(e.proxyName)}</div>` : "")
@@ -110,6 +112,7 @@ window.PAGES["shop"] = {
       if (!list.length) return "";
       const rows = list.map((e) => `<div class="shop-row" data-claim-row="${escHtml((e.displayName + e.soup + e.meat).toLowerCase())}">
         <div class="shop-grow"><b>第${e.queueNo}組</b>・<b>${escHtml(e.displayName)}</b>・${escHtml(e.soup || "")}／${escHtml(e.meat || "")}・${e.qty}份
+        ${e.orderNote ? `<div class="shop-order-note">📝 備註：${escHtml(e.orderNote)}</div>` : ""}
         ${e.commentedAt ? `<div class="shop-note">留言時間：${escHtml(e.commentedAt)}</div>` : ""}</div>
         <button type="button" class="btn btn-teal" data-claim="${e.id}">這是我的，綁定</button></div>`).join("");
       return `<div class="shop-card"><p style="font-weight:800;margin-top:0;">🔗 綁定我的餐點（記事本回報）</p>
@@ -125,6 +128,9 @@ window.PAGES["shop"] = {
           <div class="shop-note" style="text-align:center;">你的流水號（店家叫號）</div>
           <div class="shop-code">第${e.queueNo}組</div>
           <button type="button" class="shop-arrive" data-arrive="${e.id}" ${e.arrivedAt ? "disabled" : ""}>${e.arrivedAt ? "✅ 已通知店家我到了" : "我到了（到店再按）"}</button>
+          ${e.mine ? `<p style="margin:14px 0 4px;font-weight:700;">📝 備註（店家看得到）</p>
+            <div style="display:flex;gap:8px;"><input class="shop-input" style="margin:0;" maxlength="100" id="noteInput-${e.id}" placeholder="例如：不要火鍋料" value="${escHtml(e.orderNote || "")}">
+            <button type="button" class="btn btn-ghost" data-note="${e.id}">儲存備註</button></div>` : ""}
           ${e.boundUserId ? `<button type="button" class="btn btn-ghost" data-unclaim="${e.id}" style="width:100%;margin-top:8px;">解除綁定</button>` : ""}
           ${e.mine ? `<p style="margin:14px 0 4px;font-weight:700;">請人代領</p>
             <div style="display:flex;gap:8px;"><input class="shop-input" style="margin:0;" list="shopRoster" id="proxyInput-${e.id}" placeholder="輸入代領人稱呼（部分字可搜尋）" value="${escHtml(e.proxyName || "")}">
@@ -233,6 +239,14 @@ window.PAGES["shop"] = {
         b.disabled = true;
         try { await api(`/shop-entries/${b.dataset.arrive}/arrive`, { method: "POST", auth: true, body: {} }); await reload(); }
         catch (e) { alert("失敗：" + (e.message || e)); b.disabled = false; }
+      }));
+      document.querySelectorAll("[data-note]").forEach((b) => b.addEventListener("click", async () => {
+        const val = document.getElementById("noteInput-" + b.dataset.note).value.trim();
+        b.disabled = true;
+        try { await api(`/shop-entries/${b.dataset.note}/note`,
+          { method: "POST", auth: true, body: { orderNote: val } });
+          alert(val ? `備註已儲存：${val}` : "備註已清除"); await reload(); }
+        catch (e) { alert("儲存失敗：" + (e.message || e)); b.disabled = false; }
       }));
       document.querySelectorAll("[data-proxy]").forEach((b) => b.addEventListener("click", async () => {
         const name = document.getElementById("proxyInput-" + b.dataset.proxy).value.trim();

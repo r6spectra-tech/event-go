@@ -94,7 +94,8 @@ async function ensureShopTables(env) {
     ["proxy_name","TEXT DEFAULT ''"],["proxy_at","TEXT DEFAULT ''"],
     ["shop_updated_at","TEXT DEFAULT ''"],["shop_updated_by","TEXT DEFAULT ''"],
     ["queue_no","INTEGER DEFAULT 0"],["bound_user_id","TEXT DEFAULT ''"],
-    ["bound_name","TEXT DEFAULT ''"],["bound_at","TEXT DEFAULT ''"]]) {
+    ["bound_name","TEXT DEFAULT ''"],["bound_at","TEXT DEFAULT ''"],
+    ["order_note","TEXT DEFAULT ''"]]) {
     try { await env.DB.prepare(`ALTER TABLE poll_entries ADD COLUMN ${col} ${def}`).run(); } catch {}
   }
   try { await env.DB.prepare("ALTER TABLE poll_entries ADD COLUMN commented_at TEXT DEFAULT ''").run(); } catch {}
@@ -148,7 +149,8 @@ async function shopEntries(env, poll) {
     try { choices = JSON.parse(r.choices_json || "{}") || {}; } catch {}
     out.push({ id: r.id, userId: s(r.user_id), displayName: s(r.display_name),
       qty: Number(r.qty) || 1, soup: soupKey ? s(choices[soupKey]) : "", meat: meatKey ? s(choices[meatKey]) : "",
-      choices, commentedAt: s(r.commented_at), imported: s(r.note_names) === "記事本匯入",
+      choices, commentedAt: s(r.commented_at), orderNote: s(r.order_note),
+      imported: s(r.note_names) === "記事本匯入",
       queueNo: Number(r.queue_no) || 0,
       boundUserId: s(r.bound_user_id), boundName: s(r.bound_name),
       bound: Boolean(s(r.bound_user_id)) || !s(r.user_id).startsWith("import:"),
@@ -197,6 +199,7 @@ function shopReadyFlex(env, act, entry) {
     body: { type: "box", layout: "vertical", spacing: "md", paddingAll: "16px", contents: [
       txt(s(act.title), { weight: "bold", size: "md" }),
       txt(`${entry.displayName}・${entry.soup || "未選湯底"}／${entry.meat || "未選肉品"}・${entry.qty}份`, { size: "md" }),
+      ...(entry.orderNote ? [txt(`📝 備註：${entry.orderNote}`, { size: "md", weight: "bold", color: "#D8572A" })] : []),
       txt("到店請按「我到了」，店家核對流水號與稱呼後領取。", { size: "sm", color: "#555555" }),
     ] },
     footer: { type: "box", layout: "vertical", spacing: "sm", paddingAll: "14px", contents: [
@@ -3474,6 +3477,19 @@ function normalizePollGroups(raw) {
 }
 async function ensurePollCommentedAt(env) {
   try { await env.DB.prepare("ALTER TABLE poll_entries ADD COLUMN commented_at TEXT DEFAULT ''").run(); } catch {}
+  try { await env.DB.prepare("ALTER TABLE poll_entries ADD COLUMN order_note TEXT DEFAULT ''").run(); } catch {}
+}
+// 匯入備註擷取（v196）：JSON note 欄優先，否則從 raw_text 抓「不要火鍋料」等備註語句
+function extractOrderNote(e) {
+  const explicit = s(e && (e.note || e.order_note || e.orderNote || e["備註"])).trim();
+  if (explicit) return explicit.slice(0, 100);
+  const raw = s(e && (e.raw_text || e.rawText));
+  const hits = [];
+  for (const m of raw.matchAll(/(不要|不加|少放|多加|加辣|不辣|不要辣|素食|過敏|不吃)[^,，、\n)）]*/g)) {
+    const t = m[0].trim();
+    if (t && !hits.includes(t)) hits.push(t);
+  }
+  return hits.join("、").slice(0, 100);
 }
 function parsePollGroups(raw) {
   if (!raw) return null;
@@ -5680,7 +5696,7 @@ export default {
               && !["picked", "cancelled"].includes(e.shopStatus))
               .map((e) => ({ id: e.id, queueNo: e.queueNo, displayName: e.displayName,
                 soup: e.soup, meat: e.meat, qty: e.qty, commentedAt: e.commentedAt,
-                shopStatus: e.shopStatus })) });
+                orderNote: e.orderNote, shopStatus: e.shopStatus })) });
         }
         if (seg[3] === "shop-entries" && seg[4] && method === "POST") {
           const entryId = Number(seg[4]);
@@ -5724,6 +5740,15 @@ export default {
             if (entry.shopStatus === "cancelled") throw new ApiError(409, "這鍋已退單");
             await env.DB.prepare("UPDATE poll_entries SET arrived_at=? WHERE id=?").bind(nowIso(), entryId).run();
             return json({ ok: true, arrivedAt: formatTaipei(nowIso()) });
+          }
+          if (action === "note") {
+            // 訂單備註（v196）：本人/綁定人自己寫（如不要火鍋料），管理者可代改；店家佇列與叫號卡醒目顯示
+            if (!isOwner && !role.isManager) throw new ApiError(403, "只有本人、綁定人或管理者可以改備註");
+            if (entry.shopStatus === "picked") throw new ApiError(409, "這鍋已領取，不能改備註");
+            const orderNote = s(body.orderNote).trim().slice(0, 100);
+            await env.DB.prepare("UPDATE poll_entries SET order_note=? WHERE id=?")
+              .bind(orderNote, entryId).run();
+            return json({ ok: true, orderNote });
           }
           if (action === "proxy") {
             if (!isOwner) throw new ApiError(403, "只有本人可以授權代領");
@@ -6392,8 +6417,9 @@ export default {
           const qty = Number.isInteger(qtyRaw) ? Math.min(20, Math.max(1, qtyRaw)) : 1;
           if (!holders.has(userId)) holders.set(userId, { displayName, isMatched, rows: new Map() });
           const holder = holders.get(userId);
-          const sig = JSON.stringify(choices);
-          if (!holder.rows.has(sig)) holder.rows.set(sig, { choices, qty: 0, commentedAts: [] });
+          const orderNote = extractOrderNote(e);
+          const sig = JSON.stringify(choices) + "|" + orderNote;
+          if (!holder.rows.has(sig)) holder.rows.set(sig, { choices, qty: 0, commentedAts: [], orderNote });
           const row = holder.rows.get(sig);
           row.qty += qty;
           const commentedAt = s(e.commented_at || e.commentedAt).trim().slice(0, 30);
@@ -6416,9 +6442,9 @@ export default {
             const commentedAt = row.commentedAts.join("、").slice(0, 60);
             if (commentedAt) withCommentedAt++;
             stmts.push(env.DB.prepare(
-              `INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,choices_json,commented_at,status,created_at,updated_at)
-               VALUES (?,?,?,?, '記事本匯入',?,?,'active',?,?)`
-            ).bind(pollId, userId, displayName, row.qty, JSON.stringify(row.choices), commentedAt, nowIso(), nowIso()));
+              `INSERT INTO poll_entries (poll_id,user_id,display_name,qty,note_names,choices_json,commented_at,order_note,status,created_at,updated_at)
+               VALUES (?,?,?,?, '記事本匯入',?,?,?,'active',?,?)`
+            ).bind(pollId, userId, displayName, row.qty, JSON.stringify(row.choices), commentedAt, row.orderNote || "", nowIso(), nowIso()));
           }
         }
         let cleared = 0;
