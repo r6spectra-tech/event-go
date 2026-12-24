@@ -255,6 +255,24 @@ function bindCountHandlers(data) {
     try { await confirmNoBusMember(id, userId); await load(); }
     catch (e) { alert("確認失敗：" + (e.message || e)); btn.disabled = false; }
   }));
+// 分批匯入顯示進度：每批 25 筆循序送，逐批更新「匯入中 done/total（pct%）」，
+  // 中途失敗已匯入批次保留（重匯冪等略過），錯誤訊息帶已完成筆數。
+  async function importBusChunked(activityId, entries, btn) {
+    const total = entries.length;
+    const agg = { added: 0, skipped: 0, matched: 0, pending: 0, ambiguous: 0 };
+    const show = (done) => { btn.textContent =
+      `匯入中 ${done}/${total}（${total ? Math.round(done / total * 100) : 100}%）`; };
+    show(0);
+    for (let i = 0; i < total; i += 25) {
+      const chunk = entries.slice(i, i + 25);
+      let r;
+      try { r = await importBusEntries(activityId, chunk); }
+      catch (e) { throw new Error(`${e.message || e}（已完成 ${i}/${total} 筆，重匯會略過已匯入）`); }
+      for (const k of Object.keys(agg)) agg[k] += Number(r[k]) || 0;
+      show(Math.min(i + chunk.length, total));
+    }
+    return agg;
+  }
   app.querySelectorAll("[data-bus-import]").forEach((btn) => btn.addEventListener("click", async () => {
     const ta = document.getElementById("busImport-" + btn.dataset.busImport);
     const text = ta && ta.value.trim();
@@ -262,19 +280,18 @@ function bindCountHandlers(data) {
     const origLabel = btn.textContent;
     btn.disabled = true;
     try {
-      let r, count;
+      let entries;
       if (text.startsWith("[")) {
-        const arr = JSON.parse(text);
-        count = arr.length;
-        btn.textContent = `匯入中…（${count} 筆）`;
-        r = await importBusEntries(btn.dataset.busImport, arr.map((e) => ({
+        entries = JSON.parse(text).map((e) => ({
           rosterName: e.roster_name || e.rosterName || "",
-          lineName: e.line_name || e.lineName || "" })));
+          lineName: e.line_name || e.lineName || "" }));
       } else {
-        count = text.split(/\r?\n/).filter((x) => x.trim()).length;
-        btn.textContent = `匯入中…（${count} 筆）`;
-        r = await importBusMembers(btn.dataset.busImport, text);
+        entries = text.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).map((line) => {
+          const parts = line.split(/[|\t]/).map((x) => x.trim()).filter(Boolean);
+          return { rosterName: parts[0] || "", lineName: parts[1] || parts[0] || "" };
+        });
       }
+      const r = await importBusChunked(btn.dataset.busImport, entries, btn);
       alert(`匯入完成：新增 ${r.added} 人（已綁定 ${r.matched}、待發言綁定 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
       await load();
     } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; btn.textContent = origLabel; }
@@ -354,9 +371,9 @@ function bindCountHandlers(data) {
     })).filter((e) => e.rosterName);
     if (!entries.length) { alert("確認清單是空的"); return; }
     const origLabel = btn.textContent;
-    btn.disabled = true; btn.textContent = `匯入中…（${entries.length} 筆）`;
+    btn.disabled = true;
     try {
-      const r = await importBusEntries(activityId, entries);
+      const r = await importBusChunked(activityId, entries, btn);
       delete ocrState[activityId];
       alert(`匯入完成：新增 ${r.added} 人（已綁定 ${r.matched}、待發言綁定 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
       await load();
