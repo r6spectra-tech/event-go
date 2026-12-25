@@ -2074,6 +2074,52 @@ async function replyUnboundGroup(env, replyToken, cmdText) {
     unboundGroupFlexBubble(env, cmdText),
     `⚠️ 此群組尚未綁定，「${cmdText}」指令無法使用。請管理員點「綁定群組」按鈕，將此群組綁定到活動後，回群組再打一次「${cmdText}」。`);
 }
+// /活動群組綁定（管理員專用，v202）：群組已綁定顯示綁定完成卡
+// （行程N／活動名／群組人數／綁定時間）；未綁定顯示綁定入口卡。
+// 非管理員不回應（比照 /測試，避免群組洗頻）。
+async function groupBindingInfo(env, gid) {
+  if (!gid) return null;
+  try {
+    return await env.DB.prepare(
+      `SELECT a.*, b.bound_at AS binding_bound_at, b.bound_by AS binding_bound_by,
+              g.group_name AS binding_group_name, g.member_count AS binding_member_count
+       FROM activity_group_bindings b JOIN activities a ON a.id=b.activity_id
+       LEFT JOIN group_chats g ON g.group_id=b.group_id
+       WHERE b.group_id=? ORDER BY b.bound_at DESC LIMIT 1`).bind(gid).first();
+  } catch { return null; }
+}
+function fmtTaipeiDateTime(v) {
+  const t = Date.parse(s(v));
+  if (!Number.isFinite(t)) return s(v) || "—";
+  return new Date(t).toLocaleString("zh-TW", { timeZone: "Asia/Taipei",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hour12: false });
+}
+function boundGroupFlexBubble(env, act, humanCount) {
+  const rows = [
+    ["活動", `${tripNumberLabel(act)}｜${s(act.title) || act.id}`],
+    [s(act.area) || s(act.date_text) ? "日期地點" : "", [s(act.area), s(act.date_text)].filter(Boolean).join("｜")],
+    ["群組", s(act.binding_group_name) || "本群組"],
+    ["群組人數", humanCount == null ? "查詢中（稍後再打一次）" : `${humanCount} 人`],
+    ["綁定時間", fmtTaipeiDateTime(act.binding_bound_at)],
+  ].filter(([k, v]) => k && v);
+  return { type: "bubble",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "text", text: "✅ 活動群組綁定完成", weight: "bold", size: "lg", wrap: true },
+      { type: "text", text: "此群組已綁定下列活動，群組專用指令（/調查 /點歌 /分組 /繳費）可直接使用。",
+        size: "sm", color: "#555555", wrap: true },
+      { type: "separator", margin: "md" },
+      ...rows.map(([k, v]) => ({ type: "box", layout: "horizontal", spacing: "sm", margin: "sm", contents: [
+        { type: "text", text: k, size: "sm", color: "#8a8a8a", flex: 2, wrap: true },
+        { type: "text", text: String(v).slice(0, 120), size: "sm", weight: "bold", flex: 5, wrap: true },
+      ] })),
+    ] },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "button", style: "primary", color: "#17233D", height: "sm",
+        action: { type: "uri", label: "查看活動",
+          uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
+    ] } };
+}
 async function latestCheckinRound(env, activityId) {
   try {
     const r = await env.DB.prepare(
@@ -2576,6 +2622,52 @@ async function handleLineWebhook(request, env, ctx) {
       // /行程 /調查 /點歌 /烤肉限定綁定活動，未綁定回未綁定 Flex；
       // 其餘一對一/未綁群組回進行中活動輪播/入口卡。
       const cmdName = cmd.replace(/^\//, "");
+      // /活動群組綁定（管理員專用）：非管理員無回應；群組已綁定回綁定完成 Flex，
+      // 未綁定回綁定入口卡；一對一提示到活動群組輸入。
+      if (cmd === "/活動群組綁定") {
+        const uid = s(ev.source && ev.source.userId).trim();
+        if (uid && await isManagerUser(env, uid).catch(() => false)) {
+          try {
+            const gid = ev.source && (ev.source.groupId || ev.source.roomId);
+            if (!gid) {
+              const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+              await replyFlexOrText(env, ev.replyToken, "活動群組綁定",
+                entryFlexBubble(env, { title: "🔗 活動群組綁定", hero: false,
+                  desc: "請到活動的 LINE 群組輸入「/活動群組綁定」查看綁定狀態；尚未綁定的群組會顯示綁定入口。",
+                  buttons: [{ label: "開啟群組記錄",
+                    uri: `https://liff.line.me/${liffId}/admin/group-log.html` }] }),
+                "🔗 請到活動的 LINE 群組輸入「/活動群組綁定」查看綁定狀態。");
+            } else {
+              const act = await groupBindingInfo(env, gid);
+              if (!act) {
+                await replyUnboundGroup(env, ev.replyToken, "/活動群組綁定");
+              } else {
+                let rawCount = act.binding_member_count == null
+                  ? null : Number(act.binding_member_count);
+                if (rawCount == null || !Number.isFinite(rawCount)) {
+                  const fresh = await fetchGroupSummary(env, gid).catch(() => null);
+                  if (fresh && fresh.memberCount != null) rawCount = fresh.memberCount;
+                  if (fresh && fresh.groupName && !s(act.binding_group_name)) {
+                    act.binding_group_name = fresh.groupName;
+                  }
+                }
+                const botCounts = await botCountMap(env).catch(() => ({}));
+                const human = humanMemberCount(rawCount, botCounts[gid] ?? DEFAULT_BOT_COUNT);
+                await replyFlexOrText(env, ev.replyToken, "活動群組綁定完成",
+                  boundGroupFlexBubble(env, act, human),
+                  `✅ 活動群組綁定完成\n${tripNumberLabel(act)}｜${s(act.title) || act.id}\n` +
+                  `群組人數：${human == null ? "查詢中" : human + " 人"}\n` +
+                  `綁定時間：${fmtTaipeiDateTime(act.binding_bound_at)}`);
+              }
+            }
+          } catch (e) {
+            console.error("group binding command failed", String(e && e.message || e));
+            await replyLine(env, ev.replyToken, [{ type: "text",
+              text: "⚠️ 綁定狀態讀取失敗，請稍後再輸入 /活動群組綁定。" }]);
+          }
+        }
+        continue;
+      }
       // /測試（管理員專用）：非管理員無效果、無回應（直接略過，不回任何訊息）。
       // /測試＝以綁定活動（群組中）或最近進行中活動開啟；/測試11＝指定活動；
       // /測試關閉＝關閉。開啟後 1 小時內一對一也能用群組專用指令（輸入後 1 小時失效）。
