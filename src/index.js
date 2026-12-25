@@ -1210,6 +1210,10 @@ function activityFlexBubble(env, r, token) {
   const uri = `https://liff.line.me/${liffId}/index.html?page=detail&id=${encodeURIComponent(r.id)}${token ? `&st=${encodeURIComponent(token)}` : ""}`;
   // 卡片不寫可否報名與人數（2026-12-20 Chuan 定）：狀態進活動頁點「查看報名情形」才看，
   // 分享出去的卡片也不會因人數變動過時。
+  // v200 地點連結與 /行程 原文卡同一份（activityOriginalLinkItems，連結數一致、
+  // 標籤用地點名）；群組報名連結依既有規則不進阿清旅遊卡，也不顯示報名狀態/人數。
+  const placeLinkRows = originalChipRows(
+    activityOriginalLinkItems(r).filter((it) => !isGroupInviteUri(it.uri)));
   const sub = [s(r.area), s(r.date_text)].filter(Boolean).join("｜");
   const bubble = {
     type: "bubble",
@@ -1219,6 +1223,7 @@ function activityFlexBubble(env, r, token) {
         { type: "text", text: (s(r.title) || "旅行活動").slice(0, 100), weight: "bold", size: "lg", wrap: true },
         sub ? { type: "text", text: sub.slice(0, 100), size: "sm", color: "#8a8a8a", wrap: true } : null,
         s(r.price) ? { type: "text", text: `NT$ ${s(r.price)}`, size: "md", color: "#2F7A72", weight: "bold" } : null,
+        ...placeLinkRows,
       ].filter(Boolean),
     },
     footer: {
@@ -1441,23 +1446,102 @@ function originalChip(label, uri, bg, color) {
     action: { type: "uri", label: label.slice(0, 20), uri: u },
     contents: [{ type: "text", text: label, size: "xs", weight: "bold", color, wrap: false }] };
 }
-function originalLinkChip(uri) {
-  if (/line\.me\/(R\/)?ti\/g/i.test(uri)) return originalChip("👥 加入活動群組報名", uri, "#06C755", "#FFFFFF");
-  if (/youtube\.com|youtu\.be/i.test(uri)) return originalChip("▶ YouTube 影片", uri, "#FDECEA", "#C0392B");
-  if (/maps\.app\.goo\.gl|google\.[^/]+\/maps|maps\.google\.|maps\.apple\.com/i.test(uri))
-    return originalChip("🗺 Google 地圖", uri, "#E8F0FE", "#1D4E79");
-  if (/instagram\.com/i.test(uri)) return originalChip("📷 Instagram", uri, "#FDECEA", "#C13584");
-  if (/facebook\.com|fb\.com|fb\.watch/i.test(uri)) return originalChip("📘 Facebook", uri, "#E8F0FE", "#1877F2");
-  return originalChip("🔗 開啟連結", uri, "#EEF2F7", "#1D4E79");
+function isGroupInviteUri(uri) {
+  return /line\.me\/(R\/)?ti\/g/i.test(s(uri));
 }
-// 把一段原文拆成 Flex 元件：文字保留、網址抽出變膠囊；地點段（短名＋連結）左右並排
+function originalLinkChip(uri, label) {
+  const name = s(label).trim().slice(0, 18);
+  if (isGroupInviteUri(uri)) return originalChip("👥 加入活動群組報名", uri, "#06C755", "#FFFFFF");
+  if (/youtube\.com|youtu\.be/i.test(uri))
+    return originalChip(name ? `▶ ${name}` : "▶ YouTube 影片", uri, "#FDECEA", "#C0392B");
+  if (/maps\.app\.goo\.gl|google\.[^/]+\/maps|maps\.google\.|maps\.apple\.com/i.test(uri))
+    return originalChip(name ? `🗺 ${name}` : "🗺 Google 地圖", uri, "#E8F0FE", "#1D4E79");
+  if (/instagram\.com/i.test(uri))
+    return originalChip(name ? `📷 ${name}` : "📷 Instagram", uri, "#FDECEA", "#C13584");
+  if (/facebook\.com|fb\.com|fb\.watch/i.test(uri))
+    return originalChip(name ? `📘 ${name}` : "📘 Facebook", uri, "#E8F0FE", "#1877F2");
+  if (/threads\.(com|net)/i.test(uri))
+    return originalChip(name ? `🧵 ${name}` : "🧵 Threads", uri, "#EEF2F7", "#1D4E79");
+  return originalChip(name ? `🔗 ${name}` : "🔗 開啟連結", uri, "#EEF2F7", "#1D4E79");
+}
+// v200 原文連結標籤：連結前一行是地點名稱（如「暖東峽谷」下一行 YouTube、
+// 「平溪老街」下一行地圖），膠囊改用該行文字當標籤（▶ 暖東峽谷、🗺 平溪老街），
+// 正文不再重複列地點名。同行「☆地點 連結」也一樣。群組報名連結維持既有規則：
+// 正文保留說明句、膠囊「👥 加入活動群組報名」。
+function parseOriginalSegment(seg) {
+  const cleanLabel = (t) => s(t).replace(/^☆\s*/, "").replace(/[：:]\s*$/, "").trim();
+  const labelLike = (t) => {
+    const x = cleanLabel(t);
+    return !!x && x.length <= 30 && !/→/.test(x) && !/^費用/.test(x) &&
+      !/^行程/.test(x) && !/https?:/i.test(x) && !/^第[一二三四五六七八九十百\d]+天$/.test(x);
+  };
+  const kept = [];
+  const items = [];
+  for (const line of s(seg).split(/\r?\n/)) {
+    const matches = [...line.matchAll(/https?:\/\/[^\s|｜()（）<>"']+/gi)];
+    if (!matches.length) { kept.push(line); continue; }
+    const keptParts = [];
+    let cursor = 0;
+    for (const m of matches) {
+      const uri = cleanFlexUri(m[0].replace(/[.,，。;；:：!！?？]+$/, ""));
+      const before = line.slice(cursor, m.index);
+      cursor = m.index + m[0].length;
+      if (!uri) { keptParts.push(before); continue; }
+      if (isGroupInviteUri(uri)) {
+        keptParts.push(before);
+        items.push({ uri, label: "" });
+        continue;
+      }
+      // 同行連結前文字（取最後一句）是短地點名 → 當標籤、正文移除
+      const phrase = before.split(/[。；;]/).pop();
+      if (labelLike(phrase)) {
+        keptParts.push(before.slice(0, before.length - phrase.length));
+        items.push({ uri, label: cleanLabel(phrase) });
+        continue;
+      }
+      // 連結獨占一行（或前文字不可當標籤）：看前一行保留文字
+      if (!before.trim() && kept.length && labelLike(kept[kept.length - 1])) {
+        items.push({ uri, label: cleanLabel(kept.pop()) });
+        continue;
+      }
+      keptParts.push(before);
+      items.push({ uri, label: "" });
+    }
+    keptParts.push(line.slice(cursor));
+    const rest = keptParts.join(" ").replace(/\s+/g, " ").trim();
+    if (rest && rest !== "☆") kept.push(rest);
+  }
+  const text = kept.join("\n")
+    .replace(/https?:\/\/[^\s|｜()（）<>"']+/gi, " ")
+    .replace(/\s+/g, " ").trim().replace(/[：:]\s*$/, "").trim();
+  return { text: text === "☆" ? "" : text, items };
+}
+function originalChipRows(items) {
+  const rows = [];
+  let row = [];
+  const flush = () => { if (row.length) { rows.push(row); row = []; } };
+  for (const item of items || []) {
+    const chip = originalLinkChip(item.uri, item.label);
+    if (!chip) continue;
+    if (chip.contents[0].text.length > 12) { flush(); rows.push([chip]); }
+    else { row.push(chip); if (row.length >= 2) flush(); }
+  }
+  flush();
+  return rows.map((r) => ({ type: "box", layout: "horizontal", spacing: "sm",
+    margin: "sm", contents: r }));
+}
+// 活動全部原文連結（/行程 與阿清旅遊共用同一份，連結數一致）
+function activityOriginalLinkItems(act) {
+  return originalSegments(act).flatMap((seg) => parseOriginalSegment(seg).items);
+}
+// 把一段原文拆成 Flex 元件：文字保留、網址抽出變膠囊；
+// 連結前一行地點名當膠囊標籤，正文不重複（parseOriginalSegment 已移除該行）
 function originalSegmentContents(seg, isFirst, cap) {
   const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
-  const links = extractFlexLinks(seg);
-  let text = seg.replace(/https?:\/\/[^\s|｜()（）<>"']+/gi, " ")
-    .replace(/[：:]\s*$/, "").replace(/\s+/g, " ").trim();
+  const parsed = parseOriginalSegment(seg);
+  let text = parsed.text;
   if (text.length > cap) text = text.slice(0, cap) + "…";
-  const chips = links.map(originalLinkChip).filter(Boolean);
+  const items = parsed.items;
   const out = [];
   if (isFirst) {
     if (text) out.push(txt(text.slice(0, 200), { size: "md", weight: "bold" }));
@@ -1490,17 +1574,10 @@ function originalSegmentContents(seg, isFirst, cap) {
     } else {
       out.push(dayBox("", route));
     }
-  } else if (chips.length && text.length <= 40) {
-    out.push({ type: "box", layout: "horizontal", margin: "md", alignItems: "center",
-      contents: [txt(text || "☆連結", { size: "sm", flex: 1 }),
-        { type: "box", layout: "vertical", flex: 0, spacing: "xs", contents: chips }] });
-    return out;
   } else if (text) {
     out.push(txt(text, { size: "sm", margin: "md" }));
   }
-  for (const chip of chips) {
-    out.push({ type: "box", layout: "horizontal", margin: "sm", contents: [chip] });
-  }
+  out.push(...originalChipRows(items));
   return out;
 }
 function originalSegments(act) {
@@ -2785,6 +2862,7 @@ async function handleLineWebhook(request, env, ctx) {
       }
       const tourCmd = cmd.match(/^阿清旅遊\s*(?:(\d{4})\/(\d{1,2})|(\d{1,4}))?$/);
       if (!tourCmd) continue;
+      await ensureActivityOriginalColumn(env).catch(() => {});
       let results, tourTitle = "阿清旅遊・進行中活動";
       if (tourCmd[1]) {
         const year = tourCmd[1], month = Number(tourCmd[2]);
