@@ -1212,8 +1212,9 @@ function activityFlexBubble(env, r, token) {
   // 分享出去的卡片也不會因人數變動過時。
   // v200 地點連結與 /行程 原文卡同一份（activityOriginalLinkItems，連結數一致、
   // 標籤用地點名）；群組報名連結依既有規則不進阿清旅遊卡，也不顯示報名狀態/人數。
-  const placeLinkRows = originalChipRows(
-    activityOriginalLinkItems(r).filter((it) => !isGroupInviteUri(it.uri)));
+  const placeItems = activityOriginalLinkItems(r).filter((it) => !isGroupInviteUri(it.uri));
+  const placeLinkRows = originalChipRows(placeItems.slice(0, PLACE_LINK_LIMIT));
+  const placeOverflowHint = placeLinkOverflowHint(placeItems.length - PLACE_LINK_LIMIT);
   const sub = [s(r.area), s(r.date_text)].filter(Boolean).join("｜");
   const bubble = {
     type: "bubble",
@@ -1224,6 +1225,7 @@ function activityFlexBubble(env, r, token) {
         sub ? { type: "text", text: sub.slice(0, 100), size: "sm", color: "#8a8a8a", wrap: true } : null,
         s(r.price) ? { type: "text", text: `NT$ ${s(r.price)}`, size: "md", color: "#2F7A72", weight: "bold" } : null,
         ...placeLinkRows,
+        placeOverflowHint,
       ].filter(Boolean),
     },
     footer: {
@@ -1516,6 +1518,14 @@ function parseOriginalSegment(seg) {
     .replace(/\s+/g, " ").trim().replace(/[：:]\s*$/, "").trim();
   return { text: text === "☆" ? "" : text, items };
 }
+// v201 地點連結上限 10（阿清旅遊與 /行程 原文卡一致；群組報名連結不計入）。
+// 原本無原文活動 youtube/map 各取 3 = 上限 6，改 10，超過顯示提示不默默截斷。
+const PLACE_LINK_LIMIT = 10;
+function placeLinkOverflowHint(overflow) {
+  if (!overflow) return null;
+  return { type: "text", wrap: true, size: "xs", color: "#8a8a8a", margin: "sm",
+    text: `…還有 ${overflow} 個地點連結未顯示（上限 ${PLACE_LINK_LIMIT} 個）` };
+}
 function originalChipRows(items) {
   const rows = [];
   let row = [];
@@ -1536,12 +1546,20 @@ function activityOriginalLinkItems(act) {
 }
 // 把一段原文拆成 Flex 元件：文字保留、網址抽出變膠囊；
 // 連結前一行地點名當膠囊標籤，正文不重複（parseOriginalSegment 已移除該行）
-function originalSegmentContents(seg, isFirst, cap) {
+function originalSegmentContents(seg, isFirst, cap, linkState) {
   const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
   const parsed = parseOriginalSegment(seg);
   let text = parsed.text;
   if (text.length > cap) text = text.slice(0, cap) + "…";
-  const items = parsed.items;
+  let items = parsed.items;
+  if (linkState) {
+    items = items.filter((it) => {
+      if (isGroupInviteUri(it.uri)) return true;
+      if (linkState.remaining > 0) { linkState.remaining--; return true; }
+      linkState.overflow++;
+      return false;
+    });
+  }
   const out = [];
   if (isFirst) {
     if (text) out.push(txt(text.slice(0, 200), { size: "md", weight: "bold" }));
@@ -1584,7 +1602,8 @@ function originalSegments(act) {
   const raw = s(act.original_text).trim();
   if (raw) {
     const parts = raw.split(/(?=☆)/).map((x) => x.trim()).filter(Boolean);
-    return parts.length ? parts.slice(0, 14) : [raw];
+    // 正文段落維持前 14 段；之後含連結的段落保留，讓地點連結能算到上限 10 與超過提示
+    return parts.length ? parts.filter((seg, i) => i < 14 || /https?:\/\//i.test(seg)) : [raw];
   }
   // 無原文：現有欄位組同版型（標題/費用/群組連結/行程鏈/影片與地圖連結）
   const segs = [];
@@ -1613,14 +1632,18 @@ function originalSegments(act) {
       const name = line.replace(/https?:\/\/\S+/gi, " ").replace(/\s+/g, " ").trim();
       return `☆${name || "連結"} ${links[0]}`;
     }).filter(Boolean);
-  segs.push(...labeled(act.youtube_links).slice(0, 3), ...labeled(act.map_links).slice(0, 3));
-  return segs.slice(0, 14);
+  segs.push(...labeled(act.youtube_links).slice(0, PLACE_LINK_LIMIT),
+    ...labeled(act.map_links).slice(0, PLACE_LINK_LIMIT));
+  return segs.slice(0, 40);
 }
 function originalFlexBubble(env, act, cap) {
   const contents = [];
+  const linkState = { remaining: PLACE_LINK_LIMIT, overflow: 0 };
   originalSegments(act).forEach((seg, i) => {
-    contents.push(...originalSegmentContents(seg, i === 0, cap || 800));
+    contents.push(...originalSegmentContents(seg, i === 0, cap || 800, linkState));
   });
+  const overflowHint = placeLinkOverflowHint(linkState.overflow);
+  if (overflowHint) contents.push(overflowHint);
   if (!contents.length) contents.push({ type: "text", text: "☆行程資訊準備中", size: "sm", wrap: true });
   // v183 右上角狀態：結束日 < 今天（台北）已結束，其餘進行中
   const endDate = activityEndDate(act);
