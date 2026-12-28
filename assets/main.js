@@ -1,7 +1,7 @@
 /* ASSETS_VERSION 說明：main.js／pages/*.js／register-page.js 一改，記得把下面
    這個常數的數字往上跳，並用 terser -c -m 重新打包進 10 個 HTML（index 另含 pages/poll.js） 的內嵌 script
    （index／confirm／register＋admin 7 頁），讓各頁內嵌版本一致、方便核對部署。 */
-const ASSETS_VERSION = "20261224-197";
+const ASSETS_VERSION = "20261228-209";
 
 /* ============================================================
    設定區（2026-12-16 改接 Cloudflare 第一期 API）
@@ -991,6 +991,14 @@ async function fetchAiLog(feature, status) {
   if (status) q.set("status", status);
   const qs = q.toString();
   return cfApi(`/api/admin/ai-log${qs ? "?" + qs : ""}`, { auth: true });
+}
+// /行程 列表黃底區塊高度等級 1-10（v208，管理者後台調整，存 D1）
+async function fetchSummaryLevel() {
+  return cfApi("/api/admin/itinerary-summary-level", { auth: true });
+}
+async function saveSummaryLevel(level) {
+  return cfApi("/api/admin/itinerary-summary-level",
+    { method: "PUT", auth: true, body: { level } });
 }
 async function refreshGroupLogNames() {
   return cfApi("/api/admin/group-log/refresh-names", { method: "POST", auth: true, timeoutMs: 120000, body: {} });

@@ -2090,7 +2090,7 @@ const COMMAND_GROUP_ONLY = [
   ["/繳費", "綁定活動費用與繳費資訊"],
   ["/天氣", "綁定活動期間逐日地點天氣"],
   ["/潮汐", "綁定活動期間逐日地點滿潮/乾潮"],
-  ["/拍銀河", "AI 評估綁定活動拍銀河與星空可行性"],
+  ["/拍星星", "AI 評估綁定活動拍銀河與星空可行性"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -2217,7 +2217,7 @@ async function geocodePlace(name) {
     try {
       const resp = await fetch("https://geocoding-api.open-meteo.com/v1/search?name=" +
         encodeURIComponent(variant) + "&count=1&language=zh&countryCode=TW&format=json",
-        { signal: AbortSignal.timeout(8000) });
+        { signal: AbortSignal.timeout(6000) });
       if (resp.ok) {
         const j = await resp.json();
         const r = j && j.results && j.results[0];
@@ -2246,8 +2246,8 @@ async function activityWeather(act) {
   const today = todayTaipei();
   const horizon = new Date(Date.parse(today) + 15 * 86400000).toISOString().slice(0, 10);
   if (start > horizon) return { error: `活動 ${start} 還太遠，天氣預報約出發前 15 天才開放，出發前再打 /天氣。` };
-  const rows = [];
-  for (let i = 0; i < days; i++) {
+  // 逐日平行查詢（v209）：串行 4 天外部 API 拖慢 webhook，LINE 逾時斷線會取消處理導致無回覆
+  const rows = await Promise.all(Array.from({ length: days }, async (_, i) => {
     const date = new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10);
     const place = dayPlaceName(act, i);
     const geo = place ? await geocodePlace(place) : null;
@@ -2258,7 +2258,7 @@ async function activityWeather(act) {
           "&longitude=" + geo.lon +
           "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
           "&timezone=Asia%2FTaipei&start_date=" + date + "&end_date=" + date,
-          { signal: AbortSignal.timeout(8000) });
+          { signal: AbortSignal.timeout(6000) });
         if (resp.ok) {
           const j = await resp.json();
           const dly = j && j.daily;
@@ -2271,8 +2271,8 @@ async function activityWeather(act) {
         }
       } catch {}
     }
-    rows.push({ date, place: place || s(act.area), w });
-  }
+    return { date, place: place || s(act.area), w };
+  }));
   return { rows };
 }
 function weatherFlexBubble(env, act, rows) {
@@ -2337,8 +2337,7 @@ async function activityTide(act) {
   const start = s(act.event_date).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return { error: "此活動尚未設定日期，無法查潮汐。" };
   const days = Math.min(10, Math.max(1, activityDayCount(act) || 1));
-  const rows = [];
-  for (let i = 0; i < days; i++) {
+  const rows = await Promise.all(Array.from({ length: days }, async (_, i) => {
     const date = new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10);
     const place = dayPlaceName(act, i);
     const geo = place ? await geocodePlace(place) : null;
@@ -2350,7 +2349,7 @@ async function activityTide(act) {
         const resp = await fetch("https://marine-api.open-meteo.com/v1/marine?latitude=" + geo.lat +
           "&longitude=" + geo.lon + "&hourly=sea_level_height_msl" +
           "&timezone=Asia%2FTaipei&start_date=" + d0 + "&end_date=" + d1,
-          { signal: AbortSignal.timeout(8000) });
+          { signal: AbortSignal.timeout(6000) });
         if (resp.ok) {
           const j = await resp.json();
           const times = (j.hourly && j.hourly.time) || [];
@@ -2375,8 +2374,8 @@ async function activityTide(act) {
         }
       } catch {}
     }
-    rows.push({ date, place: place || s(act.area), tides });
-  }
+    return { date, place: place || s(act.area), tides };
+  }));
   return { rows };
 }
 function tideFlexBubble(env, act, rows) {
@@ -2448,7 +2447,7 @@ async function nightCloudAvg(place, date) {
     const next = new Date(Date.parse(date) + 86400000).toISOString().slice(0, 10);
     const resp = await fetch("https://api.open-meteo.com/v1/forecast?latitude=" + geo.lat +
       "&longitude=" + geo.lon + "&hourly=cloud_cover&timezone=Asia%2FTaipei" +
-      "&start_date=" + date + "&end_date=" + next, { signal: AbortSignal.timeout(8000) });
+      "&start_date=" + date + "&end_date=" + next, { signal: AbortSignal.timeout(6000) });
     if (!resp.ok) return null;
     const j = await resp.json();
     const times = (j.hourly && j.hourly.time) || [];
@@ -2473,15 +2472,14 @@ async function galaxyPrompt(env, act) {
   let weatherData = "";
   const w = await activityWeather(act).catch(() => null);
   if (w && w.rows) {
-    const lines = [];
-    for (const r of w.rows) {
+    const lines = await Promise.all(w.rows.map(async (r) => {
       const cond = r.w ? (WMO_ZH[r.w.code] || ["", "—"])[1] : "預報未開放";
       const cloud = await nightCloudAvg(r.place, r.date);
-      lines.push(`${r.date} ${r.place}：${cond}` +
+      return `${r.date} ${r.place}：${cond}` +
         (r.w ? ` ${r.w.tmin}～${r.w.tmax}°C 降雨${r.w.rain == null ? "—" : r.w.rain + "%"}` : "") +
         (cloud == null ? "" : ` 夜間(18-05時)平均雲量約${cloud}%`) +
-        `；${moonPhaseInfo(r.date)}`);
-    }
+        `；${moonPhaseInfo(r.date)}`;
+    }));
     weatherData = lines.join("\n");
   }
   const template = `請根據以下從資料庫讀取的行程資料，評估這趟旅程拍攝銀河與星空的可行性：
@@ -2513,7 +2511,7 @@ async function geminiGalaxy(env, act) {
   const apiKey = geminiPhotoKey(env);
   if (!apiKey.key) throw new ApiError(503, "AI 評估尚未啟用（未設定 GEMINI_API_KEY）");
   if (await aiQuotaUsed(env, ["galaxy"]) >= GALAXY_DAILY_LIMIT)
-    throw new ApiError(429, `今日拍銀河 AI 評估額度 ${GALAXY_DAILY_LIMIT} 次已用完（台北16:00重置），請明天再打 /拍銀河`);
+    throw new ApiError(429, `今日拍銀河 AI 評估額度 ${GALAXY_DAILY_LIMIT} 次已用完（台北16:00重置），請明天再打 /拍星星`);
   const prompt = await galaxyPrompt(env, act);
   const parts = [{ text: prompt }];
   const model = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
@@ -2531,15 +2529,15 @@ async function geminiGalaxy(env, act) {
       const errText = await res.text().catch(() => "");
       await logAiRequest(env, "galaxy", model, res.status === 429 ? "429" : "error",
         res.status, startedAt, parts, errText.slice(0, 160), apiKey.label);
-      if (res.status === 429) throw new ApiError(429, "AI 免費額度用完（台北16:00重置），請稍後再打 /拍銀河");
-      throw new ApiError(502, "AI 評估失敗（HTTP " + res.status + "），請稍後再打 /拍銀河");
+      if (res.status === 429) throw new ApiError(429, "AI 免費額度用完（台北16:00重置），請稍後再打 /拍星星");
+      throw new ApiError(502, "AI 評估失敗（HTTP " + res.status + "），請稍後再打 /拍星星");
     }
     await logAiRequest(env, "galaxy", model, "success", res.status, startedAt, parts, "", apiKey.label);
     const r = await res.json();
     const cand = (r.candidates || [])[0];
     const text = ((cand && cand.content && cand.content.parts) || [])
       .map((x) => x.text || "").join("").trim();
-    if (!text) throw new ApiError(502, "AI 沒有回傳評估結果，請稍後再打 /拍銀河");
+    if (!text) throw new ApiError(502, "AI 沒有回傳評估結果，請稍後再打 /拍星星");
     try {
       await env.DB.prepare("INSERT OR REPLACE INTO galaxy_cache (activity_id,result,created_at) VALUES (?,?,?)")
         .bind(act.id, text, new Date().toISOString()).run();
@@ -2549,14 +2547,14 @@ async function geminiGalaxy(env, act) {
     if (e instanceof ApiError) throw e;
     await logAiRequest(env, "galaxy", model, "error", 0, startedAt, parts,
       String(e && e.message || e), apiKey.label);
-    throw new ApiError(502, "AI 評估失敗或逾時，請稍後再打 /拍銀河");
+    throw new ApiError(502, "AI 評估失敗或逾時，請稍後再打 /拍星星");
   } finally { clearTimeout(timer); }
 }
 function galaxyFlexBubble(env, act, result) {
   const lines = s(result.text).split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 60);
   const contents = [
     { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
-      { type: "text", text: `🌌 ${tripNumberLabel(act)} 拍銀河評估`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true },
+      { type: "text", text: `🌌 ${tripNumberLabel(act)} 拍星星評估`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true },
       { type: "text", text: "AI 依行程＋天氣預報評估" + (result.cached ? "（6 小時內快取）" : ""),
         size: "sm", color: "#BECDE6", wrap: true },
     ] },
@@ -3056,6 +3054,10 @@ async function handleLineWebhook(request, env, ctx) {
     return [e.type, e.message?.type || "", s(e.source?.type) || "?",
       s(e.mode) || "-", e.replyToken ? "rt=1" : "rt=0", cmd].join(":");
   }).join(","));
+  // v209：先回 200、事件背景處理。/天氣 /潮汐 /拍星星 要打外部 API，
+  // 若等處理完才回應，LINE webhook 逾時斷線會取消 Worker，指令無回覆
+  // （診斷只看到 events、無 reply_fail）。replyToken 約 1 分鐘有效，背景回覆仍可。
+  const processEvents = (async () => {
   for (const ev of payload.events || []) {
     try {
       // bot 進群/發言者/成員進出記錄（不記訊息內容）；表未建或失敗不影響指令與 200
@@ -3167,7 +3169,7 @@ async function handleLineWebhook(request, env, ctx) {
               const numLabel = (s(act.id).match(/(\d+)$/) || [])[1];
               await replyLine(env, ev.replyToken, [{ type: "text", text:
                 `🧪 測試模式已開啟（1 小時，${new Date(expiresAt).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false })} 到期）\n測試活動：${numLabel ? "行程" + Number(numLabel) + " " : ""}${s(act.title) || act.id}\n` +
-                "現在到一對一聊天室也能用群組專用指令：/調查、/點歌、/分組、/繳費（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
+                "現在到一對一聊天室也能用群組專用指令：/調查、/點歌、/分組、/繳費、/天氣、/潮汐、/拍星星（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
                 "切換活動：/測試編號（如 /測試19）；關閉：/測試關閉" }]);
             }
           } catch (e) {
@@ -3351,8 +3353,8 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      // /潮汐 /拍銀河：綁定活動群組專用（/測試 模式一對一可用）
-      if (cmd === "/潮汐" || cmd === "/拍銀河") {
+      // /潮汐 /拍星星（舊名 /拍銀河 相容）：綁定活動群組專用（/測試 模式一對一可用）
+      if (cmd === "/潮汐" || cmd === "/拍星星" || cmd === "/拍銀河") {
         let boundAct = null;
         try {
           boundAct = await effectiveBoundActivity(env, ev);
@@ -3373,9 +3375,9 @@ async function handleLineWebhook(request, env, ctx) {
             } else {
               const result = await geminiGalaxy(env, act);
               await replyFlexOrText(env, ev.replyToken,
-                `${tripNumberLabel(act)} 拍銀河評估`.slice(0, 100),
+                `${tripNumberLabel(act)} 拍星星評估`.slice(0, 100),
                 galaxyFlexBubble(env, act, result),
-                `🌌 ${tripNumberLabel(act)} 拍銀河評估\n` + s(result.text).slice(0, 4500));
+                `🌌 ${tripNumberLabel(act)} 拍星星評估\n` + s(result.text).slice(0, 4500));
             }
           }
         } catch (e) {
@@ -3383,7 +3385,7 @@ async function handleLineWebhook(request, env, ctx) {
           await replyLine(env, ev.replyToken, [{ type: "text",
             text: (e instanceof ApiError ? "🌌 " + e.message
               : cmd === "/潮汐" ? "🌊 潮汐查詢失敗，請稍後再輸入 /潮汐。"
-              : "🌌 拍銀河評估失敗，請稍後再輸入 /拍銀河。") }]);
+              : "🌌 拍星星評估失敗，請稍後再輸入 /拍星星。") }]);
         }
         continue;
       }
@@ -3562,6 +3564,8 @@ async function handleLineWebhook(request, env, ctx) {
         [ev.type, s(ev.source?.type), String(err && err.message || err)].join(":"));
     }
   }
+  })();
+  if (ctx && ctx.waitUntil) ctx.waitUntil(processEvents); else await processEvents;
   return json({ ok: true });
 }
 
