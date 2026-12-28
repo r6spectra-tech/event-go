@@ -2090,7 +2090,8 @@ const COMMAND_GROUP_ONLY = [
   ["/繳費", "綁定活動費用與繳費資訊"],
   ["/天氣", "綁定活動期間逐日地點天氣"],
   ["/潮汐", "綁定活動逐日滿潮/乾潮＋海象浪高風向（/海象 同義）"],
-  ["/拍星空", "AI 評估拍銀河星空＋日落月出月落（/拍星星 /星星 /星空 /銀河 同義）"],
+  ["/拍星空", "AI 評估拍銀河星空＋日落月出月落（/拍星星 /星星 /星空 /銀河 同義）；先回處理中，完成後打 /查星空 取結果"],
+  ["/查星空", "取回 /拍星空 評估結果（處理中會提示稍後再查）"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -2300,6 +2301,9 @@ function queryTimeFooterText(at, cached) {
 // /天氣 /潮汐 /拍星空：每活動每指令 4 小時冷卻，冷卻內回留底結果
 const QUERY_COOLDOWN_MS = 4 * 3600000;
 const QUERY_QUICK_REPLY = { items: ["/天氣","/潮汐","/拍星空"].map((c) => ({
+  type: "action", action: { type: "message", label: c, text: c } })) };
+// 拍星空處理中/結果卡 quick reply：/查星空 取回留底結果
+const GALAXY_QUICK_REPLY = { items: ["/查星空","/天氣","/潮汐","/拍星空"].map((c) => ({
   type: "action", action: { type: "message", label: c, text: c } })) };
 async function queryCacheGet(env, actId, cmd) {
   try {
@@ -2863,6 +2867,82 @@ async function geminiGalaxy(env, act, bypassCooldown) {
       String(e && e.message || e), apiKey.label);
     throw new ApiError(502, "AI 評估失敗或逾時，請稍後再打 /拍星空");
   } finally { clearTimeout(timer); }
+}
+// /拍星空 非同步工作（v214）：AI 慢（天氣+雲量+Gemini 可逾 replyToken 約 1 分鐘、
+// waitUntil 也可能被取消，13:45/13:49 實機無回覆且無 reply_fail）。改先文字回
+// 「正在處理」+quick reply /查星空，結果留底 galaxy_jobs/galaxy_cache，/查星空 取回；
+// 背景 waitUntil 先跑、每分鐘 cron 接手 pending/逾時 running，雙保險不消失。
+async function ensureGalaxyJobTable(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS galaxy_jobs
+    (activity_id TEXT PRIMARY KEY, status TEXT, result TEXT, error TEXT,
+     requested_at TEXT, started_at TEXT, finished_at TEXT)`).run();
+}
+async function galaxyJobGet(env, actId) {
+  try {
+    await ensureGalaxyJobTable(env);
+    return await env.DB.prepare("SELECT * FROM galaxy_jobs WHERE activity_id=?").bind(actId).first();
+  } catch { return null; }
+}
+async function galaxyCacheGet(env, actId) {
+  try {
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS galaxy_cache
+      (activity_id TEXT PRIMARY KEY, result TEXT, created_at TEXT)`).run();
+    const hit = await env.DB.prepare("SELECT * FROM galaxy_cache WHERE activity_id=?").bind(actId).first();
+    if (hit && hit.result && Date.now() - Date.parse(hit.created_at) < QUERY_COOLDOWN_MS)
+      return { text: hit.result, pages: parseGalaxyPages(hit.result), cached: true, at: hit.created_at };
+  } catch {}
+  return null;
+}
+// 建立/重用工作：已 pending/running（未逾時）回 existing，不重複燒 AI 額度
+async function galaxyJobStart(env, actId) {
+  await ensureGalaxyJobTable(env);
+  const cur = await galaxyJobGet(env, actId);
+  if (cur && (cur.status === "pending" ||
+      (cur.status === "running" && Date.now() - Date.parse(cur.started_at || cur.requested_at) < 150000)))
+    return { job: cur, existing: true };
+  const at = new Date().toISOString();
+  await env.DB.prepare(`INSERT OR REPLACE INTO galaxy_jobs
+    (activity_id,status,result,error,requested_at,started_at,finished_at)
+    VALUES (?,'pending',NULL,NULL,?,NULL,NULL)`).bind(actId, at).run();
+  return { job: await galaxyJobGet(env, actId), existing: false };
+}
+async function runGalaxyJob(env, actId) {
+  await ensureGalaxyJobTable(env);
+  const stale = new Date(Date.now() - 150000).toISOString();
+  const claim = await env.DB.prepare(`UPDATE galaxy_jobs SET status='running',started_at=?
+    WHERE activity_id=? AND (status='pending' OR (status='running' AND started_at<?))`)
+    .bind(new Date().toISOString(), actId, stale).run();
+  if (!claim.meta || !claim.meta.changes) return false; // 已被別人接手/已完成
+  const t0 = Date.now();
+  await logWebhookDiag(env, "galaxy_start", actId);
+  try {
+    const act = await getActivityRow(env, actId);
+    if (!act) throw new ApiError(404, "活動不存在");
+    await ensureActivityOriginalColumn(env).catch(() => {});
+    const result = await geminiGalaxy(env, act, true);
+    result.astro = await activityAstro(act).catch(() => []);
+    const stored = JSON.stringify({ text: result.text, at: result.at, astro: result.astro });
+    await env.DB.prepare(`UPDATE galaxy_jobs SET status='done',result=?,error=NULL,finished_at=?
+      WHERE activity_id=?`).bind(stored, new Date().toISOString(), actId).run();
+    await logWebhookDiag(env, "galaxy_done", actId + " " + (Date.now() - t0) + "ms");
+    return true;
+  } catch (e) {
+    const msg = e instanceof ApiError ? e.message : "AI 評估失敗或逾時，請稍後再打 /拍星空";
+    await env.DB.prepare(`UPDATE galaxy_jobs SET status='error',error=?,finished_at=?
+      WHERE activity_id=?`).bind(msg, new Date().toISOString(), actId).run().catch(() => {});
+    await logWebhookDiag(env, "galaxy_error", actId + " " + (Date.now() - t0) + "ms " + msg);
+    return false;
+  }
+}
+// cron 接手：waitUntil 被取消留下的 pending/逾時 running 工作
+async function processGalaxyJobs(env) {
+  try {
+    await ensureGalaxyJobTable(env);
+    const stale = new Date(Date.now() - 150000).toISOString();
+    const { results } = await env.DB.prepare(`SELECT activity_id FROM galaxy_jobs
+      WHERE status='pending' OR (status='running' AND started_at<?) LIMIT 3`).bind(stale).all();
+    for (const r of results || []) await runGalaxyJob(env, r.activity_id);
+  } catch (e) { console.error("galaxy jobs cron failed", String(e && e.message || e)); }
 }
 function galaxyFlexCarousel(env, act, result) {
   let pages;
@@ -3710,7 +3790,7 @@ async function handleLineWebhook(request, env, ctx) {
         continue;
       }
       // /潮汐（/海象 同義）/拍星空（/拍星星 /星星 /星空 /銀河 同義）：綁定活動群組專用（/測試 模式一對一可用）
-      if (["/潮汐", "/海象", "/拍星空", "/拍星星", "/星星", "/星空", "/銀河"].includes(cmd)) {
+      if (["/潮汐", "/海象", "/拍星空", "/拍星星", "/星星", "/星空", "/銀河", "/查星空"].includes(cmd)) {
         let boundAct = null;
         try {
           boundAct = await effectiveBoundActivity(env, ev);
@@ -3735,17 +3815,65 @@ async function handleLineWebhook(request, env, ctx) {
                   tideText(act, result.rows) + "\n" + seaText(result) + "\n" + queryTimeTaipei(meta.at, meta.cached),
                   QUERY_QUICK_REPLY);
               }
+            } else if (cmd === "/查星空") {
+              // 取回留底結果；還在算提示稍後再查，失敗提示重打
+              const job = await galaxyJobGet(env, act.id);
+              let result = null;
+              if (job && job.status === "done" && job.result) {
+                try { const d = JSON.parse(job.result);
+                  result = { text: d.text, pages: parseGalaxyPages(d.text), astro: d.astro || [],
+                    at: d.at, cached: Date.now() - Date.parse(d.at) > 5 * 60000 }; } catch {}
+              }
+              if (!result) result = await galaxyCacheGet(env, act.id);
+              if (result) {
+                if (!result.astro || !result.astro.length)
+                  result.astro = await activityAstro(act).catch(() => []);
+                await replyFlexOrText(env, ev.replyToken,
+                  `${tripNumberLabel(act)} 拍星空評估`.slice(0, 100),
+                  galaxyFlexCarousel(env, act, result),
+                  `🌌 ${tripNumberLabel(act)} 拍星空評估\n` +
+                    astroSections(result.astro).map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n") + "\n" +
+                    galaxyResultText(result).slice(0, 4000) +
+                    "\n" + queryTimeTaipei(result.at, result.cached),
+                  GALAXY_QUICK_REPLY);
+              } else if (job && (job.status === "pending" || job.status === "running")) {
+                await replyLine(env, ev.replyToken, [{ type: "text",
+                  text: "🌌 拍星空評估還在處理中，請稍等約 1 分鐘再按下方「/查星空」取結果。",
+                  quickReply: GALAXY_QUICK_REPLY }]);
+              } else if (job && job.status === "error") {
+                await replyLine(env, ev.replyToken, [{ type: "text",
+                  text: "🌌 " + (job.error || "拍星空評估失敗") + "\n請再打 /拍星空 重新查詢。",
+                  quickReply: GALAXY_QUICK_REPLY }]);
+              } else {
+                await replyLine(env, ev.replyToken, [{ type: "text",
+                  text: "🌌 目前沒有拍星空評估結果，請先打 /拍星空 查詢。",
+                  quickReply: GALAXY_QUICK_REPLY }]);
+              }
             } else {
-              const result = await geminiGalaxy(env, act, bypassCooldown);
-              result.astro = await activityAstro(act).catch(() => []);
-              await replyFlexOrText(env, ev.replyToken,
-                `${tripNumberLabel(act)} 拍星空評估`.slice(0, 100),
-                galaxyFlexCarousel(env, act, result),
-                `🌌 ${tripNumberLabel(act)} 拍星空評估\n` +
-                  astroSections(result.astro).map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n") + "\n" +
-                  galaxyResultText(result).slice(0, 4000) +
-                  "\n" + queryTimeTaipei(result.at, result.cached),
-                QUERY_QUICK_REPLY);
+              // 冷卻內（綁定群組）直接回留底 Flex；需重查時先文字回處理中，
+              // 背景計算存留底，/查星空 取回（AI 慢不再卡 replyToken/waitUntil）
+              const cached = bypassCooldown ? null : await galaxyCacheGet(env, act.id);
+              if (cached) {
+                cached.astro = await activityAstro(act).catch(() => []);
+                await replyFlexOrText(env, ev.replyToken,
+                  `${tripNumberLabel(act)} 拍星空評估`.slice(0, 100),
+                  galaxyFlexCarousel(env, act, cached),
+                  `🌌 ${tripNumberLabel(act)} 拍星空評估\n` +
+                    astroSections(cached.astro).map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n") + "\n" +
+                    galaxyResultText(cached).slice(0, 4000) +
+                    "\n" + queryTimeTaipei(cached.at, true),
+                  GALAXY_QUICK_REPLY);
+              } else {
+                const { existing } = await galaxyJobStart(env, act.id);
+                await replyLine(env, ev.replyToken, [{ type: "text",
+                  text: existing
+                    ? "🌌 拍星空評估正在處理中，不用重複查詢。約 1 分鐘後按下方「/查星空」取結果。"
+                    : "🌌 正在處理你的查詢（AI 評估約需數十秒），完成後按下方「/查星空」取結果。",
+                  quickReply: GALAXY_QUICK_REPLY }]);
+                // 回覆已送出，同一背景工作接著算；若被取消，cron 會接手 pending 工作
+                await runGalaxyJob(env, act.id)
+                  .catch((e) => console.error("galaxy job failed", String(e && e.message || e)));
+              }
             }
           }
         } catch (e) {
@@ -6393,6 +6521,8 @@ export default {
     ctx.waitUntil(ensureTelegramWebhook(env,
       env.TELEGRAM_WEBHOOK_ORIGIN || "https://event-go.r6spectra.workers.dev"));
     ctx.waitUntil(cleanupExpiredAnon(env).catch(()=>{}));
+    // 拍星空非同步工作：waitUntil 被取消的 pending/逾時 running 由 cron 接手算完存留底
+    ctx.waitUntil(processGalaxyJobs(env));
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
