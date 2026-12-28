@@ -2068,6 +2068,8 @@ const COMMAND_GROUP_ONLY = [
   ["/分組1", "第 1 組組隊情形（數字換組別，如 /分組2、/分組 2）"],
   ["/繳費", "綁定活動費用與繳費資訊"],
   ["/天氣", "綁定活動期間逐日地點天氣"],
+  ["/潮汐", "綁定活動期間逐日地點滿潮/乾潮"],
+  ["/拍銀河", "AI 評估綁定活動拍銀河與星空可行性"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -2306,6 +2308,255 @@ function weatherText(act, rows) {
     const cond = WMO_ZH[r.w.code] || ["🌡️", "—"];
     return `${label}：${cond[0]} ${cond[1]} ${r.w.tmin}～${r.w.tmax}°C 降雨 ${r.w.rain == null ? "—" : r.w.rain + "%"}`;
   }).join("\n");
+}
+// /潮汐（v205）：綁定活動逐日地點潮汐。Open-Meteo Marine 免費 API
+// hourly sea_level_height_msl（相對平均海平面潮高 m），逐時取極值＋拋物線內插
+// 推滿潮/乾潮時間與潮高。近海估算，卡上註明對照氣象署。
+async function activityTide(act) {
+  const start = s(act.event_date).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return { error: "此活動尚未設定日期，無法查潮汐。" };
+  const days = Math.min(10, Math.max(1, activityDayCount(act) || 1));
+  const rows = [];
+  for (let i = 0; i < days; i++) {
+    const date = new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10);
+    const place = dayPlaceName(act, i);
+    const geo = place ? await geocodePlace(place) : null;
+    let tides = null;
+    if (geo) {
+      try {
+        const d0 = new Date(Date.parse(date) - 86400000).toISOString().slice(0, 10);
+        const d1 = new Date(Date.parse(date) + 86400000).toISOString().slice(0, 10);
+        const resp = await fetch("https://marine-api.open-meteo.com/v1/marine?latitude=" + geo.lat +
+          "&longitude=" + geo.lon + "&hourly=sea_level_height_msl" +
+          "&timezone=Asia%2FTaipei&start_date=" + d0 + "&end_date=" + d1,
+          { signal: AbortSignal.timeout(8000) });
+        if (resp.ok) {
+          const j = await resp.json();
+          const times = (j.hourly && j.hourly.time) || [];
+          const vals = (j.hourly && j.hourly.sea_level_height_msl) || [];
+          tides = [];
+          for (let k = 1; k < vals.length - 1; k++) {
+            if (vals[k] == null || vals[k - 1] == null || vals[k + 1] == null) continue;
+            const isHigh = vals[k] >= vals[k - 1] && vals[k] > vals[k + 1];
+            const isLow = vals[k] <= vals[k - 1] && vals[k] < vals[k + 1];
+            if (!isHigh && !isLow) continue;
+            if (!String(times[k]).startsWith(date)) continue;
+            // 拋物線內插極值時刻（小時偏移）與潮高
+            const denom = vals[k - 1] - 2 * vals[k] + vals[k + 1];
+            const off = denom ? 0.5 * (vals[k - 1] - vals[k + 1]) / denom : 0;
+            const mins = Math.round((Number(String(times[k]).slice(11, 13)) + off) * 60);
+            const hh = String(Math.floor(((mins % 1440) + 1440) % 1440 / 60)).padStart(2, "0");
+            const mm = String(((mins % 60) + 60) % 60).padStart(2, "0");
+            const hgt = vals[k] - 0.25 * (vals[k - 1] - vals[k + 1]) * off;
+            tides.push({ type: isHigh ? "滿潮" : "乾潮", time: `${hh}:${mm}`,
+              height: Math.round(hgt * 100) / 100 });
+          }
+        }
+      } catch {}
+    }
+    rows.push({ date, place: place || s(act.area), tides });
+  }
+  return { rows };
+}
+function tideFlexBubble(env, act, rows) {
+  const wk = ["日","一","二","三","四","五","六"];
+  const dayNames = ["第一天","第二天","第三天","第四天","第五天","第六天","第七天","第八天","第九天","第十天"];
+  const contents = [
+    { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
+      { type: "text", text: `🌊 ${tripNumberLabel(act)} 潮汐`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true },
+      { type: "text", text: [s(act.area), s(act.date_text)].filter(Boolean).join("｜") || s(act.event_date).slice(0, 10),
+        size: "sm", color: "#BECDE6", wrap: true },
+    ] },
+    { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
+      { type: "text", text: (s(act.title) || act.id).slice(0, 60), weight: "bold", size: "md", wrap: true },
+      ...rows.map((r, i) => {
+        const d = new Date(Date.parse(r.date) + 8 * 3600000);
+        const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}（${wk[d.getUTCDay()]}）`;
+        return { type: "box", layout: "vertical", backgroundColor: "#F6F1E7",
+          cornerRadius: "12px", paddingAll: "12px", margin: "sm", contents: [
+          { type: "box", layout: "horizontal", contents: [
+            { type: "text", text: label, weight: "bold", size: "md", wrap: true, flex: 3 },
+            { type: "text", text: `${dayNames[i] || ""}・${r.place}`, size: "sm",
+              color: "#64748B", align: "end", wrap: true, flex: 4 },
+          ] },
+          ...(r.tides && r.tides.length ? r.tides.map((td) => ({
+            type: "text", wrap: true, size: "md", margin: "xs",
+            color: td.type === "滿潮" ? "#2F7A72" : "#BE3C28",
+            text: `${td.type} ${td.time}（${td.height.toFixed(2)}m）` }))
+            : [{ type: "text", text: "潮汐資料未開放", size: "md", color: "#94A3B8", margin: "xs", wrap: true }]),
+        ] };
+      }),
+      { type: "text", text: "近海估算值（Open-Meteo），趕海/玩水請再對照中央氣象署潮汐預報。",
+        size: "xs", color: "#94A3B8", margin: "md", wrap: true },
+    ] },
+  ];
+  return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents },
+    footer: { type: "box", layout: "vertical", contents: [
+      { type: "button", style: "primary", color: "#17233D", height: "sm",
+        action: { type: "uri", label: "查看活動",
+          uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
+    ] } };
+}
+function tideText(act, rows) {
+  const wk = ["日","一","二","三","四","五","六"];
+  return `🌊 ${tripNumberLabel(act)} 潮汐｜${s(act.title) || act.id}\n` + rows.map((r) => {
+    const d = new Date(Date.parse(r.date) + 8 * 3600000);
+    const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}（${wk[d.getUTCDay()]}）${r.place}`;
+    if (!r.tides || !r.tides.length) return `${label}：潮汐資料未開放`;
+    return `${label}：` + r.tides.map((td) => `${td.type} ${td.time}（${td.height.toFixed(2)}m）`).join("、");
+  }).join("\n") + "\n近海估算值，趕海/玩水請對照中央氣象署。";
+}
+// /拍銀河（v205）：Chuan 描述詞模板帶行程+天氣，Gemini 評估銀河星空可行性。
+// 額度：用緩衝額度，每日上限 20 次（feature=galaxy 記 ai_request_log）；
+// 同活動結果快取 6 小時，重複打不燒額度。模型 Flash-Lite（免費約500/日）。
+const GALAXY_DAILY_LIMIT = 20;
+function moonPhaseInfo(dateStr) {
+  const synodic = 29.53058867;
+  const known = Date.UTC(2000, 0, 6, 18, 14); // 已知新月
+  const age = (((Date.parse(dateStr) - known) / 86400000) % synodic + synodic) % synodic;
+  const illum = Math.round((1 - Math.cos(2 * Math.PI * age / synodic)) / 2 * 100);
+  const names = [[1.8,"新月"],[5.5,"眉月"],[9.2,"上弦月"],[12.9,"盈凸月"],[16.6,"滿月"],
+    [20.3,"虧凸月"],[24,"下弦月"],[27.7,"殘月"],[99,"新月"]];
+  const name = names.find(([lim]) => age < lim)[1];
+  return `月齡 ${age.toFixed(1)} 天・${name}・照亮約 ${illum}%`;
+}
+async function nightCloudAvg(place, date) {
+  const geo = place ? await geocodePlace(place) : null;
+  if (!geo) return null;
+  try {
+    const next = new Date(Date.parse(date) + 86400000).toISOString().slice(0, 10);
+    const resp = await fetch("https://api.open-meteo.com/v1/forecast?latitude=" + geo.lat +
+      "&longitude=" + geo.lon + "&hourly=cloud_cover&timezone=Asia%2FTaipei" +
+      "&start_date=" + date + "&end_date=" + next, { signal: AbortSignal.timeout(8000) });
+    if (!resp.ok) return null;
+    const j = await resp.json();
+    const times = (j.hourly && j.hourly.time) || [];
+    const vals = (j.hourly && j.hourly.cloud_cover) || [];
+    const picked = [];
+    times.forEach((tm, k) => {
+      const hr = Number(String(tm).slice(11, 13));
+      const onDate = String(tm).startsWith(date);
+      if ((onDate && hr >= 18) || (!onDate && hr < 5)) {
+        if (vals[k] != null) picked.push(vals[k]);
+      }
+    });
+    if (!picked.length) return null;
+    return Math.round(picked.reduce((a, b) => a + b, 0) / picked.length);
+  } catch { return null; }
+}
+async function galaxyPrompt(env, act) {
+  const raw = s(act.original_text).trim();
+  const dayTexts = dayRawTexts(act).map((x) => s(x).trim()).filter(Boolean);
+  const itinerary = (raw || dayTexts.map((x, i) => `第${i + 1}天：${x}`).join("\n") ||
+    s(act.itinerary) || s(act.title)).slice(0, 6000);
+  let weatherData = "";
+  const w = await activityWeather(act).catch(() => null);
+  if (w && w.rows) {
+    const lines = [];
+    for (const r of w.rows) {
+      const cond = r.w ? (WMO_ZH[r.w.code] || ["", "—"])[1] : "預報未開放";
+      const cloud = await nightCloudAvg(r.place, r.date);
+      lines.push(`${r.date} ${r.place}：${cond}` +
+        (r.w ? ` ${r.w.tmin}～${r.w.tmax}°C 降雨${r.w.rain == null ? "—" : r.w.rain + "%"}` : "") +
+        (cloud == null ? "" : ` 夜間(18-05時)平均雲量約${cloud}%`) +
+        `；${moonPhaseInfo(r.date)}`);
+    }
+    weatherData = lines.join("\n");
+  }
+  const template = `請根據以下從資料庫讀取的行程資料，評估這趟旅程拍攝銀河與星空的可行性：
+
+【行程資料】
+{{ITINERARY_DATA}}
+
+（選填：若後端有額外抓取即時氣象 API，可附在下方；若無請留空）
+【參考天氣預報】
+{{WEATHER_DATA}}
+
+請依照系統指示，輸出：
+1. 整體可行性結論（含最大優勢與最大限制）
+2. 拍銀河各項條件評估表（請直接分析行程內的景點）
+3. 實務建議與拍攝對策（列出最有機會的時段與點位）`;
+  return template.replace("{{ITINERARY_DATA}}", itinerary)
+    .replace("{{WEATHER_DATA}}", weatherData || "（無）");
+}
+async function geminiGalaxy(env, act) {
+  // 快取 6 小時
+  try {
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS galaxy_cache
+      (activity_id TEXT PRIMARY KEY, result TEXT, created_at TEXT)`).run();
+    const hit = await env.DB.prepare("SELECT * FROM galaxy_cache WHERE activity_id=?")
+      .bind(act.id).first();
+    if (hit && hit.result && Date.now() - Date.parse(hit.created_at) < 6 * 3600000)
+      return { text: hit.result, cached: true };
+  } catch (e) { console.log("galaxy cache read failed", String(e && e.message || e)); }
+  const apiKey = geminiPhotoKey(env);
+  if (!apiKey.key) throw new ApiError(503, "AI 評估尚未啟用（未設定 GEMINI_API_KEY）");
+  if (await aiQuotaUsed(env, ["galaxy"]) >= GALAXY_DAILY_LIMIT)
+    throw new ApiError(429, `今日拍銀河 AI 評估額度 ${GALAXY_DAILY_LIMIT} 次已用完（台北16:00重置），請明天再打 /拍銀河`);
+  const prompt = await galaxyPrompt(env, act);
+  const parts = [{ text: prompt }];
+  const model = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
+  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 45000);
+  const startedAt = Date.now();
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: "POST", signal: ctrl.signal,
+      headers: { "content-type": "application/json", "x-goog-api-key": apiKey.key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: "你是台灣星空攝影顧問。用繁體中文條列輸出，不要用 markdown 表格（用條列代替評估表），全文 1200 字內。依行程景點分析光害、雲量、月相、銀河季節位置與住宿點移動可行性；天氣預報只供參考要註明。不要編造行程沒有的景點。" }] },
+        contents: [{ parts }],
+        generationConfig: { temperature: 0.4, maxOutputTokens: 2000 } }) });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      await logAiRequest(env, "galaxy", model, res.status === 429 ? "429" : "error",
+        res.status, startedAt, parts, errText.slice(0, 160), apiKey.label);
+      if (res.status === 429) throw new ApiError(429, "AI 免費額度用完（台北16:00重置），請稍後再打 /拍銀河");
+      throw new ApiError(502, "AI 評估失敗（HTTP " + res.status + "），請稍後再打 /拍銀河");
+    }
+    await logAiRequest(env, "galaxy", model, "success", res.status, startedAt, parts, "", apiKey.label);
+    const r = await res.json();
+    const cand = (r.candidates || [])[0];
+    const text = ((cand && cand.content && cand.content.parts) || [])
+      .map((x) => x.text || "").join("").trim();
+    if (!text) throw new ApiError(502, "AI 沒有回傳評估結果，請稍後再打 /拍銀河");
+    try {
+      await env.DB.prepare("INSERT OR REPLACE INTO galaxy_cache (activity_id,result,created_at) VALUES (?,?,?)")
+        .bind(act.id, text, new Date().toISOString()).run();
+    } catch {}
+    return { text, cached: false };
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
+    await logAiRequest(env, "galaxy", model, "error", 0, startedAt, parts,
+      String(e && e.message || e), apiKey.label);
+    throw new ApiError(502, "AI 評估失敗或逾時，請稍後再打 /拍銀河");
+  } finally { clearTimeout(timer); }
+}
+function galaxyFlexBubble(env, act, result) {
+  const lines = s(result.text).split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 60);
+  const contents = [
+    { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
+      { type: "text", text: `🌌 ${tripNumberLabel(act)} 拍銀河評估`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true },
+      { type: "text", text: "AI 依行程＋天氣預報評估" + (result.cached ? "（6 小時內快取）" : ""),
+        size: "sm", color: "#BECDE6", wrap: true },
+    ] },
+    { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
+      ...lines.map((line) => {
+        const clean = line.replace(/^#+\s*/, "").replace(/\*\*/g, "").slice(0, 300);
+        const heading = /^[123][.、]/.test(clean) || /^【/.test(clean);
+        return { type: "text", text: clean, wrap: true,
+          size: heading ? "md" : "sm", weight: heading ? "bold" : "regular",
+          color: heading ? "#17233D" : "#334155", margin: heading ? "md" : "xs" };
+      }),
+      { type: "text", text: "AI 評估僅供參考，出發前再看雲圖與月相。",
+        size: "xs", color: "#94A3B8", margin: "md", wrap: true },
+    ] },
+  ];
+  return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents },
+    footer: { type: "box", layout: "vertical", contents: [
+      { type: "button", style: "primary", color: "#17233D", height: "sm",
+        action: { type: "uri", label: "查看活動",
+          uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
+    ] } };
 }
 async function latestCheckinRound(env, activityId) {
   try {
@@ -3075,6 +3326,42 @@ async function handleLineWebhook(request, env, ctx) {
           console.error("weather command failed", String(e && e.message || e));
           await replyLine(env, ev.replyToken, [{ type: "text",
             text: "🌦️ 天氣查詢失敗，請稍後再輸入 /天氣。" }]);
+        }
+        continue;
+      }
+      // /潮汐 /拍銀河：綁定活動群組專用（/測試 模式一對一可用）
+      if (cmd === "/潮汐" || cmd === "/拍銀河") {
+        let boundAct = null;
+        try {
+          boundAct = await effectiveBoundActivity(env, ev);
+          if (!boundAct) {
+            await replyUnboundGroup(env, ev.replyToken, cmd);
+          } else {
+            await ensureActivityOriginalColumn(env).catch(() => {});
+            const act = (await getActivityRow(env, boundAct.id).catch(() => null)) || boundAct;
+            if (cmd === "/潮汐") {
+              const result = await activityTide(act);
+              if (result.error) {
+                await replyLine(env, ev.replyToken, [{ type: "text", text: "🌊 " + result.error }]);
+              } else {
+                await replyFlexOrText(env, ev.replyToken,
+                  `${tripNumberLabel(act)} 潮汐`.slice(0, 100),
+                  tideFlexBubble(env, act, result.rows), tideText(act, result.rows));
+              }
+            } else {
+              const result = await geminiGalaxy(env, act);
+              await replyFlexOrText(env, ev.replyToken,
+                `${tripNumberLabel(act)} 拍銀河評估`.slice(0, 100),
+                galaxyFlexBubble(env, act, result),
+                `🌌 ${tripNumberLabel(act)} 拍銀河評估\n` + s(result.text).slice(0, 4500));
+            }
+          }
+        } catch (e) {
+          console.error("tide/galaxy command failed", String(e && e.message || e));
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: (e instanceof ApiError ? "🌌 " + e.message
+              : cmd === "/潮汐" ? "🌊 潮汐查詢失敗，請稍後再輸入 /潮汐。"
+              : "🌌 拍銀河評估失敗，請稍後再輸入 /拍銀河。") }]);
         }
         continue;
       }
