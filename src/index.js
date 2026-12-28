@@ -2067,6 +2067,7 @@ const COMMAND_GROUP_ONLY = [
   ["/分組", "綁定活動分組總覽（/烤肉 亦可）"],
   ["/分組1", "第 1 組組隊情形（數字換組別，如 /分組2、/分組 2）"],
   ["/繳費", "綁定活動費用與繳費資訊"],
+  ["/天氣", "綁定活動期間逐日地點天氣"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -2155,6 +2156,156 @@ function boundGroupFlexBubble(env, act, humanCount) {
         action: { type: "uri", label: "查看活動",
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
     ] } };
+}
+// /天氣（v204）：綁定活動群組專用，查活動期間逐日地點天氣。
+// 資料 Open-Meteo 免費 API（免 key）：geocoding 地名→座標、forecast 每日預報。
+// 逐日地點：從當日行程文字找最後出現的縣市名（近似當晚落腳處），找不到用活動 area。
+const TW_PLACES = ["台北","新北","基隆","桃園","新竹","苗栗","台中","彰化","南投","雲林",
+  "嘉義","台南","高雄","屏東","宜蘭","花蓮","台東","澎湖","金門","馬祖","連江",
+  "板橋","淡水","九份","金山","礁溪","羅東","埔里","日月潭","清境","合歡山","阿里山",
+  "墾丁","太魯閣","三仙台","知本","鹿野","池上","關山","成功","長濱","玉里","瑞穗","豐濱"];
+const TW_COORDS = {"台北":[25.03,121.56],"新北":[25.01,121.46],"基隆":[25.13,121.74],"桃園":[24.99,121.30],
+  "新竹":[24.80,120.97],"苗栗":[24.56,120.82],"台中":[24.14,120.68],"彰化":[24.07,120.54],
+  "南投":[23.91,120.69],"雲林":[23.71,120.54],"嘉義":[23.48,120.45],"台南":[22.99,120.21],
+  "高雄":[22.62,120.31],"屏東":[22.67,120.49],"宜蘭":[24.70,121.74],"花蓮":[23.98,121.60],
+  "台東":[22.76,121.14],"澎湖":[23.57,119.58],"金門":[24.44,118.32],"馬祖":[26.15,119.95],"連江":[26.15,119.95],
+  "板橋":[25.01,121.46],"淡水":[25.17,121.44],"九份":[25.11,121.84],"金山":[25.22,121.64],
+  "礁溪":[24.83,121.77],"羅東":[24.68,121.77],"埔里":[23.97,120.97],"日月潭":[23.86,120.92],
+  "清境":[24.06,121.16],"合歡山":[24.14,121.27],"阿里山":[23.51,120.80],"墾丁":[21.95,120.80],
+  "太魯閣":[24.16,121.62],"三仙台":[23.12,121.41],"知本":[22.70,121.02],"鹿野":[22.91,121.14],
+  "池上":[23.12,121.22],"關山":[23.05,121.16],"成功":[23.10,121.37],"長濱":[23.32,121.45],
+  "玉里":[23.33,121.32],"瑞穗":[23.50,121.38],"豐濱":[23.60,121.52]};
+const WMO_ZH = {0:["☀️","晴天"],1:["🌤️","大致晴朗"],2:["⛅","多雲時晴"],3:["☁️","多雲"],
+  45:["🌫️","霧"],48:["🌫️","霧"],51:["🌦️","毛毛雨"],53:["🌦️","毛毛雨"],55:["🌦️","毛毛雨"],
+  56:["🌦️","凍雨"],57:["🌦️","凍雨"],61:["🌧️","小雨"],63:["🌧️","雨"],65:["🌧️","大雨"],
+  66:["🌧️","凍雨"],67:["🌧️","凍雨"],71:["🌨️","小雪"],73:["🌨️","雪"],75:["🌨️","大雪"],
+  77:["🌨️","雪粒"],80:["🌦️","陣雨"],81:["🌦️","陣雨"],82:["⛈️","大陣雨"],
+  85:["🌨️","陣雪"],86:["🌨️","陣雪"],95:["⛈️","雷陣雨"],96:["⛈️","雷陣雨"],99:["⛈️","雷陣雨"]};
+const geoCache = new Map();
+async function geocodePlace(name) {
+  const key = s(name).trim();
+  if (!key) return null;
+  if (geoCache.has(key)) return geoCache.get(key);
+  let out = null;
+  const bare = key.replace(/[市縣]$/, "");
+  if (TW_COORDS[bare]) out = { lat: TW_COORDS[bare][0], lon: TW_COORDS[bare][1], name: key };
+  // 名單外地名才打 geocoding（臺/台異體、加市後綴各試一次）
+  for (const variant of out ? [] : [key, key.replace(/台/g, "臺"), bare + "市", bare.replace(/台/g, "臺") + "市"]) {
+    try {
+      const resp = await fetch("https://geocoding-api.open-meteo.com/v1/search?name=" +
+        encodeURIComponent(variant) + "&count=1&language=zh&countryCode=TW&format=json",
+        { signal: AbortSignal.timeout(8000) });
+      if (resp.ok) {
+        const j = await resp.json();
+        const r = j && j.results && j.results[0];
+        if (r) { out = { lat: r.latitude, lon: r.longitude, name: key }; break; }
+      }
+    } catch {}
+  }
+  geoCache.set(key, out);
+  return out;
+}
+function dayPlaceName(act, dayIdx) {
+  const texts = dayRawTexts(act);
+  const text = s(texts[dayIdx]);
+  let best = "", bestPos = -1;
+  for (const p of TW_PLACES) {
+    const pos = text.lastIndexOf(p);
+    if (pos > bestPos) { bestPos = pos; best = p; }
+  }
+  if (best) return best;
+  return s(act.area).replace(/[市縣]$/, "").trim() || s(act.area).trim();
+}
+async function activityWeather(act) {
+  const start = s(act.event_date).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return { error: "此活動尚未設定日期，無法查天氣。" };
+  const days = Math.min(10, Math.max(1, activityDayCount(act) || 1));
+  const today = todayTaipei();
+  const horizon = new Date(Date.parse(today) + 15 * 86400000).toISOString().slice(0, 10);
+  if (start > horizon) return { error: `活動 ${start} 還太遠，天氣預報約出發前 15 天才開放，出發前再打 /天氣。` };
+  const rows = [];
+  for (let i = 0; i < days; i++) {
+    const date = new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10);
+    const place = dayPlaceName(act, i);
+    const geo = place ? await geocodePlace(place) : null;
+    let w = null;
+    if (geo && date <= horizon) {
+      try {
+        const resp = await fetch("https://api.open-meteo.com/v1/forecast?latitude=" + geo.lat +
+          "&longitude=" + geo.lon +
+          "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+          "&timezone=Asia%2FTaipei&start_date=" + date + "&end_date=" + date,
+          { signal: AbortSignal.timeout(8000) });
+        if (resp.ok) {
+          const j = await resp.json();
+          const dly = j && j.daily;
+          if (dly && dly.time && dly.time[0] === date) {
+            w = { code: dly.weather_code[0],
+              tmax: Math.round(dly.temperature_2m_max[0]),
+              tmin: Math.round(dly.temperature_2m_min[0]),
+              rain: dly.precipitation_probability_max[0] };
+          }
+        }
+      } catch {}
+    }
+    rows.push({ date, place: place || s(act.area), w });
+  }
+  return { rows };
+}
+function weatherFlexBubble(env, act, rows) {
+  const wk = ["日","一","二","三","四","五","六"];
+  const dayNames = ["第一天","第二天","第三天","第四天","第五天","第六天","第七天","第八天","第九天","第十天"];
+  const contents = [
+    { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
+      { type: "text", text: `🌦️ ${tripNumberLabel(act)} 天氣`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true },
+      { type: "text", text: [s(act.area), s(act.date_text)].filter(Boolean).join("｜") || s(act.event_date).slice(0, 10),
+        size: "sm", color: "#BECDE6", wrap: true },
+    ] },
+    { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
+      { type: "text", text: (s(act.title) || act.id).slice(0, 60), weight: "bold", size: "md", wrap: true },
+      ...rows.map((r, i) => {
+        const d = new Date(Date.parse(r.date) + 8 * 3600000);
+        const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}（${wk[d.getUTCDay()]}）`;
+        const cond = r.w ? (WMO_ZH[r.w.code] || ["🌡️", "—"]) : null;
+        return { type: "box", layout: "horizontal", backgroundColor: "#F6F1E7",
+          cornerRadius: "12px", paddingAll: "12px", margin: "sm", contents: [
+          { type: "box", layout: "vertical", flex: 5, contents: [
+            { type: "text", text: label, weight: "bold", size: "md", wrap: true },
+            { type: "text", text: `${dayNames[i] || ""}・${r.place}`, size: "sm", color: "#64748B", wrap: true },
+            { type: "text", text: cond ? `${cond[0]} ${cond[1]}` : "預報未開放",
+              weight: "bold", size: "md", wrap: true },
+          ] },
+          { type: "box", layout: "vertical", flex: 4, contents: r.w ? [
+            { type: "text", text: `${r.w.tmin}～${r.w.tmax}°C`, weight: "bold", size: "lg",
+              color: "#2F7A72", align: "end", wrap: true },
+            { type: "text", text: r.w.rain == null ? "降雨 —" : `降雨 ${r.w.rain}%`,
+              size: "sm", align: "end", wrap: true,
+              color: r.w.rain >= 50 ? "#BE3C28" : "#64748B" },
+          ] : [
+            { type: "text", text: "—", size: "lg", color: "#94A3B8", align: "end" },
+          ] },
+        ] };
+      }),
+      { type: "text", text: "資料：Open-Meteo・查詢當下預報，出發前再確認一次。",
+        size: "xs", color: "#94A3B8", margin: "md", wrap: true },
+    ] },
+  ];
+  return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents },
+    footer: { type: "box", layout: "vertical", contents: [
+      { type: "button", style: "primary", color: "#17233D", height: "sm",
+        action: { type: "uri", label: "查看活動",
+          uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
+    ] } };
+}
+function weatherText(act, rows) {
+  const wk = ["日","一","二","三","四","五","六"];
+  return `🌦️ ${tripNumberLabel(act)} 天氣｜${s(act.title) || act.id}\n` + rows.map((r) => {
+    const d = new Date(Date.parse(r.date) + 8 * 3600000);
+    const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}（${wk[d.getUTCDay()]}）${r.place}`;
+    if (!r.w) return `${label}：預報未開放`;
+    const cond = WMO_ZH[r.w.code] || ["🌡️", "—"];
+    return `${label}：${cond[0]} ${cond[1]} ${r.w.tmin}～${r.w.tmax}°C 降雨 ${r.w.rain == null ? "—" : r.w.rain + "%"}`;
+  }).join("\n");
 }
 async function latestCheckinRound(env, activityId) {
   try {
@@ -2899,6 +3050,31 @@ async function handleLineWebhook(request, env, ctx) {
           await replyLine(env, ev.replyToken, [{ type: "text", text: boundAct
             ? "💰 繳費資訊讀取失敗，請稍後再輸入 /繳費。"
             : "⚠️ 此群組尚未綁定，「/繳費」指令無法使用。請管理員點「綁定群組」按鈕，將此群組綁定到活動後再試。" }]);
+        }
+        continue;
+      }
+      // /天氣：綁定活動群組專用（/測試 模式一對一可用）；活動期間逐日地點天氣 Flex
+      if (cmd === "/天氣") {
+        let boundAct = null;
+        try {
+          boundAct = await effectiveBoundActivity(env, ev);
+          if (!boundAct) {
+            await replyUnboundGroup(env, ev.replyToken, "/天氣");
+          } else {
+            const act = (await getActivityRow(env, boundAct.id).catch(() => null)) || boundAct;
+            const result = await activityWeather(act);
+            if (result.error) {
+              await replyLine(env, ev.replyToken, [{ type: "text", text: "🌦️ " + result.error }]);
+            } else {
+              await replyFlexOrText(env, ev.replyToken,
+                `${tripNumberLabel(act)} 天氣`.slice(0, 100),
+                weatherFlexBubble(env, act, result.rows), weatherText(act, result.rows));
+            }
+          }
+        } catch (e) {
+          console.error("weather command failed", String(e && e.message || e));
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: "🌦️ 天氣查詢失敗，請稍後再輸入 /天氣。" }]);
         }
         continue;
       }
