@@ -2090,7 +2090,7 @@ const COMMAND_GROUP_ONLY = [
   ["/繳費", "綁定活動費用與繳費資訊"],
   ["/天氣", "綁定活動期間逐日地點天氣"],
   ["/潮汐", "綁定活動期間逐日地點滿潮/乾潮"],
-  ["/拍星星", "AI 評估綁定活動拍銀河與星空可行性"],
+  ["/拍星空", "AI 評估綁定活動拍銀河與星空可行性"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -2275,6 +2275,15 @@ async function activityWeather(act) {
   }));
   return { rows };
 }
+function queryTimeTaipei() {
+  const parts = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei",
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })
+    .formatToParts(new Date()).reduce((o, x) => (o[x.type] = x.value, o), {});
+  return `查詢時間：${parts.year}/${parts.month}/${parts.day} ${parts.hour}:${parts.minute}（台北）`;
+}
+function queryTimeFooterText() {
+  return { type: "text", text: queryTimeTaipei(), size: "xs", color: "#94A3B8", align: "center", margin: "sm" };
+}
 function weatherFlexBubble(env, act, rows) {
   const wk = ["日","一","二","三","四","五","六"];
   const dayNames = ["第一天","第二天","第三天","第四天","第五天","第六天","第七天","第八天","第九天","第十天"];
@@ -2315,6 +2324,7 @@ function weatherFlexBubble(env, act, rows) {
   ];
   return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents },
     footer: { type: "box", layout: "vertical", contents: [
+      queryTimeFooterText(),
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "查看活動",
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
@@ -2412,6 +2422,7 @@ function tideFlexBubble(env, act, rows) {
   ];
   return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents },
     footer: { type: "box", layout: "vertical", contents: [
+      queryTimeFooterText(),
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "查看活動",
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
@@ -2511,7 +2522,7 @@ async function geminiGalaxy(env, act) {
   const apiKey = geminiPhotoKey(env);
   if (!apiKey.key) throw new ApiError(503, "AI 評估尚未啟用（未設定 GEMINI_API_KEY）");
   if (await aiQuotaUsed(env, ["galaxy"]) >= GALAXY_DAILY_LIMIT)
-    throw new ApiError(429, `今日拍銀河 AI 評估額度 ${GALAXY_DAILY_LIMIT} 次已用完（台北16:00重置），請明天再打 /拍星星`);
+    throw new ApiError(429, `今日拍銀河 AI 評估額度 ${GALAXY_DAILY_LIMIT} 次已用完（台北16:00重置），請明天再打 /拍星空`);
   const prompt = await galaxyPrompt(env, act);
   const parts = [{ text: prompt }];
   const model = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
@@ -2529,15 +2540,15 @@ async function geminiGalaxy(env, act) {
       const errText = await res.text().catch(() => "");
       await logAiRequest(env, "galaxy", model, res.status === 429 ? "429" : "error",
         res.status, startedAt, parts, errText.slice(0, 160), apiKey.label);
-      if (res.status === 429) throw new ApiError(429, "AI 免費額度用完（台北16:00重置），請稍後再打 /拍星星");
-      throw new ApiError(502, "AI 評估失敗（HTTP " + res.status + "），請稍後再打 /拍星星");
+      if (res.status === 429) throw new ApiError(429, "AI 免費額度用完（台北16:00重置），請稍後再打 /拍星空");
+      throw new ApiError(502, "AI 評估失敗（HTTP " + res.status + "），請稍後再打 /拍星空");
     }
     await logAiRequest(env, "galaxy", model, "success", res.status, startedAt, parts, "", apiKey.label);
     const r = await res.json();
     const cand = (r.candidates || [])[0];
     const text = ((cand && cand.content && cand.content.parts) || [])
       .map((x) => x.text || "").join("").trim();
-    if (!text) throw new ApiError(502, "AI 沒有回傳評估結果，請稍後再打 /拍星星");
+    if (!text) throw new ApiError(502, "AI 沒有回傳評估結果，請稍後再打 /拍星空");
     try {
       await env.DB.prepare("INSERT OR REPLACE INTO galaxy_cache (activity_id,result,created_at) VALUES (?,?,?)")
         .bind(act.id, text, new Date().toISOString()).run();
@@ -2547,35 +2558,52 @@ async function geminiGalaxy(env, act) {
     if (e instanceof ApiError) throw e;
     await logAiRequest(env, "galaxy", model, "error", 0, startedAt, parts,
       String(e && e.message || e), apiKey.label);
-    throw new ApiError(502, "AI 評估失敗或逾時，請稍後再打 /拍星星");
+    throw new ApiError(502, "AI 評估失敗或逾時，請稍後再打 /拍星空");
   } finally { clearTimeout(timer); }
 }
-function galaxyFlexBubble(env, act, result) {
-  const lines = s(result.text).split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 60);
-  const contents = [
-    { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
-      { type: "text", text: `🌌 ${tripNumberLabel(act)} 拍星星評估`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true },
-      { type: "text", text: "AI 依行程＋天氣預報評估" + (result.cached ? "（6 小時內快取）" : ""),
-        size: "sm", color: "#BECDE6", wrap: true },
+function galaxyFlexCarousel(env, act, result) {
+  const rawLines = s(result.text).split("\n").map((x) => x.trim()).filter(Boolean)
+    .map((x) => x.replace(/^#+\s*/, "").replace(/\*\*/g, "").slice(0, 300));
+  const titles = ["整體可行性結論", "各項條件評估", "實務建議與拍攝對策"];
+  const sections = [[], [], []];
+  let cur = 0, seen = false;
+  for (const line of rawLines) {
+    const m = line.match(/^([123])[.、]\s*(.*)$/);
+    if (m) { cur = Number(m[1]) - 1; seen = true; if (m[2] && !titles.some((x) => m[2].includes(x.slice(0,4)))) sections[cur].push(m[2]); continue; }
+    sections[seen ? cur : 0].push(line);
+  }
+  // 長段再切頁，避免單頁過長；carousel 上限 10 頁
+  const pages = [];
+  sections.forEach((lines, i) => {
+    const body = lines.length ? lines : ["（AI 未提供此段）"];
+    for (let k = 0; k < body.length && pages.length < 10; k += 14)
+      pages.push({ title: titles[i], lines: body.slice(k, k + 14) });
+  });
+  const bubbles = pages.slice(0, 10).map((page, idx) => ({
+    type: "bubble",
+    body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
+      { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
+        { type: "box", layout: "horizontal", contents: [
+          { type: "text", text: `🌌 ${tripNumberLabel(act)} 拍星空評估`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true, flex: 1 },
+          { type: "text", text: `${idx + 1}/${pages.length}`, size: "sm", color: "#BECDE6", align: "end", flex: 0 },
+        ] },
+        { type: "text", text: page.title + (result.cached ? "（6 小時內快取）" : ""),
+          size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
+      ] },
+      { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
+        ...page.lines.map((line) => ({ type: "text", text: line, wrap: true, size: "sm", color: "#334155" })),
+        ...(idx === pages.length - 1 ? [{ type: "text", text: "AI 評估僅供參考，出發前再看雲圖與月相。",
+          size: "xs", color: "#94A3B8", margin: "md", wrap: true }] : []),
+      ] },
     ] },
-    { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
-      ...lines.map((line) => {
-        const clean = line.replace(/^#+\s*/, "").replace(/\*\*/g, "").slice(0, 300);
-        const heading = /^[123][.、]/.test(clean) || /^【/.test(clean);
-        return { type: "text", text: clean, wrap: true,
-          size: heading ? "md" : "sm", weight: heading ? "bold" : "regular",
-          color: heading ? "#17233D" : "#334155", margin: heading ? "md" : "xs" };
-      }),
-      { type: "text", text: "AI 評估僅供參考，出發前再看雲圖與月相。",
-        size: "xs", color: "#94A3B8", margin: "md", wrap: true },
-    ] },
-  ];
-  return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents },
     footer: { type: "box", layout: "vertical", contents: [
+      queryTimeFooterText(),
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "查看活動",
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
-    ] } };
+    ] },
+  }));
+  return bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles };
 }
 async function latestCheckinRound(env, activityId) {
   try {
@@ -3169,7 +3197,7 @@ async function handleLineWebhook(request, env, ctx) {
               const numLabel = (s(act.id).match(/(\d+)$/) || [])[1];
               await replyLine(env, ev.replyToken, [{ type: "text", text:
                 `🧪 測試模式已開啟（1 小時，${new Date(expiresAt).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false })} 到期）\n測試活動：${numLabel ? "行程" + Number(numLabel) + " " : ""}${s(act.title) || act.id}\n` +
-                "現在到一對一聊天室也能用群組專用指令：/調查、/點歌、/分組、/繳費、/天氣、/潮汐、/拍星星（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
+                "現在到一對一聊天室也能用群組專用指令：/調查、/點歌、/分組、/繳費、/天氣、/潮汐、/拍星空（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
                 "切換活動：/測試編號（如 /測試19）；關閉：/測試關閉" }]);
             }
           } catch (e) {
@@ -3353,8 +3381,8 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      // /潮汐 /拍星星（舊名 /拍銀河 相容）：綁定活動群組專用（/測試 模式一對一可用）
-      if (cmd === "/潮汐" || cmd === "/拍星星" || cmd === "/拍銀河") {
+      // /潮汐 /拍星空（舊名 /拍星星 /拍銀河 相容）：綁定活動群組專用（/測試 模式一對一可用）
+      if (cmd === "/潮汐" || cmd === "/拍星空" || cmd === "/拍星星" || cmd === "/拍銀河") {
         let boundAct = null;
         try {
           boundAct = await effectiveBoundActivity(env, ev);
@@ -3375,9 +3403,9 @@ async function handleLineWebhook(request, env, ctx) {
             } else {
               const result = await geminiGalaxy(env, act);
               await replyFlexOrText(env, ev.replyToken,
-                `${tripNumberLabel(act)} 拍星星評估`.slice(0, 100),
-                galaxyFlexBubble(env, act, result),
-                `🌌 ${tripNumberLabel(act)} 拍星星評估\n` + s(result.text).slice(0, 4500));
+                `${tripNumberLabel(act)} 拍星空評估`.slice(0, 100),
+                galaxyFlexCarousel(env, act, result),
+                `🌌 ${tripNumberLabel(act)} 拍星空評估\n` + s(result.text).slice(0, 4500));
             }
           }
         } catch (e) {
@@ -3385,7 +3413,7 @@ async function handleLineWebhook(request, env, ctx) {
           await replyLine(env, ev.replyToken, [{ type: "text",
             text: (e instanceof ApiError ? "🌌 " + e.message
               : cmd === "/潮汐" ? "🌊 潮汐查詢失敗，請稍後再輸入 /潮汐。"
-              : "🌌 拍星星評估失敗，請稍後再輸入 /拍星星。") }]);
+              : "🌌 拍星空評估失敗，請稍後再輸入 /拍星空。") }]);
         }
         continue;
       }
