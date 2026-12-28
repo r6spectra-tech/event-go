@@ -8833,14 +8833,19 @@ export default {
             if (!activityId) throw new ApiError(400, "缺少 activityId");
             const act = await getActivityRow(env, activityId);
             if (!act) throw new ApiError(404, "找不到這個活動");
-            const entryLines = Array.isArray(body.entries)
-              ? body.entries.map((e) => {
-                  const rn = s(e && (e.rosterName || e.roster_name)).trim();
-                  const ln = s(e && (e.lineName || e.line_name)).trim();
-                  return rn ? rn + "|" + (ln || rn) : "";
-                }).filter(Boolean)
-              : s(body.text).split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
-            const lines = entryLines.slice(0, 500);
+            // v206 roster_name=null（只有 line_name）可先匯入：稱呼留空佔位，
+            // 之後乘車名單配對匯入同 line_name 時補上稱呼、更新同一筆不重複。
+            const rawEntries = Array.isArray(body.entries)
+              ? body.entries.map((e) => ({
+                  rosterName: s(e && (e.rosterName ?? e.roster_name)).trim().slice(0, 100),
+                  lineName: s(e && (e.lineName ?? e.line_name)).trim().slice(0, 100),
+                })).filter((e) => e.rosterName || e.lineName)
+              : s(body.text).split(/\r?\n/).map((x) => x.trim()).filter(Boolean).map((line) => {
+                  const parts = line.split(/[|\t]/).map((x) => x.trim());
+                  return { rosterName: (parts[0] || "").slice(0, 100),
+                    lineName: (parts[1] || parts[0] || "").slice(0, 100) };
+                }).filter((e) => e.rosterName || e.lineName);
+            const lines = rawEntries.slice(0, 500);
             if (!lines.length) throw new ApiError(400, "沒有可匯入的名單");
             // 匯入模式：append 累積（預設，去重累加）／replace 取代（清舊名單後匯入，
             // DELETE 與 INSERT 同一 D1 batch 原子完成，失敗不留空名單；已綁 userId
@@ -8850,16 +8855,24 @@ export default {
             // 163 筆逾 1400 次循序查詢超過前端 15 秒逾時。改為：既有名單與候選
             // 一次載入記憶體比對，新筆連同配對結果以 D1 batch 一次寫入。
             // 重複匯入冪等：已存在（稱呼+LINE名稱相同）直接略過。
-            const summary = { added: 0, skipped: 0, matched: 0, pending: 0, ambiguous: 0, cleared: 0 };
+            const summary = { added: 0, updated: 0, skipped: 0, matched: 0, pending: 0, ambiguous: 0, cleared: 0 };
             const parsed = [];
             const seenPair = new Set();
-            for (const line of lines) {
-              const parts = line.split(/[|\t]/).map((x) => x.trim()).filter(Boolean);
-              const rosterName = (parts[0] || "").slice(0, 100);
-              const lineName = (parts[1] || parts[0] || "").slice(0, 100);
-              if (!rosterName) { summary.skipped++; continue; }
+            for (const e of lines) {
+              const rosterName = e.rosterName;
+              const lineName = e.lineName || e.rosterName;
+              if (!lineName) { summary.skipped++; continue; }
               const key = rosterName + "\u0000" + lineName;
               if (seenPair.has(key)) { summary.skipped++; continue; }
+              // 同批已有真稱呼同 line_name 時，空稱呼佔位筆不另建
+              if (!rosterName && parsed.some((p) => p.rosterName && p.lineName === lineName)) {
+                summary.skipped++; continue;
+              }
+              // 真稱呼在佔位筆之後出現：移除佔位筆、只留真稱呼
+              if (rosterName) {
+                const pi = parsed.findIndex((p) => !p.rosterName && p.lineName === lineName);
+                if (pi >= 0) { parsed.splice(pi, 1); summary.skipped++; }
+              }
               seenPair.add(key);
               parsed.push({ rosterName, lineName });
             }
@@ -8871,8 +8884,29 @@ export default {
             const existing = replaceMode ? [] : existingAll;
             if (replaceMode) summary.cleared = existingAll.length;
             const existingPair = new Set(existing.map((r) => s(r.roster_name) + "\u0000" + s(r.line_name)));
+            const existingByLine = new Map();
+            for (const r of existing) {
+              const ln = s(r.line_name);
+              if (!existingByLine.has(ln)) existingByLine.set(ln, []);
+              existingByLine.get(ln).push(r);
+            }
+            // 空稱呼佔位筆被真稱呼配對：更新 roster_name（保留 user_id/status）
+            const updateStmts = [];
             const fresh = parsed.filter((p) => {
               if (existingPair.has(p.rosterName + "\u0000" + p.lineName)) { summary.skipped++; return false; }
+              const sameLineRows = existingByLine.get(p.lineName) || [];
+              if (!p.rosterName && sameLineRows.length) { summary.skipped++; return false; }
+              if (p.rosterName) {
+                const ph = sameLineRows.find((r) => !s(r.roster_name).trim());
+                if (ph) {
+                  updateStmts.push(env.DB.prepare(
+                    "UPDATE activity_bus_members SET roster_name=? WHERE id=? AND roster_name=''"
+                  ).bind(p.rosterName, ph.id));
+                  ph.roster_name = p.rosterName;
+                  summary.updated++;
+                  return false;
+                }
+              }
               return true;
             });
             // 候選一次載入：綁定群組已見成員＋活動成員＋網頁報名，名稱→userId 集合
@@ -8940,8 +8974,9 @@ export default {
                 env.DB.prepare("DELETE FROM activity_bus_members WHERE activity_id=?").bind(activityId),
                 ...insertStmts]);
             } else {
-              for (let i = 0; i < insertStmts.length; i += 50)
-                await env.DB.batch(insertStmts.slice(i, i + 50));
+              const allStmts = [...updateStmts, ...insertStmts];
+              for (let i = 0; i < allStmts.length; i += 50)
+                await env.DB.batch(allStmts.slice(i, i + 50));
             }
             // 同 line_name 多筆時，先前已配對者也要降為待確認（兩位 Jeff 情境）：
             // 本次新筆因 sameLine>1 不會配對，只需處理既有已配對列，批次更新。
