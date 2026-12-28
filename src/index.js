@@ -2992,20 +2992,17 @@ function galaxyFlexCarousel(env, act, result) {
         pages.push({ title: titles[i], lines: body.slice(k, k + 14) });
     });
   }
-  // 第 1 頁日落・月出・月落，AI 評估頁接續
+  // AI 評估頁在前，日落・月出・月落放最後一頁（v216 Chuan 指示）
   const hasAstro = result.astro && result.astro.length;
   const total = pages.length + (hasAstro ? 1 : 0);
   const bubbles = [];
-  if (hasAstro) bubbles.push(queryPageBubble(env, act, result, {
-    title: `🌇 ${tripNumberLabel(act)} 日落・月出・月落`, pageLabel: `1/${total}`,
-    subtitle: "逐日地點估算，配合 AI 評估看拍攝時段", sections: astroSections(result.astro) }));
   pages.forEach((page, idx) => bubbles.push({
     type: "bubble",
     body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
       { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
         { type: "box", layout: "horizontal", contents: [
           { type: "text", text: `🌌 ${tripNumberLabel(act)} 拍星空評估`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true, flex: 1 },
-          { type: "text", text: `${idx + 1 + (hasAstro ? 1 : 0)}/${total}`, size: "sm", color: "#BECDE6", align: "end", flex: 0 },
+          { type: "text", text: `${idx + 1}/${total}`, size: "sm", color: "#BECDE6", align: "end", flex: 0 },
         ] },
         { type: "text", text: page.title + (result.cached ? "（4 小時內留底）" : ""),
           size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
@@ -3023,6 +3020,9 @@ function galaxyFlexCarousel(env, act, result) {
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
     ] },
   }));
+  if (hasAstro) bubbles.push(queryPageBubble(env, act, result, {
+    title: `🌇 ${tripNumberLabel(act)} 日落・月出・月落`, pageLabel: `${total}/${total}`,
+    subtitle: "逐日地點估算，配合 AI 評估看拍攝時段", sections: astroSections(result.astro) }));
   return bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles.slice(0, 10) };
 }
 async function latestCheckinRound(env, activityId) {
@@ -3860,8 +3860,8 @@ async function handleLineWebhook(request, env, ctx) {
                   `${tripNumberLabel(act)} 拍星空評估`.slice(0, 100),
                   galaxyFlexCarousel(env, act, result),
                   `🌌 ${tripNumberLabel(act)} 拍星空評估\n` +
-                    astroSections(result.astro).map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n") + "\n" +
-                    galaxyResultText(result).slice(0, 4000) +
+                    galaxyResultText(result).slice(0, 4000) + "\n" +
+                    astroSections(result.astro).map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n") +
                     "\n" + queryTimeTaipei(result.at, result.cached),
                   GALAXY_QUICK_REPLY);
               } else if (job && (job.status === "pending" || job.status === "running")) {
