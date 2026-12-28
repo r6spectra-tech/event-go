@@ -2089,8 +2089,8 @@ const COMMAND_GROUP_ONLY = [
   ["/分組1", "第 1 組組隊情形（數字換組別，如 /分組2、/分組 2）"],
   ["/繳費", "綁定活動費用與繳費資訊"],
   ["/天氣", "綁定活動期間逐日地點天氣"],
-  ["/潮汐", "綁定活動期間逐日地點滿潮/乾潮"],
-  ["/拍星空", "AI 評估綁定活動拍銀河與星空可行性"],
+  ["/潮汐", "綁定活動逐日滿潮/乾潮＋海象浪高風向（/海象 同義）"],
+  ["/拍星空", "AI 評估拍銀河星空＋日落月出月落（/拍星星 /星星 /星空 /銀河 同義）"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -2239,7 +2239,30 @@ function dayPlaceName(act, dayIdx) {
   if (best) return best;
   return s(act.area).replace(/[市縣]$/, "").trim() || s(act.area).trim();
 }
-async function activityWeather(act) {
+async function dailyWeatherAt(geo, date) {
+  try {
+    const resp = await fetch("https://api.open-meteo.com/v1/forecast?latitude=" + geo.lat +
+      "&longitude=" + geo.lon +
+      "&daily=weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,precipitation_probability_max,precipitation_sum,wind_speed_10m_max,wind_gusts_10m_max,uv_index_max" +
+      "&timezone=Asia%2FTaipei&start_date=" + date + "&end_date=" + date,
+      { signal: AbortSignal.timeout(6000) });
+    if (!resp.ok) return null;
+    const j = await resp.json();
+    const dly = j && j.daily;
+    if (!dly || !dly.time || dly.time[0] !== date) return null;
+    const num = (v, dec) => v == null || isNaN(v) ? null : Math.round(v * 10 ** (dec || 0)) / 10 ** (dec || 0);
+    return { code: dly.weather_code[0],
+      tmax: num(dly.temperature_2m_max[0]), tmin: num(dly.temperature_2m_min[0]),
+      feelMax: num((dly.apparent_temperature_max || [])[0]),
+      feelMin: num((dly.apparent_temperature_min || [])[0]),
+      rain: (dly.precipitation_probability_max || [])[0],
+      precip: num((dly.precipitation_sum || [])[0], 1),
+      wind: num((dly.wind_speed_10m_max || [])[0]),
+      gust: num((dly.wind_gusts_10m_max || [])[0]),
+      uv: num((dly.uv_index_max || [])[0], 1) };
+  } catch { return null; }
+}
+async function activityWeather(act, opts) {
   const start = s(act.event_date).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return { error: "此活動尚未設定日期，無法查天氣。" };
   const days = Math.min(10, Math.max(1, activityDayCount(act) || 1));
@@ -2251,29 +2274,18 @@ async function activityWeather(act) {
     const date = new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10);
     const place = dayPlaceName(act, i);
     const geo = place ? await geocodePlace(place) : null;
-    let w = null;
-    if (geo && date <= horizon) {
-      try {
-        const resp = await fetch("https://api.open-meteo.com/v1/forecast?latitude=" + geo.lat +
-          "&longitude=" + geo.lon +
-          "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
-          "&timezone=Asia%2FTaipei&start_date=" + date + "&end_date=" + date,
-          { signal: AbortSignal.timeout(6000) });
-        if (resp.ok) {
-          const j = await resp.json();
-          const dly = j && j.daily;
-          if (dly && dly.time && dly.time[0] === date) {
-            w = { code: dly.weather_code[0],
-              tmax: Math.round(dly.temperature_2m_max[0]),
-              tmin: Math.round(dly.temperature_2m_min[0]),
-              rain: dly.precipitation_probability_max[0] };
-          }
-        }
-      } catch {}
-    }
+    const w = geo && date <= horizon ? await dailyWeatherAt(geo, date) : null;
     return { date, place: place || s(act.area), w };
   }));
-  return { rows };
+  // 回程台北天氣（最後一天）：衣物建議頁評估下車溫差
+  let taipei = null;
+  if (opts && opts.taipei && rows.length) {
+    const last = rows[rows.length - 1];
+    const w = last.date <= horizon
+      ? await dailyWeatherAt({ lat: TW_COORDS["台北"][0], lon: TW_COORDS["台北"][1] }, last.date) : null;
+    taipei = { date: last.date, place: "台北", w };
+  }
+  return { rows, taipei };
 }
 function queryTimeTaipei(at, cached) {
   const parts = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei",
@@ -2310,13 +2322,45 @@ async function queryCachePut(env, actId, cmd, data) {
   } catch {}
   return at;
 }
-function weatherFlexBubble(env, act, rows, meta) {
+// 多頁 Flex 附加頁共用卡（天氣衣物/海象/日落月出等）
+function queryPageBubble(env, act, meta, page) {
+  return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
+    { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
+      { type: "box", layout: "horizontal", contents: [
+        { type: "text", text: page.title, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true, flex: 1 },
+        { type: "text", text: page.pageLabel || "", size: "sm", color: "#BECDE6", align: "end", flex: 0 },
+      ] },
+      { type: "text", text: page.subtitle || "", size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
+    ] },
+    { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents:
+      page.sections.flatMap((sec) => [
+        { type: "text", text: sec.heading, weight: "bold", size: "md", color: "#17233D", margin: "md", wrap: true },
+        ...sec.lines.map((line) => ({ type: "text", text: line, size: "sm", color: "#334155", wrap: true })),
+      ]) },
+  ] },
+  footer: { type: "box", layout: "vertical", contents: [
+    queryTimeFooterText(meta && meta.at, meta && meta.cached),
+    { type: "button", style: "primary", color: "#17233D", height: "sm",
+      action: { type: "uri", label: "查看活動",
+        uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
+  ] } };
+}
+function dateLabelZh(date) {
+  const wk = ["日","一","二","三","四","五","六"];
+  const d = new Date(Date.parse(date) + 8 * 3600000);
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}（${wk[d.getUTCDay()]}）`;
+}
+function dirZh(deg) {
+  if (deg == null || isNaN(deg)) return "—";
+  return ["北","東北","東","東南","南","西南","西","西北"][Math.round(((deg % 360) + 360) % 360 / 45) % 8] + "風";
+}
+function weatherFlexBubble(env, act, rows, meta, pageLabel) {
   const wk = ["日","一","二","三","四","五","六"];
   const dayNames = ["第一天","第二天","第三天","第四天","第五天","第六天","第七天","第八天","第九天","第十天"];
   const contents = [
     { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
       { type: "text", text: `🌦️ ${tripNumberLabel(act)} 天氣`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true },
-      { type: "text", text: [s(act.area), s(act.date_text)].filter(Boolean).join("｜") || s(act.event_date).slice(0, 10),
+      { type: "text", text: ([s(act.area), s(act.date_text)].filter(Boolean).join("｜") || s(act.event_date).slice(0, 10)) + (pageLabel ? `・${pageLabel}` : ""),
         size: "sm", color: "#BECDE6", wrap: true },
     ] },
     { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
@@ -2366,6 +2410,80 @@ function weatherText(act, rows) {
     return `${label}：${cond[0]} ${cond[1]} ${r.w.tmin}～${r.w.tmax}°C 降雨 ${r.w.rain == null ? "—" : r.w.rain + "%"}`;
   }).join("\n");
 }
+// /天氣第 2 頁衣物建議（含回程台北）＋第 3 頁打包/風險提醒（規則式，依預報數值）
+function weatherAdviceSections(result) {
+  const rows = (result.rows || []).filter((r) => r.w);
+  const taipei = result.taipei;
+  if (!rows.length) return [
+    { heading: "🧥 衣物建議", lines: ["預報未開放，出發前 15 天內再打 /天氣 看衣物建議。"] },
+    { heading: "🏠 回程台北", lines: ["預報未開放，暫無法評估回程溫差。"] }];
+  const tmin = Math.min(...rows.map((r) => r.w.tmin));
+  const tmax = Math.max(...rows.map((r) => r.w.tmax));
+  const feelMin = Math.min(...rows.map((r) => r.w.feelMin == null ? r.w.tmin : r.w.feelMin));
+  const rainMax = Math.max(...rows.map((r) => r.w.rain || 0));
+  const gustMax = Math.max(...rows.map((r) => r.w.gust || 0));
+  const uvMax = Math.max(...rows.map((r) => r.w.uv || 0));
+  const range = Math.max(...rows.map((r) => r.w.tmax - r.w.tmin));
+  const clothes = [`全程約 ${tmin}～${tmax}°C（體感最低約 ${feelMin}°C）。`];
+  if (feelMin >= 26) clothes.push("短袖短褲為主，帶一件薄外套應付冷氣與車上低溫。");
+  else if (feelMin >= 20) clothes.push("短袖＋薄長袖/薄外套，早晚加一件即可。");
+  else if (feelMin >= 15) clothes.push("長袖＋防風外套，怕冷再加背心或發熱衣。");
+  else if (feelMin >= 10) clothes.push("保暖外套＋長褲，內搭發熱衣，圍巾手套視怕冷程度。");
+  else clothes.push("厚外套/羽絨＋發熱衣褲，帽子手套圍巾都帶。");
+  if (range >= 8) clothes.push(`日夜溫差最大約 ${range}°C，洋蔥式穿搭方便穿脫。`);
+  if (rainMax >= 50) clothes.push(`降雨機率最高 ${rainMax}%，防水外套、摺疊傘、鞋套或備用襪子必帶。`);
+  else if (rainMax >= 30) clothes.push(`降雨機率最高 ${rainMax}%，摺疊傘放隨身包。`);
+  if (gustMax >= 40) clothes.push(`陣風最大約 ${gustMax} km/h，防風外套，帽子選有繩或合頭的。`);
+  if (uvMax >= 8) clothes.push(`UV 最高約 ${uvMax}（過量級），防曬乳、帽子、太陽眼鏡。`);
+  else if (uvMax >= 6) clothes.push(`UV 最高約 ${uvMax}（高量級），記得防曬。`);
+  const back = [];
+  if (taipei && taipei.w) {
+    const tw = taipei.w;
+    const cond = WMO_ZH[tw.code] || ["🌡️", "—"];
+    back.push(`${dateLabelZh(taipei.date)} 回程台北：${cond[0]} ${cond[1]} ${tw.tmin}～${tw.tmax}°C，降雨 ${tw.rain == null ? "—" : tw.rain + "%"}。`);
+    const last = rows[rows.length - 1];
+    const diff = tw.tmin - last.w.tmin;
+    if (diff <= -3) back.push(`台北比${last.place}低溫冷約 ${-diff}°C，外套放隨身行李，下車前先穿上。`);
+    else if (diff >= 3) back.push(`台北比${last.place}暖約 ${diff}°C，回程可少穿一件，厚外套收行李箱即可。`);
+    else back.push(`與${last.place}溫差不大，照當天穿著回台北即可。`);
+    if ((tw.rain || 0) >= 50) back.push("台北回程降雨機率偏高，傘放隨身、行李防水罩先套好。");
+  } else back.push("回程台北預報未開放，出發前再打 /天氣 確認溫差。");
+  return [{ heading: "🧥 衣物建議", lines: clothes }, { heading: "🏠 回程台北天氣", lines: back }];
+}
+function weatherPackingSections(result) {
+  const rows = (result.rows || []).filter((r) => r.w);
+  if (!rows.length) return [{ heading: "🎒 打包提醒", lines: ["預報未開放，出發前再確認。"] }];
+  const pick = (fn) => rows.reduce((a, r) => fn(r) > fn(a) ? r : a, rows[0]);
+  const cold = rows.reduce((a, r) => r.w.tmin < a.w.tmin ? r : a, rows[0]);
+  const wet = pick((r) => r.w.rain || 0), windy = pick((r) => r.w.gust || 0), sunny = pick((r) => r.w.uv || 0);
+  const lines = [
+    `最冷：${dateLabelZh(cold.date)} ${cold.place} ${cold.w.tmin}°C，保暖衣物排那天穿。`,
+    `最濕：${dateLabelZh(wet.date)} ${wet.place} 降雨 ${wet.w.rain == null ? "—" : wet.w.rain + "%"}${wet.w.precip ? `、雨量約 ${wet.w.precip}mm` : ""}，雨具那天放隨身。`,
+  ];
+  if ((windy.w.gust || 0) >= 30) lines.push(`風最大：${dateLabelZh(windy.date)} ${windy.place} 陣風約 ${windy.w.gust} km/h，海邊/山上拍照注意帽子與腳架。`);
+  if ((sunny.w.uv || 0) >= 6) lines.push(`最曬：${dateLabelZh(sunny.date)} ${sunny.place} UV 約 ${sunny.w.uv}，防曬補擦。`);
+  const pack = ["證件、充電線、行動電源、常用藥"];
+  if (Math.max(...rows.map((r) => r.w.rain || 0)) >= 30) pack.push("摺疊傘、防水袋（手機/相機）");
+  if (Math.min(...rows.map((r) => r.w.tmin)) <= 15) pack.push("暖暖包、圍巾手套");
+  if (Math.max(...rows.map((r) => r.w.uv || 0)) >= 6) pack.push("防曬乳、帽子、太陽眼鏡");
+  pack.push("備用衣物一套放隨身（淋濕/弄髒可換）");
+  return [{ heading: "📌 逐日重點", lines },
+    { heading: "🎒 打包清單建議", lines: [pack.join("、") + "。", "預報會變，出發前一天再打 /天氣 對一次。"] }];
+}
+function weatherFlexCarousel(env, act, result, meta) {
+  const bubbles = [
+    weatherFlexBubble(env, act, result.rows, meta, "1/3"),
+    queryPageBubble(env, act, meta, { title: `🧥 ${tripNumberLabel(act)} 衣物建議`, pageLabel: "2/3",
+      subtitle: "依活動期間預報＋回程台北評估", sections: weatherAdviceSections(result) }),
+    queryPageBubble(env, act, meta, { title: `🎒 ${tripNumberLabel(act)} 打包提醒`, pageLabel: "3/3",
+      subtitle: "逐日重點與打包清單建議", sections: weatherPackingSections(result) }),
+  ];
+  return { type: "carousel", contents: bubbles };
+}
+function weatherAdviceText(result) {
+  return [...weatherAdviceSections(result), ...weatherPackingSections(result)]
+    .map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n");
+}
 // /潮汐（v205）：綁定活動逐日地點潮汐。Open-Meteo Marine 免費 API
 // hourly sea_level_height_msl（相對平均海平面潮高 m），逐時取極值＋拋物線內插
 // 推滿潮/乾潮時間與潮高。近海估算，卡上註明對照氣象署。
@@ -2377,15 +2495,22 @@ async function activityTide(act) {
     const date = new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10);
     const place = dayPlaceName(act, i);
     const geo = place ? await geocodePlace(place) : null;
-    let tides = null;
+    let tides = null, sea = null;
     if (geo) {
       try {
         const d0 = new Date(Date.parse(date) - 86400000).toISOString().slice(0, 10);
         const d1 = new Date(Date.parse(date) + 86400000).toISOString().slice(0, 10);
-        const resp = await fetch("https://marine-api.open-meteo.com/v1/marine?latitude=" + geo.lat +
-          "&longitude=" + geo.lon + "&hourly=sea_level_height_msl" +
-          "&timezone=Asia%2FTaipei&start_date=" + d0 + "&end_date=" + d1,
-          { signal: AbortSignal.timeout(6000) });
+        const [resp, windResp] = await Promise.all([
+          fetch("https://marine-api.open-meteo.com/v1/marine?latitude=" + geo.lat +
+            "&longitude=" + geo.lon + "&hourly=sea_level_height_msl,wave_height,wave_direction,wave_period" +
+            "&timezone=Asia%2FTaipei&start_date=" + d0 + "&end_date=" + d1,
+            { signal: AbortSignal.timeout(6000) }),
+          fetch("https://api.open-meteo.com/v1/forecast?latitude=" + geo.lat +
+            "&longitude=" + geo.lon +
+            "&daily=wind_speed_10m_max,wind_gusts_10m_max,wind_direction_10m_dominant" +
+            "&timezone=Asia%2FTaipei&start_date=" + date + "&end_date=" + date,
+            { signal: AbortSignal.timeout(6000) }).catch(() => null),
+        ]);
         if (resp.ok) {
           const j = await resp.json();
           const times = (j.hourly && j.hourly.time) || [];
@@ -2407,20 +2532,40 @@ async function activityTide(act) {
             tides.push({ type: isHigh ? "滿潮" : "乾潮", time: `${hh}:${mm}`,
               height: Math.round(hgt * 100) / 100 });
           }
+          // 海象：當日最大浪高與其浪向/週期
+          const waves = (j.hourly && j.hourly.wave_height) || [];
+          const waveDirs = (j.hourly && j.hourly.wave_direction) || [];
+          const wavePeriods = (j.hourly && j.hourly.wave_period) || [];
+          let bestK = -1;
+          waves.forEach((v, k) => {
+            if (v != null && String(times[k]).startsWith(date) && (bestK < 0 || v > waves[bestK])) bestK = k;
+          });
+          if (bestK >= 0) sea = { waveMax: Math.round(waves[bestK] * 10) / 10,
+            waveDir: waveDirs[bestK], wavePeriod: wavePeriods[bestK] == null ? null : Math.round(wavePeriods[bestK]) };
+        }
+        if (windResp && windResp.ok) {
+          const wj = await windResp.json();
+          const dly = wj && wj.daily;
+          if (dly && dly.time && dly.time[0] === date) {
+            sea = Object.assign(sea || {}, {
+              windMax: dly.wind_speed_10m_max[0] == null ? null : Math.round(dly.wind_speed_10m_max[0]),
+              gustMax: dly.wind_gusts_10m_max[0] == null ? null : Math.round(dly.wind_gusts_10m_max[0]),
+              windDir: dly.wind_direction_10m_dominant[0] });
+          }
         }
       } catch {}
     }
-    return { date, place: place || s(act.area), tides };
+    return { date, place: place || s(act.area), tides, sea };
   }));
   return { rows };
 }
-function tideFlexBubble(env, act, rows, meta) {
+function tideFlexBubble(env, act, rows, meta, pageLabel) {
   const wk = ["日","一","二","三","四","五","六"];
   const dayNames = ["第一天","第二天","第三天","第四天","第五天","第六天","第七天","第八天","第九天","第十天"];
   const contents = [
     { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
       { type: "text", text: `🌊 ${tripNumberLabel(act)} 潮汐`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true },
-      { type: "text", text: [s(act.area), s(act.date_text)].filter(Boolean).join("｜") || s(act.event_date).slice(0, 10),
+      { type: "text", text: ([s(act.area), s(act.date_text)].filter(Boolean).join("｜") || s(act.event_date).slice(0, 10)) + (pageLabel ? `・${pageLabel}` : ""),
         size: "sm", color: "#BECDE6", wrap: true },
     ] },
     { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
@@ -2463,6 +2608,43 @@ function tideText(act, rows) {
     return `${label}：` + r.tides.map((td) => `${td.type} ${td.time}（${td.height.toFixed(2)}m）`).join("、");
   }).join("\n") + "\n近海估算值，趕海/玩水請對照中央氣象署。";
 }
+// /潮汐 /海象第 2 頁：浪高風向＋搭船去回程注意事項
+function seaLevelZh(sea) {
+  if (!sea || sea.waveMax == null) return "資料未開放";
+  if (sea.waveMax < 1) return "海象平穩";
+  if (sea.waveMax < 1.5) return "浪稍大，易暈船者先吃暈船藥";
+  if (sea.waveMax < 2.5) return "風浪大，船身搖晃明顯";
+  return "浪高偏大，有停航風險，以船公司公告為準";
+}
+function seaSections(result) {
+  const rows = result.rows || [];
+  const lines = rows.map((r) => {
+    if (!r.sea || (r.sea.waveMax == null && r.sea.windMax == null))
+      return `${dateLabelZh(r.date)} ${r.place}：海象資料未開放`;
+    const parts = [];
+    if (r.sea.waveMax != null) parts.push(`浪高最大約 ${r.sea.waveMax}m（${dirZh(r.sea.waveDir).replace("風", "浪")}${r.sea.wavePeriod ? `、週期約 ${r.sea.wavePeriod} 秒` : ""}）`);
+    if (r.sea.windMax != null) parts.push(`${dirZh(r.sea.windDir)} 最大約 ${r.sea.windMax} km/h${r.sea.gustMax ? `、陣風 ${r.sea.gustMax}` : ""}`);
+    return `${dateLabelZh(r.date)} ${r.place}：${parts.join("；")}・${seaLevelZh(r.sea)}`;
+  });
+  const first = rows[0], last = rows[rows.length - 1];
+  const boat = [];
+  if (first) boat.push(`去程（${dateLabelZh(first.date)} ${first.place}）：${seaLevelZh(first.sea)}${first.sea && first.sea.waveMax != null ? `，浪高約 ${first.sea.waveMax}m` : ""}。`);
+  if (last && last !== first) boat.push(`回程（${dateLabelZh(last.date)} ${last.place}）：${seaLevelZh(last.sea)}${last.sea && last.sea.waveMax != null ? `，浪高約 ${last.sea.waveMax}m` : ""}。`);
+  boat.push("暈船藥出發前 30～60 分鐘吃，搭船前吃清淡、不要空腹也不要太飽。");
+  boat.push("坐船身中段、靠窗看地平線較不暈；手機相機放防水袋，行李套防水罩。");
+  boat.push("提早到碼頭確認班次與登船口；回程接駁預留彈性，停航/延誤以船公司公告為準。");
+  return [{ heading: "🌊 浪高與風向", lines }, { heading: "⛴️ 搭船去回程注意事項", lines: boat }];
+}
+function tideFlexCarousel(env, act, result, meta) {
+  return { type: "carousel", contents: [
+    tideFlexBubble(env, act, result.rows, meta, "1/2"),
+    queryPageBubble(env, act, meta, { title: `🌊 ${tripNumberLabel(act)} 海象`, pageLabel: "2/2",
+      subtitle: "浪高・風向・搭船去回程（近海估算）", sections: seaSections(result) }),
+  ] };
+}
+function seaText(result) {
+  return seaSections(result).map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n");
+}
 // /拍銀河（v205）：Chuan 描述詞模板帶行程+天氣，Gemini 評估銀河星空可行性。
 // 額度：用緩衝額度，每日上限 20 次（feature=galaxy 記 ai_request_log）；
 // 同活動結果留底 4 小時，重複打不燒額度。模型 Flash-Lite（免費約500/日）。
@@ -2476,6 +2658,70 @@ function moonPhaseInfo(dateStr) {
     [20.3,"虧凸月"],[24,"下弦月"],[27.7,"殘月"],[99,"新月"]];
   const name = names.find(([lim]) => age < lim)[1];
   return `月齡 ${age.toFixed(1)} 天・${name}・照亮約 ${illum}%`;
+}
+// 日落/月出/月落（低精度天文公式估算，誤差約數分鐘）：逐日地點座標掃描高度角過零
+function sunMoonAlt(dateMs, lat, lon) {
+  const rad = Math.PI / 180;
+  const d = dateMs / 86400000 - 10957.5; // 自 J2000.0 起天數（近似）
+  const norm = (x) => ((x % 360) + 360) % 360;
+  // 太陽黃經與赤經赤緯
+  const L = norm(280.460 + 0.9856474 * d), g = norm(357.528 + 0.9856003 * d) * rad;
+  const lambdaS = norm(L + 1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * rad;
+  const eps = 23.439 * rad;
+  const raS = Math.atan2(Math.cos(eps) * Math.sin(lambdaS), Math.cos(lambdaS));
+  const decS = Math.asin(Math.sin(eps) * Math.sin(lambdaS));
+  // 月球黃經黃緯（主要項）
+  const Lm = norm(218.316 + 13.176396 * d), Mm = norm(134.963 + 13.064993 * d) * rad;
+  const F = norm(93.272 + 13.229350 * d) * rad;
+  const lambdaM = norm(Lm + 6.289 * Math.sin(Mm)) * rad;
+  const betaM = 5.128 * Math.sin(F) * rad;
+  const raM = Math.atan2(Math.sin(lambdaM) * Math.cos(eps) - Math.tan(betaM) * Math.sin(eps), Math.cos(lambdaM));
+  const decM = Math.asin(Math.sin(betaM) * Math.cos(eps) + Math.cos(betaM) * Math.sin(eps) * Math.sin(lambdaM));
+  // 格林威治恆星時（度）
+  const gmst = norm(280.46061837 + 360.98564736629 * d);
+  const alt = (ra, dec) => {
+    const ha = norm(gmst + lon - ra / rad) * rad;
+    return Math.asin(Math.sin(dec) * Math.sin(lat * rad) +
+      Math.cos(dec) * Math.cos(lat * rad) * Math.cos(ha)) / rad;
+  };
+  return { sun: alt(raS, decS), moon: alt(raM, decM) };
+}
+function astroTimesForDay(date, lat, lon) {
+  const startMs = Date.parse(date + "T00:00:00+08:00");
+  const step = 10 * 60000;
+  const fmt = (ms) => new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei",
+    hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(ms));
+  const out = { sunset: null, moonrise: null, moonset: null };
+  let prev = sunMoonAlt(startMs, lat, lon);
+  for (let t = startMs + step; t <= startMs + 86400000; t += step) {
+    const cur = sunMoonAlt(t, lat, lon);
+    const cross = (a, b, level) => t - step + step * (level - a) / (b - a);
+    if (!out.sunset && prev.sun > -0.833 && cur.sun <= -0.833) out.sunset = fmt(cross(prev.sun, cur.sun, -0.833));
+    if (!out.moonrise && prev.moon <= 0.125 && cur.moon > 0.125) out.moonrise = fmt(cross(prev.moon, cur.moon, 0.125));
+    if (!out.moonset && prev.moon > 0.125 && cur.moon <= 0.125) out.moonset = fmt(cross(prev.moon, cur.moon, 0.125));
+    prev = cur;
+  }
+  return out;
+}
+async function activityAstro(act) {
+  const start = s(act.event_date).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return [];
+  const days = Math.min(10, Math.max(1, activityDayCount(act) || 1));
+  return Promise.all(Array.from({ length: days }, async (_, i) => {
+    const date = new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10);
+    const place = dayPlaceName(act, i);
+    const geo = place ? await geocodePlace(place) : null;
+    const times = geo ? astroTimesForDay(date, geo.lat, geo.lon) : null;
+    return { date, place: place || s(act.area), times, phase: moonPhaseInfo(date) };
+  }));
+}
+function astroSections(astro) {
+  const lines = (astro || []).map((r) => r.times
+    ? `${dateLabelZh(r.date)} ${r.place}：日落 ${r.times.sunset || "—"}・月出 ${r.times.moonrise || "—"}・月落 ${r.times.moonset || "—"}（${r.phase}）`
+    : `${dateLabelZh(r.date)} ${r.place}：座標不明，無法估算`);
+  lines.push("天全黑約在日落後 1 小時；月出前或月落後天空較暗，銀河較清楚。");
+  lines.push("時間為公式估算（誤差約數分鐘），實際以中央氣象署天文資料為準。");
+  return [{ heading: "🌇 日落・月出・月落", lines }];
 }
 async function nightCloudAvg(place, date) {
   const geo = place ? await geocodePlace(place) : null;
@@ -2619,59 +2865,42 @@ async function geminiGalaxy(env, act, bypassCooldown) {
   } finally { clearTimeout(timer); }
 }
 function galaxyFlexCarousel(env, act, result) {
-  // AI 已分頁（每頁字數相當）→ 直接一頁一張卡，不再由系統切段
+  let pages;
   if (result.pages && result.pages.length) {
-    const pages = result.pages.slice(0, 10);
-    const bubbles = pages.map((page, idx) => ({
-      type: "bubble",
-      body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
-        { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
-          { type: "box", layout: "horizontal", contents: [
-            { type: "text", text: `🌌 ${tripNumberLabel(act)} 拍星空評估`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true, flex: 1 },
-            { type: "text", text: `${idx + 1}/${pages.length}`, size: "sm", color: "#BECDE6", align: "end", flex: 0 },
-          ] },
-          { type: "text", text: page.title + (result.cached ? "（4 小時內留底）" : ""),
-            size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
-        ] },
-        { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
-          ...page.lines.map((line) => ({ type: "text", text: line, wrap: true, size: "sm", color: "#334155" })),
-          ...(idx === pages.length - 1 ? [{ type: "text", text: "AI 評估僅供參考，出發前再看雲圖與月相。",
-            size: "xs", color: "#94A3B8", margin: "md", wrap: true }] : []),
-        ] },
-      ] },
-      footer: { type: "box", layout: "vertical", contents: [
-        queryTimeFooterText(result.at, result.cached),
-        { type: "button", style: "primary", color: "#17233D", height: "sm",
-          action: { type: "uri", label: "查看活動",
-            uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
-      ] },
-    }));
-    return bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles };
+    // AI 已分頁（每頁字數相當）→ 直接一頁一張卡，不再由系統切段
+    pages = result.pages.slice(0, 9);
+  } else {
+    const rawLines = s(result.text).split("\n").map((x) => x.trim()).filter(Boolean)
+      .map((x) => x.replace(/^#+\s*/, "").replace(/\*\*/g, "").slice(0, 300));
+    const titles = ["整體可行性結論", "各項條件評估", "實務建議與拍攝對策"];
+    const sections = [[], [], []];
+    let cur = 0, seen = false;
+    for (const line of rawLines) {
+      const m = line.match(/^([123])[.、]\s*(.*)$/);
+      if (m) { cur = Number(m[1]) - 1; seen = true; if (m[2] && !titles.some((x) => m[2].includes(x.slice(0,4)))) sections[cur].push(m[2]); continue; }
+      sections[seen ? cur : 0].push(line);
+    }
+    pages = [];
+    sections.forEach((lines, i) => {
+      const body = lines.length ? lines : ["（AI 未提供此段）"];
+      for (let k = 0; k < body.length && pages.length < 9; k += 14)
+        pages.push({ title: titles[i], lines: body.slice(k, k + 14) });
+    });
   }
-  const rawLines = s(result.text).split("\n").map((x) => x.trim()).filter(Boolean)
-    .map((x) => x.replace(/^#+\s*/, "").replace(/\*\*/g, "").slice(0, 300));
-  const titles = ["整體可行性結論", "各項條件評估", "實務建議與拍攝對策"];
-  const sections = [[], [], []];
-  let cur = 0, seen = false;
-  for (const line of rawLines) {
-    const m = line.match(/^([123])[.、]\s*(.*)$/);
-    if (m) { cur = Number(m[1]) - 1; seen = true; if (m[2] && !titles.some((x) => m[2].includes(x.slice(0,4)))) sections[cur].push(m[2]); continue; }
-    sections[seen ? cur : 0].push(line);
-  }
-  // 長段再切頁，避免單頁過長；carousel 上限 10 頁
-  const pages = [];
-  sections.forEach((lines, i) => {
-    const body = lines.length ? lines : ["（AI 未提供此段）"];
-    for (let k = 0; k < body.length && pages.length < 10; k += 14)
-      pages.push({ title: titles[i], lines: body.slice(k, k + 14) });
-  });
-  const bubbles = pages.slice(0, 10).map((page, idx) => ({
+  // 第 1 頁日落・月出・月落，AI 評估頁接續
+  const hasAstro = result.astro && result.astro.length;
+  const total = pages.length + (hasAstro ? 1 : 0);
+  const bubbles = [];
+  if (hasAstro) bubbles.push(queryPageBubble(env, act, result, {
+    title: `🌇 ${tripNumberLabel(act)} 日落・月出・月落`, pageLabel: `1/${total}`,
+    subtitle: "逐日地點估算，配合 AI 評估看拍攝時段", sections: astroSections(result.astro) }));
+  pages.forEach((page, idx) => bubbles.push({
     type: "bubble",
     body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
       { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
         { type: "box", layout: "horizontal", contents: [
           { type: "text", text: `🌌 ${tripNumberLabel(act)} 拍星空評估`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true, flex: 1 },
-          { type: "text", text: `${idx + 1}/${pages.length}`, size: "sm", color: "#BECDE6", align: "end", flex: 0 },
+          { type: "text", text: `${idx + 1 + (hasAstro ? 1 : 0)}/${total}`, size: "sm", color: "#BECDE6", align: "end", flex: 0 },
         ] },
         { type: "text", text: page.title + (result.cached ? "（4 小時內留底）" : ""),
           size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
@@ -2689,7 +2918,7 @@ function galaxyFlexCarousel(env, act, result) {
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
     ] },
   }));
-  return bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles };
+  return bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles.slice(0, 10) };
 }
 async function latestCheckinRound(env, activityId) {
   try {
@@ -3460,15 +3689,16 @@ async function handleLineWebhook(request, env, ctx) {
             // 一對一能查到綁定活動＝/測試 模式，不受 4 小時冷卻限制、每次重查
             const bypassCooldown = !(ev.source && (ev.source.groupId || ev.source.roomId));
             let meta = bypassCooldown ? null : await queryCacheGet(env, act.id, "/天氣");
-            let result = meta ? { rows: meta.data } : await activityWeather(act);
+            if (meta && Array.isArray(meta.data)) meta = null; // 舊版留底無台北/衣物資料，重查一次
+            let result = meta ? meta.data : await activityWeather(act, { taipei: true });
             if (result.error) {
               await replyLine(env, ev.replyToken, [{ type: "text", text: "🌦️ " + result.error, quickReply: QUERY_QUICK_REPLY }]);
             } else {
-              if (!meta) meta = { at: await queryCachePut(env, act.id, "/天氣", result.rows), cached: false };
+              if (!meta) meta = { at: await queryCachePut(env, act.id, "/天氣", result), cached: false };
               await replyFlexOrText(env, ev.replyToken,
                 `${tripNumberLabel(act)} 天氣`.slice(0, 100),
-                weatherFlexBubble(env, act, result.rows, meta),
-                weatherText(act, result.rows) + "\n" + queryTimeTaipei(meta.at, meta.cached),
+                weatherFlexCarousel(env, act, result, meta),
+                weatherText(act, result.rows) + "\n" + weatherAdviceText(result) + "\n" + queryTimeTaipei(meta.at, meta.cached),
                 QUERY_QUICK_REPLY);
             }
           }
@@ -3479,8 +3709,8 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      // /潮汐 /拍星空（舊名 /拍星星 /拍銀河 相容）：綁定活動群組專用（/測試 模式一對一可用）
-      if (cmd === "/潮汐" || cmd === "/拍星空" || cmd === "/拍星星" || cmd === "/拍銀河") {
+      // /潮汐（/海象 同義）/拍星空（/拍星星 /星星 /星空 /銀河 同義）：綁定活動群組專用（/測試 模式一對一可用）
+      if (["/潮汐", "/海象", "/拍星空", "/拍星星", "/星星", "/星空", "/銀河"].includes(cmd)) {
         let boundAct = null;
         try {
           boundAct = await effectiveBoundActivity(env, ev);
@@ -3491,25 +3721,29 @@ async function handleLineWebhook(request, env, ctx) {
             const act = (await getActivityRow(env, boundAct.id).catch(() => null)) || boundAct;
             // 一對一能查到綁定活動＝/測試 模式，不受 4 小時冷卻限制、每次重查
             const bypassCooldown = !(ev.source && (ev.source.groupId || ev.source.roomId));
-            if (cmd === "/潮汐") {
+            if (cmd === "/潮汐" || cmd === "/海象") {
               let meta = bypassCooldown ? null : await queryCacheGet(env, act.id, "/潮汐");
-              let result = meta ? { rows: meta.data } : await activityTide(act);
+              if (meta && Array.isArray(meta.data)) meta = null; // 舊版留底無海象資料，重查一次
+              let result = meta ? meta.data : await activityTide(act);
               if (result.error) {
                 await replyLine(env, ev.replyToken, [{ type: "text", text: "🌊 " + result.error, quickReply: QUERY_QUICK_REPLY }]);
               } else {
-                if (!meta) meta = { at: await queryCachePut(env, act.id, "/潮汐", result.rows), cached: false };
+                if (!meta) meta = { at: await queryCachePut(env, act.id, "/潮汐", result), cached: false };
                 await replyFlexOrText(env, ev.replyToken,
-                  `${tripNumberLabel(act)} 潮汐`.slice(0, 100),
-                  tideFlexBubble(env, act, result.rows, meta),
-                  tideText(act, result.rows) + "\n" + queryTimeTaipei(meta.at, meta.cached),
+                  `${tripNumberLabel(act)} 潮汐・海象`.slice(0, 100),
+                  tideFlexCarousel(env, act, result, meta),
+                  tideText(act, result.rows) + "\n" + seaText(result) + "\n" + queryTimeTaipei(meta.at, meta.cached),
                   QUERY_QUICK_REPLY);
               }
             } else {
               const result = await geminiGalaxy(env, act, bypassCooldown);
+              result.astro = await activityAstro(act).catch(() => []);
               await replyFlexOrText(env, ev.replyToken,
                 `${tripNumberLabel(act)} 拍星空評估`.slice(0, 100),
                 galaxyFlexCarousel(env, act, result),
-                `🌌 ${tripNumberLabel(act)} 拍星空評估\n` + galaxyResultText(result).slice(0, 4500) +
+                `🌌 ${tripNumberLabel(act)} 拍星空評估\n` +
+                  astroSections(result.astro).map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n") + "\n" +
+                  galaxyResultText(result).slice(0, 4000) +
                   "\n" + queryTimeTaipei(result.at, result.cached),
                 QUERY_QUICK_REPLY);
             }
@@ -3518,7 +3752,7 @@ async function handleLineWebhook(request, env, ctx) {
           console.error("tide/galaxy command failed", String(e && e.message || e));
           await replyLine(env, ev.replyToken, [{ type: "text",
             text: (e instanceof ApiError ? "🌌 " + e.message
-              : cmd === "/潮汐" ? "🌊 潮汐查詢失敗，請稍後再輸入 /潮汐。"
+              : (cmd === "/潮汐" || cmd === "/海象") ? "🌊 潮汐查詢失敗，請稍後再輸入 /潮汐。"
               : "🌌 拍星空評估失敗，請稍後再輸入 /拍星空。") }]);
         }
         continue;
