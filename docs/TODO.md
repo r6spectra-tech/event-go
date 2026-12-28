@@ -6,11 +6,13 @@
 > 安全規則：不寫任何密鑰、token、個人資料；SQL 是否已跑不確定時寫「未確認」，不猜。
 
 - 正式站：https://event-go.r6spectra.workers.dev
-- 目前版號：20261228-206（綁 LINE 名單 roster_name=null 先匯入、配對補稱呼）
+- 目前版號：20261228-207（點歌自動輪詢 90 秒＋手動更新 30 秒冷卻）
 - Repo：r6spectra-tech/event-go（private）
 - 架構：Cloudflare Worker + D1 + R2 + LIFF；點歌佇列仍在 GAS + gviz，暫停／拍手／計時狀態在 D1
 
 ## 待決定
+
+- [ ] 2026-12-28 點歌 CF 化評估（結論：建議做，但排在行程11 之後、非急件）：現況佇列事件 song-log/song-dj/songs 在公開表 gviz 讀、寫入走 GAS（requestSong/cancelSong/setSongStatus/claimSongDj/releaseSongDj，outbox 重送）；暫停/拍手/計時/歌名補填已在 D1。搬 D1 需新表 song_events（activity_id/bus/event_json/created_at，索引 activity+bus）＋song_dj（activity/bus/user/nick/since）＋song_catalog（no/title/singer），API 讀佇列（可 edge 快取 5–10 秒或回傳版本號未變回 304）、寫入驗 LINE token（現 GAS 只信前端 userId，CF 化順便補身分驗證、遙控器權限後端擋）。成本：Worker/D1 免費額度內（一車 40 人、90 秒輪詢約每人每小時 40 次讀、整車 1600 次/小時，D1 讀取免費額度每日 500 萬列、Workers 每日 10 萬請求，遠低於上限；寫入每首歌數次可忽略）。步驟：1) 建表＋API 與 GAS 雙寫一趟活動對帳 2) 前端讀切 D1、gviz 留 fallback 3) 我的歌單/大家常點改 D1 聚合查詢（現 gviz group by）4) 歷史 song-log 匯入 D1（保我的歌單/常點）5) 停 GAS、公開表可轉私人（順便解公開表暴露點歌人名單）。風險：切換當下佇列不一致（選非活動日切、雙寫對帳）、outbox 舊版手機殘留事件送 GAS 遺失（切換後 GAS 仍收但前端不讀，留一版相容期）、deriveSongQueue 事件格式不變可降低風險。效益：拿掉 GAS 冷啟動/配額與 gviz 延遲（狀態同步灰底等待變短）、身分驗證、公開表可關。90 秒輪詢後流量已小，CF 化主要買即時性與安全、不是省流量。
 
 - [ ] 2026-12-21 新增／編輯活動表單風格：三版預覽已交付（推薦 A 骨架＋B hero），選版或維持 v143 尚未決定。下一步：Chuan 選版後才實作。
 - [ ] 2026-12-20 LINE 指令 quick-reply 列：已預覽，是否加入未決定。
@@ -24,6 +26,8 @@
 - [ ] Telegram 是否拆管理員／參加者兩個群組：已評估，未決定。
 
 ## 待實機驗證
+
+- [ ] v207 點歌輪詢：開點歌頁看「🔄 更新佇列」按鈕，按下更新後 30 秒冷卻倒數、期間不能再按；自動更新 90 秒一次（原 10 秒）。
 
 - [ ] v206 roster_name=null 先匯入：貼 44 筆只有 line_name 的 JSON 匯入看新增/綁定數與「待補稱呼」標籤；之後配對 JSON 匯入看「補稱呼 N 人」且總數不增加。
 
