@@ -6,7 +6,7 @@
 > 安全規則：不寫任何密鑰、token、個人資料；SQL 是否已跑不確定時寫「未確認」，不猜。
 
 - 正式站：https://event-go.r6spectra.workers.dev
-- 目前版號：20261228-210（/拍星星 改名 /拍星空、舊名 /拍星星 /拍銀河 相容；拍星空回覆改多頁 Flex carousel 結論/條件/建議分頁；/天氣 /潮汐 /拍星空 Flex 底部加查詢日期時間台北）
+- 目前版號：20261228-211（/天氣 /潮汐 /拍星空 Flex 加 quick reply 三指令；每活動每指令 4 小時冷卻、冷卻內回留底結果標上次查詢時間）
 - Repo：r6spectra-tech/event-go（private）
 - 架構：Cloudflare Worker + D1 + R2 + LIFF；點歌佇列仍在 GAS + gviz，暫停／拍手／計時狀態在 D1
 

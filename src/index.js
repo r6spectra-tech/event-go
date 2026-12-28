@@ -2275,16 +2275,42 @@ async function activityWeather(act) {
   }));
   return { rows };
 }
-function queryTimeTaipei() {
+function queryTimeTaipei(at, cached) {
   const parts = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei",
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })
-    .formatToParts(new Date()).reduce((o, x) => (o[x.type] = x.value, o), {});
-  return `查詢時間：${parts.year}/${parts.month}/${parts.day} ${parts.hour}:${parts.minute}（台北）`;
+    .formatToParts(at ? new Date(at) : new Date()).reduce((o, x) => (o[x.type] = x.value, o), {});
+  const label = cached ? "上次查詢時間（4 小時內顯示留底結果）" : "查詢時間";
+  return `${label}：${parts.year}/${parts.month}/${parts.day} ${parts.hour}:${parts.minute}（台北）`;
 }
-function queryTimeFooterText() {
-  return { type: "text", text: queryTimeTaipei(), size: "xs", color: "#94A3B8", align: "center", margin: "sm" };
+function queryTimeFooterText(at, cached) {
+  return { type: "text", text: queryTimeTaipei(at, cached), size: "xs", color: "#94A3B8", align: "center", margin: "sm", wrap: true };
 }
-function weatherFlexBubble(env, act, rows) {
+// /天氣 /潮汐 /拍星空：每活動每指令 4 小時冷卻，冷卻內回留底結果
+const QUERY_COOLDOWN_MS = 4 * 3600000;
+const QUERY_QUICK_REPLY = { items: ["/天氣","/潮汐","/拍星空"].map((c) => ({
+  type: "action", action: { type: "message", label: c, text: c } })) };
+async function queryCacheGet(env, actId, cmd) {
+  try {
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS query_result_cache
+      (activity_id TEXT, cmd TEXT, result TEXT, created_at TEXT, PRIMARY KEY(activity_id,cmd))`).run();
+    const hit = await env.DB.prepare("SELECT * FROM query_result_cache WHERE activity_id=? AND cmd=?")
+      .bind(actId, cmd).first();
+    if (hit && hit.result && Date.now() - Date.parse(hit.created_at) < QUERY_COOLDOWN_MS)
+      return { data: JSON.parse(hit.result), at: hit.created_at, cached: true };
+  } catch (e) { console.log("query cache read failed", String(e && e.message || e)); }
+  return null;
+}
+async function queryCachePut(env, actId, cmd, data) {
+  const at = new Date().toISOString();
+  try {
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS query_result_cache
+      (activity_id TEXT, cmd TEXT, result TEXT, created_at TEXT, PRIMARY KEY(activity_id,cmd))`).run();
+    await env.DB.prepare("INSERT OR REPLACE INTO query_result_cache (activity_id,cmd,result,created_at) VALUES (?,?,?,?)")
+      .bind(actId, cmd, JSON.stringify(data), at).run();
+  } catch {}
+  return at;
+}
+function weatherFlexBubble(env, act, rows, meta) {
   const wk = ["日","一","二","三","四","五","六"];
   const dayNames = ["第一天","第二天","第三天","第四天","第五天","第六天","第七天","第八天","第九天","第十天"];
   const contents = [
@@ -2324,7 +2350,7 @@ function weatherFlexBubble(env, act, rows) {
   ];
   return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents },
     footer: { type: "box", layout: "vertical", contents: [
-      queryTimeFooterText(),
+      queryTimeFooterText(meta && meta.at, meta && meta.cached),
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "查看活動",
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
@@ -2388,7 +2414,7 @@ async function activityTide(act) {
   }));
   return { rows };
 }
-function tideFlexBubble(env, act, rows) {
+function tideFlexBubble(env, act, rows, meta) {
   const wk = ["日","一","二","三","四","五","六"];
   const dayNames = ["第一天","第二天","第三天","第四天","第五天","第六天","第七天","第八天","第九天","第十天"];
   const contents = [
@@ -2422,7 +2448,7 @@ function tideFlexBubble(env, act, rows) {
   ];
   return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents },
     footer: { type: "box", layout: "vertical", contents: [
-      queryTimeFooterText(),
+      queryTimeFooterText(meta && meta.at, meta && meta.cached),
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "查看活動",
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
@@ -2439,7 +2465,7 @@ function tideText(act, rows) {
 }
 // /拍銀河（v205）：Chuan 描述詞模板帶行程+天氣，Gemini 評估銀河星空可行性。
 // 額度：用緩衝額度，每日上限 20 次（feature=galaxy 記 ai_request_log）；
-// 同活動結果快取 6 小時，重複打不燒額度。模型 Flash-Lite（免費約500/日）。
+// 同活動結果留底 4 小時，重複打不燒額度。模型 Flash-Lite（免費約500/日）。
 const GALAXY_DAILY_LIMIT = 20;
 function moonPhaseInfo(dateStr) {
   const synodic = 29.53058867;
@@ -2516,8 +2542,8 @@ async function geminiGalaxy(env, act) {
       (activity_id TEXT PRIMARY KEY, result TEXT, created_at TEXT)`).run();
     const hit = await env.DB.prepare("SELECT * FROM galaxy_cache WHERE activity_id=?")
       .bind(act.id).first();
-    if (hit && hit.result && Date.now() - Date.parse(hit.created_at) < 6 * 3600000)
-      return { text: hit.result, cached: true };
+    if (hit && hit.result && Date.now() - Date.parse(hit.created_at) < QUERY_COOLDOWN_MS)
+      return { text: hit.result, cached: true, at: hit.created_at };
   } catch (e) { console.log("galaxy cache read failed", String(e && e.message || e)); }
   const apiKey = geminiPhotoKey(env);
   if (!apiKey.key) throw new ApiError(503, "AI 評估尚未啟用（未設定 GEMINI_API_KEY）");
@@ -2549,11 +2575,12 @@ async function geminiGalaxy(env, act) {
     const text = ((cand && cand.content && cand.content.parts) || [])
       .map((x) => x.text || "").join("").trim();
     if (!text) throw new ApiError(502, "AI 沒有回傳評估結果，請稍後再打 /拍星空");
+    const at = new Date().toISOString();
     try {
       await env.DB.prepare("INSERT OR REPLACE INTO galaxy_cache (activity_id,result,created_at) VALUES (?,?,?)")
-        .bind(act.id, text, new Date().toISOString()).run();
+        .bind(act.id, text, at).run();
     } catch {}
-    return { text, cached: false };
+    return { text, cached: false, at };
   } catch (e) {
     if (e instanceof ApiError) throw e;
     await logAiRequest(env, "galaxy", model, "error", 0, startedAt, parts,
@@ -2587,7 +2614,7 @@ function galaxyFlexCarousel(env, act, result) {
           { type: "text", text: `🌌 ${tripNumberLabel(act)} 拍星空評估`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true, flex: 1 },
           { type: "text", text: `${idx + 1}/${pages.length}`, size: "sm", color: "#BECDE6", align: "end", flex: 0 },
         ] },
-        { type: "text", text: page.title + (result.cached ? "（6 小時內快取）" : ""),
+        { type: "text", text: page.title + (result.cached ? "（4 小時內留底）" : ""),
           size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
       ] },
       { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
@@ -2597,7 +2624,7 @@ function galaxyFlexCarousel(env, act, result) {
       ] },
     ] },
     footer: { type: "box", layout: "vertical", contents: [
-      queryTimeFooterText(),
+      queryTimeFooterText(result.at, result.cached),
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "查看活動",
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
@@ -2625,9 +2652,15 @@ async function openPolls(env, activityId) {
   } catch { return []; }
 }
 // 新指令共用回覆：Flex 失敗 fallback 純文字，reply 免費
-async function replyFlexOrText(env, replyToken, altText, contents, fallbackText) {
-  const sent = await replyLine(env, replyToken, [{ type: "flex", altText, contents }]);
-  if (!sent.ok && !sent.skipped) await replyLine(env, replyToken, [{ type: "text", text: fallbackText }]);
+async function replyFlexOrText(env, replyToken, altText, contents, fallbackText, quickReply) {
+  const msg = { type: "flex", altText, contents };
+  if (quickReply) msg.quickReply = quickReply;
+  const sent = await replyLine(env, replyToken, [msg]);
+  if (!sent.ok && !sent.skipped) {
+    const fb = { type: "text", text: fallbackText };
+    if (quickReply) fb.quickReply = quickReply;
+    await replyLine(env, replyToken, [fb]);
+  }
 }
 
 // 指令共用：群組已綁定的活動（最近綁定的優先）；未綁/一對一回 null
@@ -3365,13 +3398,17 @@ async function handleLineWebhook(request, env, ctx) {
             await replyUnboundGroup(env, ev.replyToken, "/天氣");
           } else {
             const act = (await getActivityRow(env, boundAct.id).catch(() => null)) || boundAct;
-            const result = await activityWeather(act);
+            let meta = await queryCacheGet(env, act.id, "/天氣");
+            let result = meta ? { rows: meta.data } : await activityWeather(act);
             if (result.error) {
-              await replyLine(env, ev.replyToken, [{ type: "text", text: "🌦️ " + result.error }]);
+              await replyLine(env, ev.replyToken, [{ type: "text", text: "🌦️ " + result.error, quickReply: QUERY_QUICK_REPLY }]);
             } else {
+              if (!meta) meta = { at: await queryCachePut(env, act.id, "/天氣", result.rows), cached: false };
               await replyFlexOrText(env, ev.replyToken,
                 `${tripNumberLabel(act)} 天氣`.slice(0, 100),
-                weatherFlexBubble(env, act, result.rows), weatherText(act, result.rows));
+                weatherFlexBubble(env, act, result.rows, meta),
+                weatherText(act, result.rows) + "\n" + queryTimeTaipei(meta.at, meta.cached),
+                QUERY_QUICK_REPLY);
             }
           }
         } catch (e) {
@@ -3392,20 +3429,26 @@ async function handleLineWebhook(request, env, ctx) {
             await ensureActivityOriginalColumn(env).catch(() => {});
             const act = (await getActivityRow(env, boundAct.id).catch(() => null)) || boundAct;
             if (cmd === "/潮汐") {
-              const result = await activityTide(act);
+              let meta = await queryCacheGet(env, act.id, "/潮汐");
+              let result = meta ? { rows: meta.data } : await activityTide(act);
               if (result.error) {
-                await replyLine(env, ev.replyToken, [{ type: "text", text: "🌊 " + result.error }]);
+                await replyLine(env, ev.replyToken, [{ type: "text", text: "🌊 " + result.error, quickReply: QUERY_QUICK_REPLY }]);
               } else {
+                if (!meta) meta = { at: await queryCachePut(env, act.id, "/潮汐", result.rows), cached: false };
                 await replyFlexOrText(env, ev.replyToken,
                   `${tripNumberLabel(act)} 潮汐`.slice(0, 100),
-                  tideFlexBubble(env, act, result.rows), tideText(act, result.rows));
+                  tideFlexBubble(env, act, result.rows, meta),
+                  tideText(act, result.rows) + "\n" + queryTimeTaipei(meta.at, meta.cached),
+                  QUERY_QUICK_REPLY);
               }
             } else {
               const result = await geminiGalaxy(env, act);
               await replyFlexOrText(env, ev.replyToken,
                 `${tripNumberLabel(act)} 拍星空評估`.slice(0, 100),
                 galaxyFlexCarousel(env, act, result),
-                `🌌 ${tripNumberLabel(act)} 拍星空評估\n` + s(result.text).slice(0, 4500));
+                `🌌 ${tripNumberLabel(act)} 拍星空評估\n` + s(result.text).slice(0, 4500) +
+                  "\n" + queryTimeTaipei(result.at, result.cached),
+                QUERY_QUICK_REPLY);
             }
           }
         } catch (e) {
