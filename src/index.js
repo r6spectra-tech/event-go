@@ -2531,19 +2531,46 @@ async function galaxyPrompt(env, act) {
 請依照系統指示，輸出：
 1. 整體可行性結論（含最大優勢與最大限制）
 2. 拍銀河各項條件評估表（請直接分析行程內的景點）
-3. 實務建議與拍攝對策（列出最有機會的時段與點位）`;
+3. 實務建議與拍攝對策（列出最有機會的時段與點位）
+
+【多頁 Flex 分頁格式】
+結果會做成多頁 Flex carousel（一頁一張卡），請你自己分頁回傳，不要回一整段讓系統切：
+- 恰好 4 頁，每頁文字量要相當：每頁約 220～320 字，任兩頁字數差距不超過 20%，不要一頁很長、一頁只有幾行。
+- 內容依序涵蓋上面 1→2→3：結論放第 1 頁、條件評估可跨頁（太長就拆到下一頁，不要擠在同一頁）、實務建議放最後一頁。
+- 每頁給一個短標題（title）和 5～8 條條列（lines，每條一句話、不要 markdown 表格）。
+- 只輸出 JSON，不要 markdown、不要任何說明文字，格式：
+{"pages":[{"title":"整體可行性結論","lines":["條列一","條列二"]}]}`;
   return template.replace("{{ITINERARY_DATA}}", itinerary)
     .replace("{{WEATHER_DATA}}", weatherData || "（無）");
 }
-async function geminiGalaxy(env, act) {
-  // 快取 6 小時
+// AI 依多頁 Flex 分頁回傳 {"pages":[{title,lines}]}；解析失敗（舊快取純文字）回 null 走舊分段
+function parseGalaxyPages(text) {
   try {
+    const clean = s(text).replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim();
+    const j = JSON.parse(clean);
+    const pages = (Array.isArray(j.pages) ? j.pages : []).map((p) => ({
+      title: s(p && p.title).replace(/\*\*/g, "").slice(0, 40) || "拍星空評估",
+      lines: (Array.isArray(p && p.lines) ? p.lines : [s(p && p.text)])
+        .map((x) => s(x).replace(/^#+\s*/, "").replace(/\*\*/g, "").trim().slice(0, 300))
+        .filter(Boolean),
+    })).filter((p) => p.lines.length);
+    if (pages.length >= 2) return pages.slice(0, 10);
+  } catch {}
+  return null;
+}
+function galaxyResultText(result) {
+  if (result.pages) return result.pages.map((p) => p.title + "\n" + p.lines.join("\n")).join("\n\n");
+  return s(result.text);
+}
+async function geminiGalaxy(env, act, bypassCooldown) {
+  // 留底 4 小時；/測試 模式（bypassCooldown）不受冷卻限制、每次重查
+  if (!bypassCooldown) try {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS galaxy_cache
       (activity_id TEXT PRIMARY KEY, result TEXT, created_at TEXT)`).run();
     const hit = await env.DB.prepare("SELECT * FROM galaxy_cache WHERE activity_id=?")
       .bind(act.id).first();
     if (hit && hit.result && Date.now() - Date.parse(hit.created_at) < QUERY_COOLDOWN_MS)
-      return { text: hit.result, cached: true, at: hit.created_at };
+      return { text: hit.result, pages: parseGalaxyPages(hit.result), cached: true, at: hit.created_at };
   } catch (e) { console.log("galaxy cache read failed", String(e && e.message || e)); }
   const apiKey = geminiPhotoKey(env);
   if (!apiKey.key) throw new ApiError(503, "AI 評估尚未啟用（未設定 GEMINI_API_KEY）");
@@ -2559,9 +2586,9 @@ async function geminiGalaxy(env, act) {
       method: "POST", signal: ctrl.signal,
       headers: { "content-type": "application/json", "x-goog-api-key": apiKey.key },
       body: JSON.stringify({
-        systemInstruction: { parts: [{ text: "你是台灣星空攝影顧問。用繁體中文條列輸出，不要用 markdown 表格（用條列代替評估表），全文 1200 字內。依行程景點分析光害、雲量、月相、銀河季節位置與住宿點移動可行性；天氣預報只供參考要註明。不要編造行程沒有的景點。" }] },
+        systemInstruction: { parts: [{ text: "你是台灣星空攝影顧問。用繁體中文，只輸出 JSON {\"pages\":[{\"title\":\"...\",\"lines\":[\"...\"]}]}，不要 markdown、不要說明文字。恰好 4 頁、每頁約 220～320 字且各頁字數相當（差距不超過 20%），內容依序涵蓋整體可行性結論、各項條件評估（條列代替評估表、可跨頁）、實務建議與拍攝對策。依行程景點分析光害、雲量、月相、銀河季節位置與住宿點移動可行性；天氣預報只供參考要註明。不要編造行程沒有的景點。" }] },
         contents: [{ parts }],
-        generationConfig: { temperature: 0.4, maxOutputTokens: 2000 } }) });
+        generationConfig: { temperature: 0.4, maxOutputTokens: 2500, responseMimeType: "application/json" } }) });
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
       await logAiRequest(env, "galaxy", model, res.status === 429 ? "429" : "error",
@@ -2577,18 +2604,50 @@ async function geminiGalaxy(env, act) {
     if (!text) throw new ApiError(502, "AI 沒有回傳評估結果，請稍後再打 /拍星空");
     const at = new Date().toISOString();
     try {
+      await env.DB.prepare(`CREATE TABLE IF NOT EXISTS galaxy_cache
+        (activity_id TEXT PRIMARY KEY, result TEXT, created_at TEXT)`).run();
       await env.DB.prepare("INSERT OR REPLACE INTO galaxy_cache (activity_id,result,created_at) VALUES (?,?,?)")
         .bind(act.id, text, at).run();
     } catch {}
-    return { text, cached: false, at };
+    return { text, pages: parseGalaxyPages(text), cached: false, at };
   } catch (e) {
     if (e instanceof ApiError) throw e;
+    console.error("galaxy gemini failed", String(e && e.stack || e));
     await logAiRequest(env, "galaxy", model, "error", 0, startedAt, parts,
       String(e && e.message || e), apiKey.label);
     throw new ApiError(502, "AI 評估失敗或逾時，請稍後再打 /拍星空");
   } finally { clearTimeout(timer); }
 }
 function galaxyFlexCarousel(env, act, result) {
+  // AI 已分頁（每頁字數相當）→ 直接一頁一張卡，不再由系統切段
+  if (result.pages && result.pages.length) {
+    const pages = result.pages.slice(0, 10);
+    const bubbles = pages.map((page, idx) => ({
+      type: "bubble",
+      body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
+        { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
+          { type: "box", layout: "horizontal", contents: [
+            { type: "text", text: `🌌 ${tripNumberLabel(act)} 拍星空評估`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true, flex: 1 },
+            { type: "text", text: `${idx + 1}/${pages.length}`, size: "sm", color: "#BECDE6", align: "end", flex: 0 },
+          ] },
+          { type: "text", text: page.title + (result.cached ? "（4 小時內留底）" : ""),
+            size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
+        ] },
+        { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
+          ...page.lines.map((line) => ({ type: "text", text: line, wrap: true, size: "sm", color: "#334155" })),
+          ...(idx === pages.length - 1 ? [{ type: "text", text: "AI 評估僅供參考，出發前再看雲圖與月相。",
+            size: "xs", color: "#94A3B8", margin: "md", wrap: true }] : []),
+        ] },
+      ] },
+      footer: { type: "box", layout: "vertical", contents: [
+        queryTimeFooterText(result.at, result.cached),
+        { type: "button", style: "primary", color: "#17233D", height: "sm",
+          action: { type: "uri", label: "查看活動",
+            uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
+      ] },
+    }));
+    return bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles };
+  }
   const rawLines = s(result.text).split("\n").map((x) => x.trim()).filter(Boolean)
     .map((x) => x.replace(/^#+\s*/, "").replace(/\*\*/g, "").slice(0, 300));
   const titles = ["整體可行性結論", "各項條件評估", "實務建議與拍攝對策"];
@@ -3398,7 +3457,9 @@ async function handleLineWebhook(request, env, ctx) {
             await replyUnboundGroup(env, ev.replyToken, "/天氣");
           } else {
             const act = (await getActivityRow(env, boundAct.id).catch(() => null)) || boundAct;
-            let meta = await queryCacheGet(env, act.id, "/天氣");
+            // 一對一能查到綁定活動＝/測試 模式，不受 4 小時冷卻限制、每次重查
+            const bypassCooldown = !(ev.source && (ev.source.groupId || ev.source.roomId));
+            let meta = bypassCooldown ? null : await queryCacheGet(env, act.id, "/天氣");
             let result = meta ? { rows: meta.data } : await activityWeather(act);
             if (result.error) {
               await replyLine(env, ev.replyToken, [{ type: "text", text: "🌦️ " + result.error, quickReply: QUERY_QUICK_REPLY }]);
@@ -3428,8 +3489,10 @@ async function handleLineWebhook(request, env, ctx) {
           } else {
             await ensureActivityOriginalColumn(env).catch(() => {});
             const act = (await getActivityRow(env, boundAct.id).catch(() => null)) || boundAct;
+            // 一對一能查到綁定活動＝/測試 模式，不受 4 小時冷卻限制、每次重查
+            const bypassCooldown = !(ev.source && (ev.source.groupId || ev.source.roomId));
             if (cmd === "/潮汐") {
-              let meta = await queryCacheGet(env, act.id, "/潮汐");
+              let meta = bypassCooldown ? null : await queryCacheGet(env, act.id, "/潮汐");
               let result = meta ? { rows: meta.data } : await activityTide(act);
               if (result.error) {
                 await replyLine(env, ev.replyToken, [{ type: "text", text: "🌊 " + result.error, quickReply: QUERY_QUICK_REPLY }]);
@@ -3442,11 +3505,11 @@ async function handleLineWebhook(request, env, ctx) {
                   QUERY_QUICK_REPLY);
               }
             } else {
-              const result = await geminiGalaxy(env, act);
+              const result = await geminiGalaxy(env, act, bypassCooldown);
               await replyFlexOrText(env, ev.replyToken,
                 `${tripNumberLabel(act)} 拍星空評估`.slice(0, 100),
                 galaxyFlexCarousel(env, act, result),
-                `🌌 ${tripNumberLabel(act)} 拍星空評估\n` + s(result.text).slice(0, 4500) +
+                `🌌 ${tripNumberLabel(act)} 拍星空評估\n` + galaxyResultText(result).slice(0, 4500) +
                   "\n" + queryTimeTaipei(result.at, result.cached),
                 QUERY_QUICK_REPLY);
             }
