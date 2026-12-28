@@ -1646,7 +1646,28 @@ function originalFlexBubble(env, act, cap) {
 // v203 /行程 列表卡瘦身：carousel 全卡同高，4 天活動完整原文會把整列拉超長。
 // 列表（/行程、/行程 2026/6）改摘要卡：標題/日期/費用/行程摘要＋「看完整行程」
 // （message action 送 /行程N，bot 回完整原文卡，連結地點名標籤保留在完整卡）。
-function originalSummaryBubble(env, act) {
+// v208 黃底行程區塊高度可調（Chuan 指示）：管理者後台設定等級 1-10 存 D1
+// app_settings，1=現行 3 行/110 字，每升 1 級 +2 行/+76 字（10 級=21 行/794 字），
+// 讓一天行程能完整展現、實際看 carousel 拉多長再定級。預設 1（未設定同現行）。
+function summaryLevelSpec(level) {
+  const lv = Math.min(10, Math.max(1, Math.round(Number(level) || 1)));
+  return { level: lv, lines: 3 + (lv - 1) * 2, maxChars: 110 + (lv - 1) * 76 };
+}
+async function ensureAppSettingsTable(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY, value TEXT DEFAULT '',
+    updated_by TEXT DEFAULT '', updated_at TEXT DEFAULT '')`).run();
+}
+async function getSummaryLevel(env) {
+  try {
+    await ensureAppSettingsTable(env);
+    const row = await env.DB.prepare(
+      "SELECT value FROM app_settings WHERE key='itinerary_summary_level'").first();
+    return summaryLevelSpec(row ? row.value : 1).level;
+  } catch { return 1; }
+}
+function originalSummaryBubble(env, act, level) {
+  const spec = summaryLevelSpec(level);
   const segTexts = originalSegments(act).map((seg) => parseOriginalSegment(seg).text).filter(Boolean);
   const feeSeg = segTexts.find((x) => /^☆\s*費用/.test(x));
   const fee = s(act.price).trim() ? `NT$ ${s(act.price).trim()}`
@@ -1658,7 +1679,7 @@ function originalSummaryBubble(env, act) {
   // 多天行程摘要只取第一天（到第二天標記前），避免摘要卡又變長
   const dayMarks = [...summary.matchAll(/第[一二三四五六七八九十百\d]+天/g)];
   if (dayMarks.length >= 2) summary = summary.slice(0, dayMarks[1].index).replace(/[→\s]+$/, "") + " …";
-  summary = summary.replace(/^☆\s*/, "").slice(0, 110);
+  summary = summary.replace(/^☆\s*/, "").slice(0, spec.maxChars);
   const sub = [s(act.area), s(act.date_text) || s(act.event_date).slice(0, 10)]
     .filter(Boolean).join("｜");
   const endDate = activityEndDate(act);
@@ -1685,7 +1706,7 @@ function originalSummaryBubble(env, act) {
       ...(fee ? [txt(fee.slice(0, 60), { size: "md", weight: "bold", color: "#C0392B", maxLines: 1 })] : []),
       ...(summary ? [{ type: "box", layout: "vertical", margin: "sm",
         backgroundColor: "#F7F5EE", cornerRadius: "10px", paddingAll: "12px",
-        contents: [txt(summary, { size: "sm", maxLines: 3 })] }] : []),
+        contents: [txt(summary, { size: "sm", maxLines: spec.lines })] }] : []),
     ] },
     footer: { type: "box", layout: "vertical", spacing: "sm",
       paddingAll: "16px", paddingTop: "0px", contents: [
@@ -1701,8 +1722,8 @@ function originalSummaryBubble(env, act) {
       body: { backgroundColor: "#FFFFFF" }, footer: { backgroundColor: "#FFFFFF" } },
   });
 }
-function originalSummaryCarousel(env, acts) {
-  const bubbles = acts.slice(0, 10).map((a) => originalSummaryBubble(env, a));
+function originalSummaryCarousel(env, acts, level) {
+  const bubbles = acts.slice(0, 10).map((a) => originalSummaryBubble(env, a, level));
   return bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles };
 }
 // carousel 組裝＋大小守門：完整原文可能超過 Flex 上限，逐步縮短每段文字
@@ -3220,8 +3241,9 @@ async function handleLineWebhook(request, env, ctx) {
               await replyLine(env, ev.replyToken, [{ type: "text", text: emptyText }]);
             } else {
               const shown = acts.slice(0, 10);
+              const summaryLevel = await getSummaryLevel(env);
               const messages = [{ type: "flex", altText: title,
-                contents: originalSummaryCarousel(env, shown) }];
+                contents: originalSummaryCarousel(env, shown, summaryLevel) }];
               if (acts.length > shown.length) {
                 messages.push({ type: "text",
                   text: `共 ${acts.length} 個活動，先列最近 ${shown.length} 個。用「/行程 2026/6」可查指定月份。` });
@@ -8180,6 +8202,24 @@ export default {
 
       // ===== 管理者 =====
       await requireManager(env, user);
+
+      // ===== /行程 列表黃底區塊高度等級（v208，管理者）=====
+      if (path === "/api/admin/itinerary-summary-level" && (method === "GET" || method === "PUT" || method === "POST")) {
+        if (method === "GET") {
+          const spec = summaryLevelSpec(await getSummaryLevel(env));
+          return json({ ok: true, ...spec });
+        }
+        const lv = Number(body.level);
+        if (!Number.isInteger(lv) || lv < 1 || lv > 10)
+          throw new ApiError(400, "等級需為 1-10 的整數");
+        await ensureAppSettingsTable(env);
+        await env.DB.prepare(`INSERT INTO app_settings (key,value,updated_by,updated_at)
+          VALUES ('itinerary_summary_level',?,?,?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value,
+            updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+          .bind(String(lv), user.userId, nowIso()).run();
+        return json({ ok: true, ...summaryLevelSpec(lv) });
+      }
 
       // ===== Telegram 通知設定（彩虹出任務，管理者綁定）=====
       if (method === "GET" && path === "/api/admin/telegram") {
