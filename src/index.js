@@ -2944,6 +2944,31 @@ async function processGalaxyJobs(env) {
     for (const r of results || []) await runGalaxyJob(env, r.activity_id);
   } catch (e) { console.error("galaxy jobs cron failed", String(e && e.message || e)); }
 }
+// v215 預查：查天氣背景預查潮汐+星空存 D1（潮汐同理預查天氣+星空），
+// 之後點 quick reply 秒回留底；已有 4 小時內留底/處理中工作不重查、不重燒 AI。
+async function prefetchQueries(env, act, skip) {
+  const jobs = [];
+  if (skip !== "/天氣") jobs.push((async () => {
+    if (await queryCacheGet(env, act.id, "/天氣")) return;
+    const r = await activityWeather(act, { taipei: true });
+    if (r && !r.error && !Array.isArray(r)) await queryCachePut(env, act.id, "/天氣", r);
+  })().catch((e) => console.error("prefetch weather failed", String(e && e.message || e))));
+  if (skip !== "/潮汐") jobs.push((async () => {
+    if (await queryCacheGet(env, act.id, "/潮汐")) return;
+    const r = await activityTide(act);
+    if (r && !r.error && !Array.isArray(r)) await queryCachePut(env, act.id, "/潮汐", r);
+  })().catch((e) => console.error("prefetch tide failed", String(e && e.message || e))));
+  if (skip !== "/拍星空") jobs.push((async () => {
+    if (await galaxyCacheGet(env, act.id)) return;
+    const { existing } = await galaxyJobStart(env, act.id);
+    if (!existing) await runGalaxyJob(env, act.id);
+  })().catch((e) => console.error("prefetch galaxy failed", String(e && e.message || e))));
+  await Promise.allSettled(jobs);
+}
+function backgroundPrefetch(ctx, env, act, skip) {
+  const p = prefetchQueries(env, act, skip);
+  if (ctx && ctx.waitUntil) ctx.waitUntil(p); else p.catch(() => {});
+}
 function galaxyFlexCarousel(env, act, result) {
   let pages;
   if (result.pages && result.pages.length) {
@@ -3780,6 +3805,8 @@ async function handleLineWebhook(request, env, ctx) {
                 weatherFlexCarousel(env, act, result, meta),
                 weatherText(act, result.rows) + "\n" + weatherAdviceText(result) + "\n" + queryTimeTaipei(meta.at, meta.cached),
                 QUERY_QUICK_REPLY);
+              // 背景預查潮汐+星空存 D1，之後點 quick reply 秒回留底
+              backgroundPrefetch(ctx, env, act, "/天氣");
             }
           }
         } catch (e) {
@@ -3814,6 +3841,7 @@ async function handleLineWebhook(request, env, ctx) {
                   tideFlexCarousel(env, act, result, meta),
                   tideText(act, result.rows) + "\n" + seaText(result) + "\n" + queryTimeTaipei(meta.at, meta.cached),
                   QUERY_QUICK_REPLY);
+                backgroundPrefetch(ctx, env, act, "/潮汐");
               }
             } else if (cmd === "/查星空") {
               // 取回留底結果；還在算提示稍後再查，失敗提示重打
@@ -3863,6 +3891,14 @@ async function handleLineWebhook(request, env, ctx) {
                     galaxyResultText(cached).slice(0, 4000) +
                     "\n" + queryTimeTaipei(cached.at, true),
                   GALAXY_QUICK_REPLY);
+              } else if (!(await queryCacheGet(env, act.id, "/天氣"))) {
+                // 第一次打星空無天氣留底：先請查天氣，背景已丟查天氣流程
+                // （天氣存 D1 後接著預查潮汐+星空），查完天氣再打 /查星空 取結果
+                await replyLine(env, ev.replyToken, [{ type: "text",
+                  text: "🌌 請先查天氣，再查星空。\n已在背景幫你查詢天氣（並預查潮汐與星空），請按下方「/天氣」看天氣，約 1 分鐘後再按「/查星空」取星空評估。",
+                  quickReply: { items: ["/天氣","/查星空","/潮汐","/拍星空"].map((c) => ({
+                    type: "action", action: { type: "message", label: c, text: c } })) } }]);
+                backgroundPrefetch(ctx, env, act, null);
               } else {
                 const { existing } = await galaxyJobStart(env, act.id);
                 await replyLine(env, ev.replyToken, [{ type: "text",
