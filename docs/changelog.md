@@ -6,6 +6,8 @@
 
 ### Added
 
+- v231 點卡綁定補配對（Chuan 回報群組真人 42、已取得 32（發言 29｜點卡綁定 26）、住宿未配對 18 多為 pending）：查明已取得＝發言/已見 ∪ 活動成員去重（29 與 26 重疊 23、點卡獨有僅 3，非 8 人待補）；且舊「點卡綁定」計數混入群組查核/備份卡來源。真因是點卡綁定（bindActivityMember）只寫 activity_members、未觸發綁 LINE 名單重配（只有發言與開群組記錄頁才配），且配對完全一致比對、空格差異（克拉克B／克拉克 B）配不到。修：點卡/備份卡綁定後立即 rematchActivityBus、住宿讀取前先重配 pending、配對改正規化（去空格/大小寫）＋line_name 對不到以 roster_name 再試、住宿配對另以 activity_members/群組已見實際顯示名直接補配（同名多人/衝突不配）、點卡計數只算 source='token_click' 並標重疊不重複計。仍 pending 者多為本人尚未發言/點卡/查核取得 ID，需本人在群組發言或點管理者分享卡。
+
 - v230 綁 LINE 名單讀取/複製 JSON＋住宿匯入兼容比對結果（Chuan 指示）：群組記錄綁 LINE 名單區加「讀取目前名單」（填入下方欄位）與「📋 複製名單 JSON」（[{roster_name,line_name,status,confidence}]，可貼給 AI 比對/備份/再匯入）。住宿匯入接受含 LINE 比對結果的 JSON：{lodging:{nights:[...]},lineRoster,reconcile,aliases:[{lodgingName,rosterName}]}（alias 也接受 aliasMap 物件、matches/matchedPairs/samePerson、reconcile/comparison 內欄位），alias 對照（住宿稱呼→LINE 名單稱呼/LINE 名）套用到配對補 user_id、住宿顯示名不改，匯入回應與訊息顯示 aliasApplied 套用人數。核對複製描述詞改要求 AI 只輸出可直接貼回匯入的 JSON（analysis+nights+aliases，不確定不放 alias）。mock 驗證 lodging 包裝/aliases 陣列/aliasMap 物件套用全過。
 
 - v229 住宿名單與 LINE 名單核對（Chuan 指示）：GET/POST /api/activities/:id/lodging 回 reconcile——住宿人數/人次、LINE 名單人數/已綁定、已配對、住宿未配對（附第幾晚與原因：LINE 名單無此稱呼／有但未綁定／同稱呼多人歧義）、LINE 名單多出（住宿任一晚都沒有，附稱呼/LINE 名/綁定狀態）、每晚人數/不住/未列名單、同晚重複；回傳不含 userId。群組記錄住宿匯入區加「🔍 核對 LINE 名單」顯示核對結果（讀取目前名單與匯入完成也會自動顯示，匯入訊息附多出人數），並加「📋 複製核對 JSON+描述詞」：複製描述詞＋{activityId,lodging nights,lineRoster,reconcile} JSON 給外部 AI 複核疑似同一人不同稱呼（複製失敗放進下方欄位手動複製）。

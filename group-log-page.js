@@ -870,10 +870,10 @@ function render(data) {
           ｜最後活動 ${escHtml(g.lastSeenAt)}</p>
         <p style="font-size:.95rem;margin:8px 0 0;">
           ${g.memberCount != null
-            ? `群組真人 <strong>${g.memberCount}</strong> 人（已扣 ${g.botCount ?? 2} 個 bot）｜已取得 ID <strong>${obtained}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
+            ? `群組真人 <strong>${g.memberCount}</strong> 人（已扣 ${g.botCount ?? 2} 個 bot）｜已取得 ID <strong>${obtained}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}，重疊不重複計）${
                 g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}${
                 g.missingCount != null ? `｜還差 <strong>${g.missingCount}</strong> 人未取得` : ""}`
-            : `群組人數未知${g.summaryError ? `（${escHtml(g.summaryError)}）` : "（bot 離群或查詢失敗）"}｜已取得 ID <strong>${obtained}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}）${
+            : `群組人數未知${g.summaryError ? `（${escHtml(g.summaryError)}）` : "（bot 離群或查詢失敗）"}｜已取得 ID <strong>${obtained}</strong> 人（發言 ${g.seenInGroup}｜點卡綁定 ${g.boundCount || 0}，重疊不重複計）${
                 g.seenLeft ? `（曾取得含離群 ${g.seenTotal} 人）` : ""}`}
           ${g.summaryUpdatedAt ? `<span style="color:#999;font-size:.8rem;">｜人數更新 ${escHtml(g.summaryUpdatedAt)}</span>` : ""}
         </p>
