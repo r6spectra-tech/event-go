@@ -2133,6 +2133,28 @@ async function ensureLodgingTables(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS activity_lodging_members (
     id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER NOT NULL,
     name TEXT NOT NULL, note TEXT DEFAULT '', sort_order INTEGER DEFAULT 0)`).run();
+  // v225：住宿成員配對 LINE 名單 userId（稱呼 roster_name/line_name 對 activity_bus_members matched）
+  try { await env.DB.prepare(
+    "ALTER TABLE activity_lodging_members ADD COLUMN user_id TEXT DEFAULT ''").run(); } catch {}
+}
+// 稱呼→userId 對照：綁 LINE 名單 matched 的 roster_name 與 line_name 都可對；
+// 同稱呼對到不同 userId 視為歧義不配（避免認錯人），查詢時再以名稱 fallback。
+async function lodgingMatchMap(env, activityId) {
+  const map = new Map();
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT roster_name,line_name,user_id FROM activity_bus_members WHERE activity_id=? AND status='matched' AND user_id IS NOT NULL AND user_id<>''")
+      .bind(activityId).all();
+    for (const r of results || []) {
+      for (const raw of [r.roster_name, r.line_name]) {
+        const key = lodgingNorm(lodgingSplitName(raw).name);
+        if (!key) continue;
+        if (map.has(key) && map.get(key) !== r.user_id) map.set(key, null);
+        else map.set(key, r.user_id);
+      }
+    }
+  } catch {}
+  return map;
 }
 function lodgingSplitName(raw) {
   const text = s(raw).trim();
@@ -2142,6 +2164,8 @@ function lodgingSplitName(raw) {
 }
 async function lodgingReplace(env, activityId, nights) {
   await ensureLodgingTables(env);
+  const matchMap = await lodgingMatchMap(env, activityId);
+  let matchedCount = 0; const unmatched = new Set();
   const old = await env.DB.prepare(
     "SELECT id FROM activity_lodging_nights WHERE activity_id=?").bind(activityId).all();
   const stmts = [];
@@ -2176,14 +2200,16 @@ async function lodgingReplace(env, activityId, nights) {
           : { name: s(m && m.name).trim(), note: s(m && m.note).trim() };
         if (!parsed.name) return;
         memberCount++;
+        const matchedUserId = matchMap.get(lodgingNorm(parsed.name)) || "";
+        if (matchedUserId) matchedCount++; else unmatched.add(parsed.name);
         mStmts.push(env.DB.prepare(
-          "INSERT INTO activity_lodging_members (room_id,name,note,sort_order) VALUES (?,?,?,?)")
-          .bind(roomId, parsed.name.slice(0, 60), parsed.note.slice(0, 60), k));
+          "INSERT INTO activity_lodging_members (room_id,name,note,sort_order,user_id) VALUES (?,?,?,?,?)")
+          .bind(roomId, parsed.name.slice(0, 60), parsed.note.slice(0, 60), k, matchedUserId));
       });
       if (mStmts.length) await env.DB.batch(mStmts);
     }
   }
-  return { nights: nights.length, members: memberCount };
+  return { nights: nights.length, members: memberCount, matched: matchedCount, unmatched: [...unmatched] };
 }
 async function lodgingData(env, activityId) {
   await ensureLodgingTables(env);
@@ -2197,19 +2223,32 @@ async function lodgingData(env, activityId) {
       .bind(activityId).all());
   }
   const out = [];
+  const rematchStmts = [];
+  let matchMap = null;
   for (const n of nights || []) {
     const { results: rooms } = await env.DB.prepare(
       "SELECT * FROM activity_lodging_rooms WHERE night_id=? ORDER BY sort_order,id").bind(n.id).all();
     const roomOut = [];
     for (const r of rooms || []) {
       const { results: members } = await env.DB.prepare(
-        "SELECT name,note FROM activity_lodging_members WHERE room_id=? ORDER BY sort_order,id")
+        "SELECT id,name,note,user_id FROM activity_lodging_members WHERE room_id=? ORDER BY sort_order,id")
         .bind(r.id).all();
-      roomOut.push({ type: s(r.room_type), members: members || [] });
+      roomOut.push({ type: s(r.room_type),
+        members: (members || []).map((m) => ({ id: m.id, name: m.name, note: m.note, userId: s(m.user_id) })) });
     }
     out.push({ nightNo: Number(n.night_no), dateLabel: s(n.date_label),
       hotel: s(n.hotel), rooms: roomOut });
   }
+  // 住宿先匯入、LINE 名單後綁定時補配對：user_id 空的成員以稱呼再對一次並寫回
+  for (const night of out) for (const room of night.rooms) for (const m of room.members) {
+    if (m.userId) continue;
+    if (!matchMap) matchMap = await lodgingMatchMap(env, activityId);
+    const uid = matchMap.get(lodgingNorm(m.name)) || "";
+    if (uid) { m.userId = uid;
+      rematchStmts.push(env.DB.prepare(
+        "UPDATE activity_lodging_members SET user_id=? WHERE id=?").bind(uid, m.id)); }
+  }
+  if (rematchStmts.length) await env.DB.batch(rematchStmts).catch(() => {});
   return out;
 }
 const lodgingNorm = (v) => s(v).toLowerCase().replace(/[\s　·・.\-_*~～]/g, "");
@@ -2228,9 +2267,14 @@ async function lodgingMyNames(env, activityId, userId) {
   } catch {}
   return [...new Set(names.map((n) => lodgingSplitName(n).name).filter(Boolean))];
 }
-function lodgingFindMine(nights, myNames) {
+function lodgingFindMine(nights, myNames, userId) {
   const wanted = new Set(myNames.map(lodgingNorm).filter(Boolean));
   return nights.map((night) => {
+    // 匯入時已配對的 userId 優先（稱呼改名也不受影響），其次稱呼比對
+    if (userId) for (const room of night.rooms) {
+      const me = room.members.find((m) => m.userId && m.userId === userId);
+      if (me) return { night, room, me };
+    }
     for (const room of night.rooms) {
       const me = room.members.find((m) => wanted.has(lodgingNorm(m.name)));
       if (me) return { night, room, me };
@@ -2328,7 +2372,7 @@ async function sendMyLodging(env, act, userId, opts) {
   const nights = await lodgingData(env, act.id);
   if (!nights.length) return { error: "此活動尚未匯入住宿名單，請管理者先匯入後再查。" };
   const myNames = await lodgingMyNames(env, act.id, userId);
-  const found = lodgingFindMine(nights, myNames);
+  const found = lodgingFindMine(nights, myNames, userId);
   if (!found.some((f) => f.room)) {
     return { error: "住宿名單上查不到你。可能是 LINE 名稱還沒跟乘車名單綁定，請洽管理者確認綁定後再查。" };
   }

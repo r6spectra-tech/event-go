@@ -463,7 +463,10 @@ window.PAGES["detail"] = {
         try{
           const d = await cfApi("/api/activities/" + encodeURIComponent(a.id) + "/lodging",
             { method: "POST", auth: true, body });
-          msgEl.textContent = "✅ 匯入完成：" + d.nights + " 晚、" + d.members + " 人次。成員到官方帳號一對一打 /住宿 即可查。";
+          msgEl.textContent = "✅ 匯入完成：" + d.nights + " 晚、" + d.members + " 人次"
+            + (d.matched != null ? "，已配對 LINE 名單 " + d.matched + " 人次" : "")
+            + (d.unmatched && d.unmatched.length ? "；未配對稱呼：" + d.unmatched.join("、") + "（綁 LINE 名單後會自動補配對）" : "")
+            + "。成員到官方帳號一對一打 /住宿 即可查。";
         }catch(e){ msgEl.textContent = "❌ " + (e.message || e); }
         finally{ submitBtn.disabled = false; submitBtn.textContent = "匯入（整批取代）"; }
       };

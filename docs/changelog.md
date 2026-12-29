@@ -6,6 +6,8 @@
 
 ### Added
 
+- v225 住宿匯入與 LINE 名單配對（稱呼對 userId）：匯入時以稱呼對綁 LINE 名單 matched 的 roster_name/line_name，配到的 userId 存 activity_lodging_members.user_id（自動加欄免 SQL），同稱呼對到不同 userId 視為歧義不配；匯入回應與 detail 匯入彈窗顯示已配對人次與未配對稱呼清單。/住宿 查詢以 userId 優先（稱呼改名不受影響）、名稱比對 fallback；住宿先匯入、LINE 名單後綁定時，讀取住宿資料會自動補配對寫回。mock 驗證 roster/line 名稱配對、歧義不配全過。
+
 - v224 住宿名單匯入放 detail 群組選單區（Chuan 指示，非管理者齒輪選單）：活動 detail 頁調查區下方「住宿分房」區塊，管理者或綁定群組成員（同調查發起權限 canCreatePoll）可見「🛏️ 住宿名單匯入」按鈕，彈窗貼 JSON 整批取代本活動名單、可讀取目前名單修改再匯入、附「複製給 AI 的描述詞」按鈕；接受 {nights:[...]} 或 AI 陣列格式（date/not_staying 自動轉換）。後端 GET/POST /api/activities/:id/lodging 權限同步改管理者或綁定群組成員（原管理者限定），admin/lodging.html 保留。mock 驗證陣列/元組格式轉換、入口不在管理者選單全過。
 
 - v223 /住宿 群組改提示到官方帳號一對一打（Chuan 指示，群組 postback 推播到一對一算 push 額度）：群組打 /住宿（含 /住宿11）只回提示 Flex「此指令群組不可用，請到 LINE 官方帳號一對一輸入 /住宿11」＋綠色「開啟官方帳號」按鈕（oaMessage 連結開一對一並預填 /住宿<活動編號>，basic ID 由 env LINE_OA_BASIC_ID 或 LINE bot info 查詢快取），不推播、不在群組顯示個人分房；舊入口卡 postback 只回提示文字。一對一打 /住宿 直接回每晚卡（reply 免費）不變。/指令 清單同步。
