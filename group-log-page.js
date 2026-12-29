@@ -655,22 +655,24 @@ const LODGING_CHECK_PROMPT = "請比對以下住宿名單與 LINE 名單（綁 L
 function lodgingCheckHtml(rec) {
   if (!rec || !rec.summary) return "";
   const s = rec.summary;
-  const list = (items, fmt) => items && items.length
-    ? items.map(fmt).join("、") : "無";
-  const line = (label, body) => `<p style="margin:4px 0;"><strong>${label}</strong>${body}</p>`;
+  const ol = (items, fmt) => items && items.length
+    ? `<ol style="margin:2px 0 8px;padding-left:1.6em;">${items.map((u) => `<li style="margin:2px 0;">${escHtml(fmt(u))}</li>`).join("")}</ol>`
+    : `<p style="margin:2px 0 8px;">無</p>`;
+  const head = (label) => `<p style="margin:8px 0 2px;"><strong>${label}</strong></p>`;
   return `<div style="background:rgba(47,122,114,.07);border-radius:8px;padding:8px 10px;margin-top:8px;font-size:.86rem;line-height:1.6;">
-    ${line("🔍 核對：", `住宿 ${s.lodgingPeople} 人（${s.lodgingPersonNights} 人次）、LINE 名單 ${s.lineRoster} 人（已綁定 ${s.lineBound}）、已配對 ${s.matchedPeople} 人`)}
-    ${line("⚠️ 住宿未配對 " + s.unmatchedPeople + " 人：", escHtml(list(rec.unmatched,
-      (u) => `${u.name}（第${u.nights.join("/")}晚，${u.reason}）`)))}
-    ${s.obtainedIds != null ? line("🆔 已取得 ID " + s.obtainedIds + " 人、未綁進 LINE 名單 " + (s.obtainedUnmatchedPeople || 0) + " 人：",
-      escHtml(list(rec.obtainedUnmatched, (u) => `${u.displayName}（${(u.sources || []).join("/") || "已取得"}，${u.userMasked}；${u.rosterHint}；${u.lodgingHint}）`))) : ""}
-    ${line("➕ LINE 名單多出 " + s.extraLinePeople + " 人：", escHtml(list(rec.extraLine,
-      (u) => `${u.rosterName || u.lineName}${u.rosterName && u.lineName ? "／" + u.lineName : ""}（${u.bound ? "已綁定" : u.status}）`)))}
-    ${(rec.perNight || []).map((n) => line(`🌙 第${n.nightNo}晚 ${escHtml(n.dateLabel || "")} ${n.people} 人`,
-      `${n.notStaying && n.notStaying.length ? "，不住：" + escHtml(n.notStaying.join("、")) : ""}`
-      + `${n.absent && n.absent.length ? "，未列名單：" + escHtml(n.absent.join("、")) : ""}`)).join("")}
+    <p style="margin:4px 0;"><strong>🔍 核對：</strong>住宿 ${s.lodgingPeople} 人（${s.lodgingPersonNights} 人次）、LINE 名單 ${s.lineRoster} 人（已綁定 ${s.lineBound}）、已配對 ${s.matchedPeople} 人</p>
+    ${head("⚠️ 住宿未配對 " + s.unmatchedPeople + " 人")}
+    ${ol(rec.unmatched, (u) => `${u.name}（第${u.nights.join("/")}晚，${u.reason}）`)}
+    ${s.obtainedIds != null ? head("🆔 已取得 ID " + s.obtainedIds + " 人、未綁進 LINE 名單 " + (s.obtainedUnmatchedPeople || 0) + " 人")
+      + ol(rec.obtainedUnmatched, (u) => `${u.displayName}（${(u.sources || []).join("/") || "已取得"}，${u.userMasked}；${u.rosterHint}；${u.lodgingHint}）`) : ""}
+    ${head("➕ LINE 名單多出 " + s.extraLinePeople + " 人")}
+    ${ol(rec.extraLine, (u) => `${u.rosterName || u.lineName}${u.rosterName && u.lineName ? "／" + u.lineName : ""}（${u.bound ? "已綁定" : u.status}）`)}
+    ${(rec.perNight || []).map((n) => head(`🌙 第${n.nightNo}晚 ${escHtml(n.dateLabel || "")} ${n.people} 人`)
+      + ((n.notStaying && n.notStaying.length) || (n.absent && n.absent.length)
+        ? ol([...(n.notStaying || []).map((x) => "不住：" + x), ...(n.absent || []).map((x) => "未列名單：" + x)], (x) => x)
+        : `<p style="margin:2px 0 8px;">全員到齊</p>`)).join("")}
     ${rec.duplicates && rec.duplicates.length
-      ? line("♻️ 同晚重複：", escHtml(list(rec.duplicates, (d) => `${d.name}（第${d.nightNo}晚 x${d.count}）`))) : ""}
+      ? head("♻️ 同晚重複") + ol(rec.duplicates, (d) => `${d.name}（第${d.nightNo}晚 x${d.count}）`) : ""}
   </div>`;
 }
 function showLodgingCheck(activityId, rec) {
