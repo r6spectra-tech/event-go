@@ -2092,8 +2092,8 @@ const COMMAND_GROUP_ONLY = [
   ["/潮汐", "綁定活動逐日滿潮/乾潮＋海象浪高風向（/海象 同義）"],
   ["/拍星空", "AI 評估拍銀河星空＋日落月出月落（/拍星星 /星星 /星空 /銀河 同義）；先回處理中，完成後打 /查星空 取結果"],
   ["/查星空", "取回 /拍星空 評估結果（處理中會提示稍後再查）"],
-  ["/日出", "綁定活動逐日日出時間＋最適合觀看地點建議"],
-  ["/日落", "綁定活動逐日日落時間＋最適合觀看地點建議"],
+  ["/日出", "綁定活動逐日日出時間＋最適合觀看地點建議（/看日出 同義）"],
+  ["/日落", "綁定活動逐日日落時間＋最適合觀看地點建議（/看夕陽 同義）"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -2330,6 +2330,21 @@ async function queryCachePut(env, actId, cmd, data) {
   } catch {}
   return at;
 }
+// Flex 縮排對齊（v221 Chuan 問）：字首 emoji 拆成 baseline box 兩欄，
+// emoji 欄 flex:0、文字欄 flex:1 wrap，換行後文字對齊 emoji 之後的起點（懸掛縮排）。
+function emojiIndentLine(line, style) {
+  const st = style || {};
+  const m = String(line == null ? "" : line).match(
+    /^(\p{Extended_Pictographic}(?:\uFE0F)?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F)?)*)\s+([\s\S]+)$/u);
+  if (!m) return { type: "text", text: String(line == null ? "" : line), wrap: true, ...st };
+  return { type: "box", layout: "baseline", spacing: "sm",
+    ...(st.margin ? { margin: st.margin } : {}),
+    contents: [
+      { type: "text", text: m[1], flex: 0, size: st.size || "sm",
+        ...(st.weight ? { weight: st.weight } : {}) },
+      { type: "text", text: m[2], flex: 1, wrap: true, ...st, margin: undefined },
+    ] };
+}
 // 多頁 Flex 附加頁共用卡（天氣衣物/海象/日落月出等）
 function queryPageBubble(env, act, meta, page) {
   return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
@@ -2342,8 +2357,8 @@ function queryPageBubble(env, act, meta, page) {
     ] },
     { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents:
       page.sections.flatMap((sec) => [
-        { type: "text", text: sec.heading, weight: "bold", size: "md", color: "#17233D", margin: "md", wrap: true },
-        ...sec.lines.map((line) => ({ type: "text", text: line, size: "sm", color: "#334155", wrap: true })),
+        emojiIndentLine(sec.heading, { weight: "bold", size: "md", color: "#17233D", margin: "md" }),
+        ...sec.lines.map((line) => emojiIndentLine(line, { size: "sm", color: "#334155" })),
       ]) },
   ] },
   footer: { type: "box", layout: "vertical", contents: [
@@ -3027,7 +3042,7 @@ function sunFingerprint(act) {
     s(act.itinerary), s(act.original_text)].join("\n");
   let h = 5381;
   for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
-  return "sun3:" + h.toString(36) + ":" + raw.length;
+  return "sun4:" + h.toString(36) + ":" + raw.length;
 }
 async function sunCacheGet(env, act, cmd) {
   const key = sunFingerprint(act);
@@ -3047,11 +3062,111 @@ async function sunCachePut(env, act, cmd, result) {
   await queryCachePut(env, act.id, cmd === "/日出" ? "/日落" : "/日出", result);
   return at;
 }
+// v221 日出/日落建議改 AI 評估一次、永久留底（Chuan：把住宿+建議丟給 AI 會有
+// 具體地點）。行程 JSON 給 Gemini：逐日住宿/時間，依前晚住宿（日出）/當晚住宿
+// （日落）給具體觀看地點、步行可達或需交通工具、距離（不確定給 null 不編造）。
+// AI 成功才永久留底；失敗退規則式建議且不留底，下次再試（不燒額度上限內）。
+const SUN_AI_DAILY_LIMIT = 20;
+async function geminiSunSpots(env, act, result) {
+  const rows = result.rows || [];
+  const rise = rows.map((r, i) => ({ r, i })).filter(({ i }) => i > 0).map(({ r }) => ({
+    date: r.date, lodgingPlace: r.risePlace, lodging: r.riseLodging || "",
+    time: r.riseTimes && r.riseTimes.sunrise }));
+  const set = rows.map((r, i) => ({ r, i })).filter(({ i }) => i < rows.length - 1).map(({ r }) => ({
+    date: r.date, lodgingPlace: r.setPlace, lodging: r.setLodging || "",
+    time: r.setTimes && r.setTimes.sunset }));
+  if (!rise.length && !set.length) return { rise: [], set: [] };
+  const apiKey = geminiPhotoKey(env);
+  if (!apiKey.key) return null;
+  if (await aiQuotaUsed(env, ["sun"]) >= SUN_AI_DAILY_LIMIT) return null;
+  const itinerary = (s(act.original_text).trim() ||
+    dayRawTexts(act).map((x, i) => `第${i + 1}天：${s(x).trim()}`).join("\n") ||
+    s(act.itinerary) || s(act.title)).slice(0, 6000);
+  const prompt = `你是台灣旅遊在地顧問。以下是一趟團體旅遊行程，請為每天的日出與日落各推薦一個「住宿附近實際可到」的具體觀看地點。
+
+【行程資料】
+${itinerary}
+
+【要評估的清單 JSON】
+日出（依前一晚住宿，清晨從住宿出發）：${JSON.stringify(rise)}
+日落（依當晚住宿，傍晚從行程/住宿出發）：${JSON.stringify(set)}
+
+規則：
+- 每筆給一個具體地點名稱（公園、河堤、景觀橋、海濱、湖畔、漁港、觀景台等真實地名），不要只寫「市區西邊高處」這種泛稱；住宿所在城市沒有好點就直說建議在住宿頂樓/陽台或附近空曠處，並給最近的具體地點。
+- 清晨/傍晚團體旅客通常沒有自備交通工具：優先步行可達（約 2 公里內）；超過就標需交通工具，並評估是否值得專程去（太遠就改推近的次選）。
+- distance 填住宿到建議地點的概略距離（如 "1.2 公里"、"步行約 15 分鐘"）；不確定距離就填 null，不要編造精確數字。
+- transport 只填 "步行可達" 或 "需交通工具"。
+- desc 一句話說明為什麼適合（視野方向、遮蔽、特色）與注意事項。
+- query 填 Google Maps 搜尋字串（地點名+城市）。
+- 只輸出 JSON，不要 markdown、不要說明文字，格式：
+{"rise":[{"date":"2026-12-31","spot":"地點名","desc":"一句話","transport":"步行可達","distance":"1.2 公里","query":"嘉義 地點名"}],"set":[...]}`;
+  const parts = [{ text: prompt }];
+  const model = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
+  const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 45000);
+  const startedAt = Date.now();
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: "POST", signal: ctrl.signal,
+      headers: { "content-type": "application/json", "x-goog-api-key": apiKey.key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: "你是台灣旅遊在地顧問。用繁體中文，只輸出 JSON，不要 markdown。建議地點必須是真實具體地名、依住宿位置評估步行/交通與距離，不確定距離填 null 不編造。" }] },
+        contents: [{ parts }],
+        generationConfig: { temperature: 0.4, maxOutputTokens: 2000, responseMimeType: "application/json" } }) });
+    if (!res.ok) {
+      await logAiRequest(env, "sun", model, res.status === 429 ? "429" : "error",
+        res.status, startedAt, parts, "HTTP " + res.status, apiKey.label);
+      return null;
+    }
+    await logAiRequest(env, "sun", model, "success", res.status, startedAt, parts, "", apiKey.label);
+    const r = await res.json();
+    const text = (((r.candidates || [])[0] || {}).content || {}).parts
+      ? ((r.candidates[0].content.parts || []).map((x) => x.text || "").join("").trim()) : "";
+    const j = JSON.parse(text.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim());
+    const clean = (arr, want) => (Array.isArray(arr) ? arr : []).map((x) => ({
+      date: s(x && x.date).slice(0, 10),
+      spot: s(x && x.spot).replace(/\*\*/g, "").trim().slice(0, 60),
+      desc: s(x && x.desc).replace(/\*\*/g, "").trim().slice(0, 160),
+      transport: /需交通|開車|騎車|搭車/.test(s(x && x.transport)) ? "需交通工具" : "步行可達",
+      distance: x && x.distance && !/null|不確定|未知/.test(s(x.distance))
+        ? s(x.distance).trim().slice(0, 30) : "",
+      query: s(x && x.query).trim().slice(0, 80),
+    })).filter((x) => x.spot && want.some((w) => w.date === x.date));
+    const out = { rise: clean(j.rise, rise), set: clean(j.set, set) };
+    return (out.rise.length || out.set.length) ? out : null;
+  } catch (e) {
+    console.error("sun gemini failed", String(e && e.message || e));
+    await logAiRequest(env, "sun", model, "error", 0, startedAt, parts,
+      String(e && e.message || e), apiKey.label).catch(() => {});
+    return null;
+  } finally { clearTimeout(timer); }
+}
+// 統一入口：有永久留底直接回；沒有就計算+AI 評估，AI 成功（或一日行程無建議）
+// 才永久留底，AI 失敗回規則式且不留底下次重試。
+async function ensureSunResult(env, act, cmd) {
+  const hit = await sunCacheGet(env, act, cmd);
+  if (hit) return { result: hit.data, meta: hit };
+  const result = await activitySun(act);
+  if (!result || result.error) return { result, meta: null };
+  const aiSpots = await geminiSunSpots(env, act, result).catch(() => null);
+  if (aiSpots) result.aiSpots = aiSpots;
+  const noEntries = (result.rows || []).length <= 1;
+  if (aiSpots || noEntries) {
+    const at = await sunCachePut(env, act, cmd, result);
+    return { result, meta: { at, cached: false, permanent: true } };
+  }
+  return { result, meta: { at: new Date().toISOString(), cached: false, permanent: false } };
+}
 // v220 一日一頁（Chuan 指示）：多日行程 carousel 一天一頁、共天數-1 頁
 // （日出第一天不給建議、日落最後一天不給建議）；每頁附建議地點 Google Maps
 // 按鈕，每段文字字首放 emoji 小圖。
-function sunSpotFor(row, kind) {
+function sunSpotFor(row, kind, result) {
   const isRise = kind === "/日出";
+  // v221 AI 評估建議（永久留底）：具體地點＋步行/需交通工具＋距離（算得出才有）
+  const ai = result && result.aiSpots &&
+    (result.aiSpots[isRise ? "rise" : "set"] || []).find((x) => x && x.date === row.date);
+  if (ai && ai.spot) return { name: ai.spot, desc: ai.desc || "", generic: false, ai: true,
+    transport: ai.transport || "", distance: ai.distance || "",
+    query: ai.query || ai.spot };
   const base = isRise ? row.risePlace : row.setPlace;
   const lodging = isRise ? row.riseLodging : row.setLodging;
   const want = isRise ? "east" : "west";
@@ -3078,7 +3193,7 @@ function sunDayEntries(result, kind) {
     lodging: isRise ? r.riseLodging : r.setLodging,
     cloud: isRise ? r.riseCloud : r.setCloud,
     tm: (isRise ? r.riseTimes : r.setTimes) || {},
-    spot: sunSpotFor(r, kind),
+    spot: sunSpotFor(r, kind, result),
   }));
   const scored = entries.filter((e) => e.cloud);
   if (scored.length) {
@@ -3106,7 +3221,8 @@ function sunDayLines(e, kind) {
   const lines = [
     `🕐 ${isRise ? "日出" : "日落"} ${main || "—"}（${sub}）`,
     `🏨 ${baseLabel}：${e.base}${e.lodging ? `・${e.lodging.startsWith(e.base) ? e.lodging.slice(e.base.length) : e.lodging}` : ""}`,
-    `📍 建議地點：${e.spot.name}——${e.spot.desc}。`,
+    `📍 建議地點：${e.spot.name}${e.spot.desc ? "——" + e.spot.desc : ""}。`,
+    ...(e.spot.transport ? [`${/步行/.test(e.spot.transport) ? "🚶" : "🚗"} ${e.spot.transport}${e.spot.distance ? `（約 ${e.spot.distance}）` : ""}。`] : []),
     e.cloud ? `☁️ 該時段雲量約 ${e.cloud.cloud}%${e.cloud.rain != null ? `、降雨 ${e.cloud.rain}%` : ""}。`
       : "☁️ 雲量預報未開放（出發前 15 天內再查）。",
   ];
@@ -3146,8 +3262,8 @@ function sunFlexCarousel(env, act, result, meta, kind) {
           size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
       ] },
       { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
-        { type: "text", text: `🎒 ${(s(act.title) || act.id).slice(0, 60)}`, weight: "bold", size: "md", wrap: true },
-        ...lines.map((line, k) => ({ type: "text", text: line, wrap: true,
+        emojiIndentLine(`🎒 ${(s(act.title) || act.id).slice(0, 60)}`, { weight: "bold", size: "md" }),
+        ...lines.map((line, k) => emojiIndentLine(line, {
           size: k === 0 ? "lg" : "sm", weight: k === 0 ? "bold" : "regular",
           color: k === 0 ? (isRise ? "#D97706" : "#BE3C28") : "#334155" })),
       ] },
@@ -3264,9 +3380,7 @@ async function prefetchQueries(env, act, skip) {
   })().catch((e) => console.error("prefetch tide failed", String(e && e.message || e))));
   // 日出/日落永久留底：已有留底（指紋相符）不重算，算一次同時留底兩指令
   if (skip !== "/日出" && skip !== "/日落") jobs.push((async () => {
-    if (await sunCacheGet(env, act, "/日出")) return;
-    const r = await activitySun(act);
-    if (r && !r.error && !Array.isArray(r)) await sunCachePut(env, act, "/日出", r);
+    await ensureSunResult(env, act, "/日出");
   })().catch((e) => console.error("prefetch sun failed", String(e && e.message || e))));
   if (skip !== "/拍星空") jobs.push((async () => {
     if (await galaxyCacheGet(env, act.id)) return;
@@ -3318,7 +3432,7 @@ function galaxyFlexCarousel(env, act, result) {
           size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
       ] },
       { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
-        ...page.lines.map((line) => ({ type: "text", text: line, wrap: true, size: "sm", color: "#334155" })),
+        ...page.lines.map((line) => emojiIndentLine(line, { size: "sm", color: "#334155" })),
         ...(idx === pages.length - 1 ? [{ type: "text", text: "AI 評估僅供參考，出發前再看雲圖與月相。",
           size: "xs", color: "#94A3B8", margin: "md", wrap: true }] : []),
       ] },
@@ -3842,6 +3956,9 @@ async function handleLineWebhook(request, env, ctx) {
       // 一對一/未綁群組回進行中活動輪播（匿名只列已開啟的），點卡進對應頁。
       const cmd = s(ev.message.text).replace(/[\u200B-\u200D\uFEFF]/g, "")
         .replace(/／/g, "/").replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).trim();
+      // 別名正規化（v221）：/看日出=/日出、/看夕陽=/日落，共用留底與 quick reply
+      const cmdAlias = { "/看日出": "/日出", "/看夕陽": "/日落" }[cmd];
+      const cmdNorm = cmdAlias || cmd;
 
       // 新指令：/指令 /行程 /調查 /點歌 /我的活動 /小飛機 /報到（必須加斜線；阿清旅遊除外）
       // /行程 /調查 /點歌 /烤肉限定綁定活動，未綁定回未綁定 Flex；
@@ -4129,33 +4246,34 @@ async function handleLineWebhook(request, env, ctx) {
 
       // /日出 /日落（v217，v218 永久留底）：綁定活動群組專用（/測試 模式一對一可用）；
       // 查過就留存不重算（/測試 也不重查），行程指紋變了才重算；背景預查其餘指令
-      if (cmd === "/日出" || cmd === "/日落") {
+      if (cmdNorm === "/日出" || cmdNorm === "/日落") {
         let boundAct = null;
         try {
           boundAct = await effectiveBoundActivity(env, ev);
           if (!boundAct) {
-            await replyUnboundGroup(env, ev.replyToken, cmd);
+            await replyUnboundGroup(env, ev.replyToken, cmdNorm);
           } else {
             const act = (await getActivityRow(env, boundAct.id).catch(() => null)) || boundAct;
-            let meta = await sunCacheGet(env, act, cmd);
-            let result = meta ? meta.data : await activitySun(act);
+            const ensured = await ensureSunResult(env, act, cmdNorm);
+            let meta = ensured.meta;
+            let result = ensured.result;
             if (result.error) {
               await replyLine(env, ev.replyToken, [{ type: "text",
-                text: (cmd === "/日出" ? "🌅 " : "🌇 ") + result.error, quickReply: QUERY_QUICK_REPLY }]);
+                text: (cmdNorm === "/日出" ? "🌅 " : "🌇 ") + result.error, quickReply: QUERY_QUICK_REPLY }]);
             } else {
-              if (!meta) meta = { at: await sunCachePut(env, act, cmd, result), cached: false, permanent: true };
+              if (!meta) meta = { at: new Date().toISOString(), cached: false, permanent: false };
               await replyFlexOrText(env, ev.replyToken,
-                `${tripNumberLabel(act)} ${cmd.slice(1)}`.slice(0, 100),
-                sunFlexCarousel(env, act, result, meta, cmd),
-                sunText(act, result, cmd) + "\n" + queryTimeTaipei(meta.at, meta.cached, meta.permanent),
+                `${tripNumberLabel(act)} ${cmdNorm.slice(1)}`.slice(0, 100),
+                sunFlexCarousel(env, act, result, meta, cmdNorm),
+                sunText(act, result, cmdNorm) + "\n" + queryTimeTaipei(meta.at, meta.cached, meta.permanent),
                 QUERY_QUICK_REPLY);
-              backgroundPrefetch(ctx, env, act, cmd);
+              backgroundPrefetch(ctx, env, act, cmdNorm);
             }
           }
         } catch (e) {
           console.error("sun command failed", String(e && e.message || e));
           await replyLine(env, ev.replyToken, [{ type: "text",
-            text: (cmd === "/日出" ? "🌅 日出" : "🌇 日落") + "查詢失敗，請稍後再輸入 " + cmd + "。" }]);
+            text: (cmdNorm === "/日出" ? "🌅 日出" : "🌇 日落") + "查詢失敗，請稍後再輸入 " + cmdNorm + "。" }]);
         }
         continue;
       }
