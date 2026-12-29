@@ -2546,6 +2546,81 @@ function lodgingMyText(act, found) {
       : `${room.type} ${room.members.map((m) => m.name).join("、")}`)).join("\n") +
     `\n🕐 ${lodgingImportedLabel(found)}（若主辦有更新名單但尚未匯入，請以最新公告為準）`;
 }
+// v232：查不到住宿時自選綁定——LIFF 頁列住宿名單未綁定者，本人選自己是誰完成綁定。
+// 只列未綁定（已綁他人不可選，避免冒領）；綁定同時寫住宿成員 user_id 與綁 LINE 名單 matched。
+async function lodgingBindOptions(env, activityId, userId) {
+  const nights = await lodgingData(env, activityId);
+  const people = new Map();
+  for (const night of nights) for (const room of night.rooms) for (const m of room.members) {
+    const key = lodgingNorm(m.name); if (!key) continue;
+    if (!people.has(key)) people.set(key, { name: m.name, nights: new Set(), boundTo: "" });
+    const person = people.get(key);
+    person.nights.add(night.nightNo);
+    if (m.userId) person.boundTo = m.userId;
+  }
+  const mine = [...people.values()].find((x) => x.boundTo && x.boundTo === userId);
+  return { boundName: mine ? mine.name : "",
+    options: [...people.values()]
+      .map((x) => ({ name: x.name, nights: [...x.nights].sort((a, b) => a - b),
+        bound: !!x.boundTo, mine: x.boundTo === userId }))
+      .sort((a, b) => Number(a.bound) - Number(b.bound) || a.name.localeCompare(b.name, "zh-Hant")) };
+}
+async function lodgingBindSelf(env, activityId, user, name) {
+  const target = lodgingNorm(lodgingSplitName(name).name);
+  if (!target) throw new ApiError(400, "請選擇你是名單上的誰");
+  const check = await checkActivityGroupMembership(env, activityId, user.userId).catch(() => "unknown");
+  if (check === "nonmember") throw new ApiError(403, "你不在此活動綁定群組內，無法自選綁定，請洽管理者");
+  const { boundName, options } = await lodgingBindOptions(env, activityId, user.userId);
+  if (boundName && lodgingNorm(boundName) !== target)
+    throw new ApiError(409, `你已綁定為「${boundName}」，如需更改請洽管理者`);
+  const opt = options.find((o) => lodgingNorm(o.name) === target);
+  if (!opt) throw new ApiError(404, "住宿名單上沒有這個名字");
+  if (opt.bound && !opt.mine) throw new ApiError(409, `「${opt.name}」已被綁定，如這是你請洽管理者確認`);
+  // 綁 LINE 名單同稱呼列：已綁他人擋下；pending 列改 matched；無列新增一列
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT id,roster_name,line_name,status,user_id FROM activity_bus_members WHERE activity_id=?")
+      .bind(activityId).all();
+    const rows = (results || []).filter((r) =>
+      lodgingNorm(r.roster_name) === target || lodgingNorm(r.line_name) === target);
+    const other = rows.find((r) => r.status === "matched" && r.user_id && r.user_id !== user.userId);
+    if (other) throw new ApiError(409, `「${opt.name}」在 LINE 名單已被綁定，請洽管理者確認`);
+    const mineRow = rows.find((r) => r.user_id === user.userId) || rows[0];
+    if (mineRow) {
+      await env.DB.prepare(
+        "UPDATE activity_bus_members SET user_id=?,status='matched',matched_at=? WHERE id=?")
+        .bind(user.userId, nowIso(), mineRow.id).run();
+    } else {
+      await env.DB.prepare(
+        `INSERT INTO activity_bus_members
+           (activity_id,roster_name,line_name,status,user_id,matched_at,sort_order,created_at)
+         VALUES (?,?,?,'matched',?,?,9999,?)
+         ON CONFLICT(activity_id,roster_name,line_name) DO UPDATE SET
+           user_id=excluded.user_id,status='matched',matched_at=excluded.matched_at`)
+        .bind(activityId, opt.name, s(user.displayName).trim() || opt.name,
+          user.userId, nowIso(), nowIso()).run();
+    }
+  } catch (err) { if (err instanceof ApiError) throw err; /* 名單表未建不擋住宿綁定 */ }
+  // 住宿成員逐筆只綁同名者（正規化比對，含每晚）
+  const nights = await lodgingData(env, activityId);
+  const stmts = [];
+  for (const night of nights) for (const room of night.rooms) for (const m of room.members)
+    if (lodgingNorm(m.name) === target && m.userId !== user.userId)
+      stmts.push(env.DB.prepare(
+        "UPDATE activity_lodging_members SET user_id=? WHERE id=?").bind(user.userId, m.id));
+  if (stmts.length) await env.DB.batch(stmts);
+  // 活動成員記錄（顯示名用實際 LINE 名，計入已取得 ID）
+  try {
+    await env.DB.prepare(
+      `INSERT INTO activity_members (activity_id,user_id,display_name,source,share_token,bound_at)
+       VALUES (?,?,?,'lodging_bind',NULL,?)
+       ON CONFLICT(activity_id,user_id) DO UPDATE SET
+         display_name=CASE WHEN excluded.display_name<>'' THEN excluded.display_name
+                           ELSE activity_members.display_name END`)
+      .bind(activityId, user.userId, s(user.displayName).trim(), nowIso()).run();
+  } catch {}
+  return { ok: true, name: opt.name };
+}
 // 回 {ok} 或 {error}；只在一對一用 replyToken 回（免費），群組不顯示、不推播
 async function sendMyLodging(env, act, userId, opts) {
   const nights = await lodgingData(env, act.id);
@@ -2553,7 +2628,21 @@ async function sendMyLodging(env, act, userId, opts) {
   const myNames = await lodgingMyNames(env, act.id, userId);
   const found = lodgingFindMine(nights, myNames, userId);
   if (!found.some((f) => f.room)) {
-    return { error: "住宿名單上查不到你。可能是 LINE 名稱還沒跟乘車名單綁定，請洽管理者確認綁定後再查。" };
+    const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+    const uri = `https://liff.line.me/${liffId}/lodging-bind.html?activityId=${encodeURIComponent(act.id)}`;
+    const bubble = { type: "bubble",
+      body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+        { type: "text", text: "🛏️ 住宿名單上查不到你", weight: "bold", size: "lg", wrap: true },
+        { type: "text", size: "sm", wrap: true,
+          text: `${tripNumberLabel(act)}｜${s(act.title) || act.id}\n可能是 LINE 名稱還沒跟名單綁定。點下方按鈕選你自己是名單上的誰，完成綁定後再打 /住宿${Number(String(act.id).replace(/\D/g, "")) || ""} 即可查看。` },
+      ] },
+      footer: { type: "box", layout: "vertical", contents: [
+        { type: "button", style: "primary", color: "#06C755", height: "sm",
+          action: { type: "uri", label: "選我自己是誰（綁定）", uri } },
+      ] } };
+    await replyFlexOrText(env, opts.replyToken, "住宿名單上查不到你", bubble,
+      `🛏️ 住宿名單上查不到你，請點連結選你自己是誰完成綁定：${uri}`);
+    return { ok: true, notFound: true };
   }
   const alt = `${tripNumberLabel(act)} 住宿分房`.slice(0, 100);
   const contents = lodgingMyCarousel(act, found, nights.length);
@@ -7661,6 +7750,22 @@ export default {
       if (id && seg[3] === "bbq-teams") return await handleBbq(request, env, id, seg, method, body);
       // 住宿名單匯入/讀取（v222，v224 改管理者或綁定群組成員，同調查發起權限）：POST 整批取代
       // body {nights:[{dateLabel,hotel,rooms:[{type,members:["姓名（備註）"]}]}]}
+      // v232 住宿自選綁定：查不到時 LIFF 頁選自己是名單上誰
+      if (id && seg[3] === "lodging" && seg.length === 5
+          && ((seg[4] === "bind-options" && method === "GET")
+            || (seg[4] === "bind-self" && method === "POST"))) {
+        const user = await authenticate(request, env);
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        if (seg[4] === "bind-options") {
+          const check = await checkActivityGroupMembership(env, id, user.userId).catch(() => "unknown");
+          if (check === "nonmember") throw new ApiError(403, "你不在此活動綁定群組內，請洽管理者");
+          return json({ activityId: id, title: s(act.title),
+            tripLabel: tripNumberLabel(act),
+            ...(await lodgingBindOptions(env, id, user.userId)) });
+        }
+        return json(await lodgingBindSelf(env, id, user, body && body.name));
+      }
       if (id && seg[3] === "lodging" && seg.length === 4 && (method === "GET" || method === "POST")) {
         const user = await authenticate(request, env);
         if (!await isManagerUser(env, user.userId).catch(() => false)) {

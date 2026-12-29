@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>住宿綁定・選我自己是誰</title>
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<style>
+body{font-family:-apple-system,"PingFang TC","Noto Sans TC",sans-serif;background:#F7F3EA;color:#17233D;margin:0;padding:16px}
+.card{background:#fff;border-radius:16px;padding:18px;box-shadow:0 2px 12px rgba(23,35,61,.08)}
+h1{font-size:1.25rem;margin:0 0 6px}.sub{color:#666;font-size:.92rem;margin:0 0 12px;line-height:1.5}
+input{width:100%;box-sizing:border-box;padding:12px;border:1.5px solid rgba(23,35,61,.25);border-radius:10px;font-size:1rem;margin-bottom:10px}
+button.name{display:flex;justify-content:space-between;align-items:center;width:100%;box-sizing:border-box;padding:13px 14px;margin:0 0 8px;border:1.5px solid rgba(47,122,114,.45);border-radius:12px;background:#fff;font-size:1.05rem;color:#17233D;text-align:left}
+button.name:disabled{opacity:.45;border-color:#ccc}
+.tag{font-size:.8rem;color:#2F7A72;flex:none;margin-left:8px}.tag.bound{color:#999}
+.msg{padding:12px;border-radius:10px;background:#EEF6F5;line-height:1.6}
+.err{background:#FDECEA;color:#B3261E}
+.big{width:100%;padding:14px;border:0;border-radius:12px;background:#06C755;color:#fff;font-size:1.05rem;font-weight:700;margin-top:12px}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>🛏️ 選我自己是誰</h1>
+<p class="sub" id="sub">載入住宿名單中…</p>
+<div id="box"></div>
+</div>
+<script>
+const LIFF_ID="2008568136-hwE2jXK5";
+const activityId=new URLSearchParams(location.search).get("activityId")||"";
+const box=document.getElementById("box"),sub=document.getElementById("sub");
+let token="",options=[],boundName="";
+function esc(s){return String(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+async function api(path,opts={}){
+  const r=await fetch(path,{method:opts.method||"GET",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:opts.body?JSON.stringify(opts.body):undefined});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(d.error||("失敗 "+r.status));
+  return d;
+}
+function render(filter=""){
+  if(boundName){
+    box.innerHTML=`<div class="msg">✅ 你已綁定為「<strong>${esc(boundName)}</strong>」。<br>回官方帳號一對一再打一次住宿指令即可查看每晚跟誰睡。</div><button class="big" onclick="liff.closeWindow()">完成，關閉</button>`;
+    return;
+  }
+  const list=options.filter(o=>!filter||o.name.toLowerCase().includes(filter.toLowerCase()));
+  box.innerHTML=`<input id="q" placeholder="🔍 搜尋你的名字" value="${esc(filter)}">`+
+    (list.length?list.map(o=>`<button class="name" ${o.bound?"disabled":""} data-name="${esc(o.name)}"><span>${esc(o.name)}</span><span class="tag ${o.bound?"bound":""}">${o.bound?"已被綁定":"第"+o.nights.join("、")+"晚"}</span></button>`).join("")
+      :`<div class="msg">找不到符合的名字，請確認搜尋字或洽管理者。</div>`);
+  const q=document.getElementById("q");
+  q.addEventListener("input",()=>{const v=q.value;render(v);const n=document.getElementById("q");n.focus();n.setSelectionRange(v.length,v.length)});
+  box.querySelectorAll("button.name:not(:disabled)").forEach(b=>b.addEventListener("click",async()=>{
+    if(!confirm(`確定你是「${b.dataset.name}」嗎？綁定後如需更改要洽管理者。`))return;
+    b.disabled=true;b.textContent="綁定中…";
+    try{
+      const r=await api(`/api/activities/${encodeURIComponent(activityId)}/lodging/bind-self`,{method:"POST",body:{name:b.dataset.name}});
+      boundName=r.name;render();
+    }catch(e){box.innerHTML=`<div class="msg err">❌ ${esc(e.message)}</div><button class="big" onclick="location.reload()">重新載入</button>`}
+  }));
+}
+(async()=>{
+  try{
+    if(!activityId)throw new Error("缺少活動編號");
+    await liff.init({liffId:LIFF_ID});
+    if(!liff.isLoggedIn()){liff.login({redirectUri:location.href});return}
+    token=liff.getIDToken()||"";
+    if(!token)throw new Error("LINE 登入失敗，請重新開啟");
+    const d=await api(`/api/activities/${encodeURIComponent(activityId)}/lodging/bind-options`);
+    options=d.options||[];boundName=d.boundName||"";
+    sub.textContent=`${d.tripLabel||""} ${d.title||""}：點選你自己在住宿名單上的名字完成綁定。已被綁定的名字不能選。`;
+    render();
+  }catch(e){sub.textContent="";box.innerHTML=`<div class="msg err">❌ ${esc(e.message||e)}</div>`}
+})();
+</script>
+</body>
+</html>
