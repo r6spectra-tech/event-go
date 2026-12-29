@@ -29,7 +29,7 @@ async function call(method,body){const id=document.getElementById("act").value.t
 document.getElementById("go").onclick=async()=>{try{
  const body=JSON.parse(document.getElementById("json").value);
  if(!confirm("整批取代此活動住宿名單？"))return;
- const d=await call("POST",body);msg("✅ 匯入完成："+d.nights+" 晚、"+d.members+" 人次");
+ const d=await call("POST",body);msg("✅ 匯入完成："+d.nights+" 晚、"+d.members+" 人次"+(d.aliasApplied&&d.aliasApplied.length?"，alias 套用 "+d.aliasApplied.length+" 人":""));
 }catch(e){msg("❌ "+e.message);}};
 document.getElementById("view").onclick=async()=>{try{
  const d=await call("GET");

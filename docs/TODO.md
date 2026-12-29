@@ -6,7 +6,7 @@
 > 安全規則：不寫任何密鑰、token、個人資料；SQL 是否已跑不確定時寫「未確認」，不猜。
 
 - 正式站：https://event-go.r6spectra.workers.dev
-- 目前版號：20261229-228（住宿 Flex 卡底部加名單匯入時間）
+- 目前版號：20261229-230（綁 LINE 名單讀取/複製 JSON＋住宿匯入兼容比對結果 alias 套用）
 - Repo：r6spectra-tech/event-go（private）
 - 架構：Cloudflare Worker + D1 + R2 + LIFF；點歌佇列仍在 GAS + gviz，暫停／拍手／計時狀態在 D1
 
@@ -26,6 +26,8 @@
 - [ ] Telegram 是否拆管理員／參加者兩個群組：已評估，未決定。
 
 ## 待實機驗證
+
+- [ ] v230 群組記錄綁 LINE 名單「讀取目前名單/複製名單 JSON」；複製核對 JSON+描述詞給 AI，回傳 JSON 直接貼住宿匯入看 alias 套用人數與未配對減少。
 
 - [ ] v229 住宿核對：群組記錄展開行程11「🛏️ 住宿名單匯入」點「🔍 核對 LINE 名單」看未配對/多出/每晚缺席；點「📋 複製核對 JSON+描述詞」貼給 AI 看比對結果；重新匯入後核對自動更新。
 

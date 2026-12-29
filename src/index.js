@@ -2162,10 +2162,45 @@ function lodgingSplitName(raw) {
   const name = text.replace(/[（(][^）)]*[）)]/g, "").trim() || text;
   return { name, note: notes.join("・") };
 }
-async function lodgingReplace(env, activityId, nights) {
+// v230：匯入兼容含 LINE 比對結果的 JSON——外部 AI 比對後回傳的 alias 對照
+// （住宿稱呼 -> LINE 名單稱呼/LINE 名）套用到配對，住宿顯示名不改、只補 user_id。
+// 接受 aliases/alias/nameAliases/aliasMap/matches/matchedPairs/samePerson，
+// 也找 reconcile/comparison/lineComparison 內的同名字段；值可為對照表物件或陣列。
+function lodgingAliasMap(body) {
+  const map = new Map();
+  const add = (from, to) => {
+    const f = lodgingNorm(lodgingSplitName(from).name);
+    const t = s(to && typeof to === "object"
+      ? (to.rosterName || to.roster_name || to.lineName || to.line_name || to.name || to.target || "")
+      : to).trim();
+    if (f && t && lodgingNorm(lodgingSplitName(t).name) !== f) map.set(f, t);
+  };
+  const collect = (v) => {
+    if (!v) return;
+    if (Array.isArray(v)) {
+      for (const e of v) {
+        if (!e || typeof e !== "object") continue;
+        add(e.lodgingName || e.lodging_name || e.from || e.alias || e.name || e.lodging || "",
+          e.rosterName || e.roster_name || e.lineName || e.line_name || e.to || e.target
+            || e.matchedName || e.matched_name || e.line || "");
+      }
+    } else if (typeof v === "object") {
+      for (const [k, val] of Object.entries(v)) add(k, val);
+    }
+  };
+  const keys = ["aliases", "alias", "nameAliases", "aliasMap", "matches", "matchedPairs", "samePerson"];
+  const scan = (obj) => { if (obj && typeof obj === "object")
+    for (const k of keys) collect(obj[k]); };
+  scan(body);
+  if (body && typeof body === "object")
+    for (const k of ["reconcile", "comparison", "lineComparison", "result"]) scan(body[k]);
+  return map;
+}
+async function lodgingReplace(env, activityId, nights, aliasMap) {
   await ensureLodgingTables(env);
   const matchMap = await lodgingMatchMap(env, activityId);
   let matchedCount = 0; const unmatched = new Set();
+  const aliasApplied = []; const aliasSeen = new Set();
   const old = await env.DB.prepare(
     "SELECT id FROM activity_lodging_nights WHERE activity_id=?").bind(activityId).all();
   const stmts = [];
@@ -2202,7 +2237,17 @@ async function lodgingReplace(env, activityId, nights) {
           : { name: s(m && m.name).trim(), note: s(m && m.note).trim() };
         if (!parsed.name) return;
         memberCount++;
-        const matchedUserId = matchMap.get(lodgingNorm(parsed.name)) || "";
+        let matchedUserId = matchMap.get(lodgingNorm(parsed.name)) || "";
+        if (!matchedUserId && aliasMap && aliasMap.size) {
+          const target = aliasMap.get(lodgingNorm(parsed.name));
+          if (target) {
+            matchedUserId = matchMap.get(lodgingNorm(lodgingSplitName(target).name)) || "";
+            if (matchedUserId && !aliasSeen.has(lodgingNorm(parsed.name))) {
+              aliasSeen.add(lodgingNorm(parsed.name));
+              aliasApplied.push({ name: parsed.name, target });
+            }
+          }
+        }
         if (matchedUserId) matchedCount++; else unmatched.add(parsed.name);
         mStmts.push(env.DB.prepare(
           "INSERT INTO activity_lodging_members (room_id,name,note,sort_order,user_id) VALUES (?,?,?,?,?)")
@@ -2211,7 +2256,8 @@ async function lodgingReplace(env, activityId, nights) {
       if (mStmts.length) await env.DB.batch(mStmts);
     }
   }
-  return { nights: nights.length, members: memberCount, matched: matchedCount, unmatched: [...unmatched] };
+  return { nights: nights.length, members: memberCount, matched: matchedCount,
+    unmatched: [...unmatched], aliasApplied };
 }
 async function lodgingData(env, activityId) {
   await ensureLodgingTables(env);
@@ -7561,9 +7607,12 @@ export default {
         if (method === "GET") { const nights = await lodgingData(env, id);
           return json({ activityId: id, nights,
             reconcile: await lodgingReconcileFor(env, id, nights) }); }
-        // 接受 {nights:[...]} 或 AI 產的頂層陣列 [{night,date,hotel,rooms,not_staying}]
+        // 接受 {nights:[...]}、AI 頂層陣列 [{night,date,hotel,rooms,not_staying}]，
+        // 或含 LINE 比對結果的 JSON {lodging:{nights:[...]},lineRoster,reconcile,aliases}
         const rawNights = Array.isArray(body) ? body
-          : (body && Array.isArray(body.nights) ? body.nights : null);
+          : (body && Array.isArray(body.nights) ? body.nights
+            : (body && body.lodging && Array.isArray(body.lodging.nights) ? body.lodging.nights
+              : (body && Array.isArray(body.lodging) ? body.lodging : null)));
         if (!rawNights || !rawNights.length || rawNights.length > 14)
           throw new ApiError(400, "nights 需為 1~14 晚陣列（可貼 {nights:[...]} 或每晚一筆的頂層陣列）");
         const nights = rawNights.map((n) => {
@@ -7575,7 +7624,7 @@ export default {
           return { dateLabel: night.dateLabel || night.date_label || night.date || "",
             hotel: night.hotel || "", rooms };
         });
-        const r = await lodgingReplace(env, id, nights);
+        const r = await lodgingReplace(env, id, nights, lodgingAliasMap(body));
         return json({ ok: true, activityId: id, ...r,
           reconcile: await lodgingReconcileFor(env, id) });
       }

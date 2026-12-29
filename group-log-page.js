@@ -404,6 +404,21 @@ function bindCountHandlers(data) {
     } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; btn.textContent = origLabel; }
   }));
   
+  app.querySelectorAll("[data-bus-view]").forEach((btn) => btn.addEventListener("click", () => {
+    const activityId = btn.dataset.busView;
+    const ta = document.getElementById("busImport-" + activityId);
+    if (ta) ta.value = busRosterJson(activityId);
+    alert("已讀取目前綁 LINE 名單 " + (busMembersByActivity[activityId] || []).length
+      + " 人到下方欄位，可修改後再匯入，或按「複製名單 JSON」。");
+  }));
+  app.querySelectorAll("[data-bus-copy-json]").forEach((btn) => btn.addEventListener("click", async () => {
+    const activityId = btn.dataset.busCopyJson;
+    const text = busRosterJson(activityId);
+    try { await navigator.clipboard.writeText(text);
+      alert("✅ 綁 LINE 名單 JSON 已複製（" + (busMembersByActivity[activityId] || []).length + " 人），可貼給 AI 比對或備份。"); }
+    catch (e) { const ta = document.getElementById("busImport-" + activityId);
+      if (ta) ta.value = text; alert("複製失敗，名單 JSON 已放進下方欄位，請手動複製。"); }
+  }));
   app.querySelectorAll("[data-lodging-prompt]").forEach((btn) => btn.addEventListener("click", async () => {
     const msg = document.getElementById("lodgingMsg-" + btn.dataset.lodgingPrompt);
     try { await navigator.clipboard.writeText(LODGING_PROMPT); if (msg) msg.textContent = "✅ 描述詞已複製，貼給 AI 並附住宿名單圖。"; }
@@ -441,6 +456,9 @@ function bindCountHandlers(data) {
       if (msg) msg.textContent = "✅ 匯入完成：" + d.nights + " 晚、" + d.members + " 人次"
         + (d.matched != null ? "，已配對 LINE 名單 " + d.matched + " 人次" : "")
         + (d.unmatched && d.unmatched.length ? "；未配對稱呼：" + d.unmatched.join("、") + "（綁 LINE 名單後會自動補配對）" : "")
+        + (d.aliasApplied && d.aliasApplied.length
+          ? "；alias 對照套用 " + d.aliasApplied.length + " 人（"
+            + d.aliasApplied.map((x) => x.name + "→" + x.target).join("、") + "）" : "")
         + (d.reconcile && d.reconcile.summary
           ? "；LINE 名單多出 " + d.reconcile.summary.extraLinePeople + " 人（見下方核對）" : "")
         + "。成員到官方帳號一對一打 /住宿 即可查。";
@@ -538,8 +556,15 @@ function ocrConfirmHtml(activityId) {
     <button class="btn btn-primary" data-bus-ocr-import="${escHtml(activityId)}" style="margin-top:10px;">確認匯入綁 LINE 名單</button>
   </div>`;
 }
+const busMembersByActivity = {};
+function busRosterJson(activityId) {
+  return JSON.stringify((busMembersByActivity[activityId] || []).map((m) => ({
+    roster_name: m.rosterName || null, line_name: m.lineName || null,
+    status: m.status || "pending", confidence: "high" })), null, 1);
+}
 function busActivityHtml(b) {
 const busList = b.busMembers || [];
+busMembersByActivity[b.activityId] = busList;
 const nMatched = busList.filter((m) => m.status === "matched").length;
 const nPending = busList.filter((m) => m.status === "pending").length;
 const nAmbiguous = busList.filter((m) => m.status === "ambiguous").length;
@@ -591,6 +616,10 @@ return `<div>
         </div>
         ${ocrConfirmHtml(b.activityId)}
       </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+        <button class="btn btn-ghost" data-bus-view="${escHtml(b.activityId)}">讀取目前名單</button>
+        <button class="btn btn-ghost" data-bus-copy-json="${escHtml(b.activityId)}">📋 複製名單 JSON</button>
+      </div>
       <textarea id="busImport-${escHtml(b.activityId)}" rows="4"
         placeholder="手動匯入：每行一位「稱呼|LINE名稱」，或貼上 Gemini 配對 JSON"
         style="width:100%;box-sizing:border-box;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;margin-top:12px;"></textarea>
@@ -602,9 +631,16 @@ return `<div>
    與 detail 群組區同一 API，匯入時配對綁 LINE 名單。 */
 const LODGING_PROMPT = "請辨識住宿名單圖片，輸出 JSON，不要說明文字。格式：{\"nights\":[{\"dateLabel\":\"12/30~31\",\"hotel\":\"飯店名\",\"rooms\":[{\"type\":\"雙人房\",\"members\":[\"姓名（備註）\",\"姓名\"]}]}]}。規則：依備註合併格分房，房型照原文（雙人房/雙床房/三床房/4人房/4人房（1大2小）等），姓名照原文含括號註記（素食/不住/台中/高雄/寵物房），不住者放該晚 rooms 最後一組 {\"type\":\"不住\",\"members\":[...]}，多晚依第一晚到最後一晚排序，辨識不清標 ? 不要猜。";
 function normalizeLodgingJson(parsed) {
-  const nights = Array.isArray(parsed) ? parsed : parsed && parsed.nights;
-  if (!Array.isArray(nights) || !nights.length) throw new Error("JSON 需為 {nights:[...]} 或每晚一筆的陣列");
-  return { nights: nights.map((n) => {
+  const nights = Array.isArray(parsed) ? parsed
+    : (parsed && (parsed.nights || (parsed.lodging && parsed.lodging.nights)
+      || (Array.isArray(parsed.lodging) ? parsed.lodging : null)));
+  if (!Array.isArray(nights) || !nights.length)
+    throw new Error("JSON 需為 {nights:[...]}、每晚一筆陣列，或含比對結果的 {lodging:{nights:[...]},aliases:[...]}");
+  const extra = {};
+  if (parsed && !Array.isArray(parsed))
+    for (const k of ["aliases","alias","nameAliases","aliasMap","matches","matchedPairs","samePerson","reconcile","comparison","lineComparison"])
+      if (parsed[k] != null) extra[k] = parsed[k];
+  return { ...extra, nights: nights.map((n) => {
     const rooms = (Array.isArray(n.rooms) ? n.rooms : []).map((r) => Array.isArray(r)
       ? { type: r[0], members: r[1] } : { type: r.type, members: r.members });
     const notStaying = n.not_staying || n.notStaying;
@@ -615,7 +651,7 @@ function normalizeLodgingJson(parsed) {
 /* 住宿與 LINE 名單核對（v229）：顯示未配對/多出/每晚缺席，
    並可複製核對 JSON+描述詞給外部 AI 複核（疑似同一人不同稱呼）。 */
 const lodgingCheckCache = {};
-const LODGING_CHECK_PROMPT = "請比對以下住宿名單與 LINE 名單（綁 LINE 名單），用繁體中文條列，不要輸出完整名單：\n1) 住宿名單有、LINE 名單沒有或未綁定的人；\n2) LINE 名單有、住宿名單任一晚都沒有的人；\n3) 每晚缺席與標記不住的人，判斷是否合理（例如第一晚未到、最後一晚不住）；\n4) 疑似同一人但稱呼不同者（英文名/暱稱/空格/大小寫差異），列出對照建議與理由，不要自行改名；\n5) 同一人同晚重複出現。\nJSON 內 reconcile 是系統初步核對結果，請複核並指出不一致處。\n\nJSON：\n";
+const LODGING_CHECK_PROMPT = "請比對以下住宿名單與 LINE 名單（綁 LINE 名單），只輸出 JSON、不要說明文字，格式：{\"analysis\":[\"條列結論\"],\"nights\":[原住宿名單每晚原樣保留],\"aliases\":[{\"lodgingName\":\"住宿稱呼\",\"rosterName\":\"LINE名單稱呼或LINE名\"}]}。analysis 條列：1) 住宿有、LINE 名單沒有或未綁定；2) LINE 名單有、住宿任一晚都沒有；3) 每晚缺席與不住是否合理；4) 同晚重複；5) 複核 reconcile 初步結果不一致處。aliases 只放你判斷為同一人但稱呼不同者（英文名/暱稱/空格/大小寫差異），不確定不要放、不要自行改住宿名單姓名；這份 JSON 可直接貼回住宿匯入，系統會依 aliases 套用配對。\n\nJSON：\n";
 function lodgingCheckHtml(rec) {
   if (!rec || !rec.summary) return "";
   const s = rec.summary;

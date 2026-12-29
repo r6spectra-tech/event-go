@@ -419,9 +419,16 @@ window.PAGES["detail"] = {
     }
 
     function normalizeLodgingJson(parsed){
-      const nights = Array.isArray(parsed) ? parsed : parsed && parsed.nights;
-      if(!Array.isArray(nights) || !nights.length) throw new Error("JSON 需為 {nights:[...]} 或每晚一筆的陣列");
-      return { nights: nights.map((n)=>{
+      const nights = Array.isArray(parsed) ? parsed
+        : (parsed && (parsed.nights || (parsed.lodging && parsed.lodging.nights)
+          || (Array.isArray(parsed.lodging) ? parsed.lodging : null)));
+      if(!Array.isArray(nights) || !nights.length)
+        throw new Error("JSON 需為 {nights:[...]}、每晚一筆陣列，或含比對結果的 {lodging:{nights:[...]},aliases:[...]}");
+      const extra = {};
+      if(parsed && !Array.isArray(parsed))
+        for(const k of ["aliases","alias","nameAliases","aliasMap","matches","matchedPairs","samePerson","reconcile","comparison","lineComparison"])
+          if(parsed[k] != null) extra[k] = parsed[k];
+      return { ...extra, nights: nights.map((n)=>{
         const rooms = (Array.isArray(n.rooms) ? n.rooms : []).map((r)=> Array.isArray(r)
           ? { type: r[0], members: r[1] } : { type: r.type, members: r.members });
         const notStaying = n.not_staying || n.notStaying;
@@ -465,6 +472,7 @@ window.PAGES["detail"] = {
             { method: "POST", auth: true, body });
           msgEl.textContent = "✅ 匯入完成：" + d.nights + " 晚、" + d.members + " 人次"
             + (d.matched != null ? "，已配對 LINE 名單 " + d.matched + " 人次" : "")
+            + (d.aliasApplied && d.aliasApplied.length ? "；alias 對照套用 " + d.aliasApplied.length + " 人（" + d.aliasApplied.map((x)=>x.name+"→"+x.target).join("、") + "）" : "")
             + (d.unmatched && d.unmatched.length ? "；未配對稱呼：" + d.unmatched.join("、") + "（綁 LINE 名單後會自動補配對）" : "")
             + "。成員到官方帳號一對一打 /住宿 即可查。";
         }catch(e){ msgEl.textContent = "❌ " + (e.message || e); }
