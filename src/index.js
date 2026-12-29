@@ -2092,6 +2092,8 @@ const COMMAND_GROUP_ONLY = [
   ["/潮汐", "綁定活動逐日滿潮/乾潮＋海象浪高風向（/海象 同義）"],
   ["/拍星空", "AI 評估拍銀河星空＋日落月出月落（/拍星星 /星星 /星空 /銀河 同義）；先回處理中，完成後打 /查星空 取結果"],
   ["/查星空", "取回 /拍星空 評估結果（處理中會提示稍後再查）"],
+  ["/日出", "綁定活動逐日日出時間＋最適合觀看地點建議"],
+  ["/日落", "綁定活動逐日日落時間＋最適合觀看地點建議"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -2300,10 +2302,10 @@ function queryTimeFooterText(at, cached) {
 }
 // /天氣 /潮汐 /拍星空：每活動每指令 4 小時冷卻，冷卻內回留底結果
 const QUERY_COOLDOWN_MS = 4 * 3600000;
-const QUERY_QUICK_REPLY = { items: ["/天氣","/潮汐","/拍星空"].map((c) => ({
+const QUERY_QUICK_REPLY = { items: ["/天氣","/潮汐","/拍星空","/日出","/日落"].map((c) => ({
   type: "action", action: { type: "message", label: c, text: c } })) };
 // 拍星空處理中/結果卡 quick reply：/查星空 取回留底結果
-const GALAXY_QUICK_REPLY = { items: ["/查星空","/天氣","/潮汐","/拍星空"].map((c) => ({
+const GALAXY_QUICK_REPLY = { items: ["/查星空","/天氣","/潮汐","/拍星空","/日出","/日落"].map((c) => ({
   type: "action", action: { type: "message", label: c, text: c } })) };
 async function queryCacheGet(env, actId, cmd) {
   try {
@@ -2688,19 +2690,35 @@ function sunMoonAlt(dateMs, lat, lon) {
     return Math.asin(Math.sin(dec) * Math.sin(lat * rad) +
       Math.cos(dec) * Math.cos(lat * rad) * Math.cos(ha)) / rad;
   };
-  return { sun: alt(raS, decS), moon: alt(raM, decM) };
+  // 太陽方位角（正北 0°、順時針）
+  const haS = norm(gmst + lon - raS / rad) * rad;
+  const sunAz = norm(Math.atan2(Math.sin(haS),
+    Math.cos(haS) * Math.sin(lat * rad) - Math.tan(decS) * Math.cos(lat * rad)) / rad + 180);
+  return { sun: alt(raS, decS), moon: alt(raM, decM), sunAz };
 }
 function astroTimesForDay(date, lat, lon) {
   const startMs = Date.parse(date + "T00:00:00+08:00");
   const step = 10 * 60000;
   const fmt = (ms) => new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei",
     hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(ms));
-  const out = { sunset: null, moonrise: null, moonset: null };
+  const out = { sunrise: null, sunset: null, dawn: null, dusk: null,
+    sunriseAz: null, sunsetAz: null, moonrise: null, moonset: null };
   let prev = sunMoonAlt(startMs, lat, lon);
   for (let t = startMs + step; t <= startMs + 86400000; t += step) {
     const cur = sunMoonAlt(t, lat, lon);
     const cross = (a, b, level) => t - step + step * (level - a) / (b - a);
-    if (!out.sunset && prev.sun > -0.833 && cur.sun <= -0.833) out.sunset = fmt(cross(prev.sun, cur.sun, -0.833));
+    if (!out.dawn && prev.sun <= -6 && cur.sun > -6) out.dawn = fmt(cross(prev.sun, cur.sun, -6));
+    if (!out.sunrise && prev.sun <= -0.833 && cur.sun > -0.833) {
+      out.sunrise = fmt(cross(prev.sun, cur.sun, -0.833));
+      out.sunriseAz = Math.round(prev.sunAz + (cur.sunAz - prev.sunAz) *
+        (-0.833 - prev.sun) / (cur.sun - prev.sun));
+    }
+    if (!out.sunset && prev.sun > -0.833 && cur.sun <= -0.833) {
+      out.sunset = fmt(cross(prev.sun, cur.sun, -0.833));
+      out.sunsetAz = Math.round(prev.sunAz + (cur.sunAz - prev.sunAz) *
+        (-0.833 - prev.sun) / (cur.sun - prev.sun));
+    }
+    if (!out.dusk && prev.sun > -6 && cur.sun <= -6) out.dusk = fmt(cross(prev.sun, cur.sun, -6));
     if (!out.moonrise && prev.moon <= 0.125 && cur.moon > 0.125) out.moonrise = fmt(cross(prev.moon, cur.moon, 0.125));
     if (!out.moonset && prev.moon > 0.125 && cur.moon <= 0.125) out.moonset = fmt(cross(prev.moon, cur.moon, 0.125));
     prev = cur;
@@ -2868,6 +2886,231 @@ async function geminiGalaxy(env, act, bypassCooldown) {
     throw new ApiError(502, "AI 評估失敗或逾時，請稍後再打 /拍星空");
   } finally { clearTimeout(timer); }
 }
+
+// /日出 /日落（v217）：逐日地點日出日落（天文公式）＋該時段雲量（Open-Meteo
+// hourly cloud_cover，預報範圍內）＋依行程景點面東/面西/高山規則建議觀看地點。
+// 兩指令共用同一份計算，分別留底 query_result_cache（/日出、/日落 各 4 小時）。
+const SUN_SPOTS = {
+  // 面東（看日出）：東海岸/東北角
+  "三仙台":["east","拱橋與礁岩剪影配太平洋日出，台灣經典日出點"],
+  "成功":["east","成功漁港/海濱公園面太平洋"],
+  "長濱":["east","金剛大道/長濱海邊面東無遮蔽"],
+  "豐濱":["east","石梯坪/親不知子面太平洋"],
+  "花蓮":["east","七星潭面太平洋，日出海面無遮蔽"],
+  "台東":["east","海濱公園/富岡漁港面太平洋"],
+  "知本":["east","知本海邊/太麻里方向面太平洋"],
+  "太魯閣":["east","崇德海灘/清水斷崖面太平洋"],
+  "瑞穗":["east","秀姑巒溪出海口方向面東"],
+  "玉里":["east","玉長公路/安通方向看海岸山脈日出"],
+  "池上":["east","大坡池/伯朗大道看海岸山脈日出與稻田晨霧"],
+  "關山":["east","關山親水公園看海岸山脈日出"],
+  "鹿野":["east","鹿野高台面東，順看熱氣球晨光"],
+  "宜蘭":["east","外澳/烏石港面太平洋，龜山島剪影"],
+  "礁溪":["east","往外澳海邊面太平洋"],
+  "羅東":["east","冬山河出海口/利澤海邊面東"],
+  "基隆":["east","外木山/潮境公園面東北海"],
+  "九份":["east","基隆山/茶壺山面東看海（日落看山城燈火也佳）"],
+  "金山":["east","獅頭山公園/燭台雙嶼面東北海"],
+  // 面西（看日落）：西海岸/西南
+  "淡水":["west","淡水河口/漁人碼頭經典日落"],
+  "桃園":["west","永安漁港/竹圍漁港面台灣海峽"],
+  "新竹":["west","南寮漁港/香山濕地面西"],
+  "苗栗":["west","好望角/通霄海邊面西"],
+  "台中":["west","高美濕地經典日落"],
+  "彰化":["west","王功漁港面西"],
+  "雲林":["west","箔子寮/三條崙海邊面西"],
+  "嘉義":["west","布袋/東石漁港面西，鹽田夕照"],
+  "台南":["west","安平/七股鹽山/漁光島面西"],
+  "高雄":["west","西子灣/旗津面西"],
+  "屏東":["west","大鵬灣/東港海邊面西"],
+  "墾丁":["west","關山夕照/白沙灣面西（南灣日出日落皆可）"],
+  "澎湖":["west","西嶼漁翁島/山水沙灘面西"],
+  "金門":["west","慈湖/建功嶼面西"],
+  "馬祖":["west","芹壁/津沙面西（東莒燈塔日出亦佳）"],
+  "連江":["west","芹壁/津沙面西"],
+  // 高山/湖畔（日出日落皆宜）
+  "阿里山":["both","祝山觀日平台經典日出，雲海機率高"],
+  "合歡山":["both","武嶺/合歡主峰日出日落與雲海"],
+  "清境":["both","清境農場面東看奇萊日出、面西看夕照"],
+  "日月潭":["both","朝霧碼頭日出、玄光寺/慈恩塔日落"],
+  "埔里":["both","虎頭山觀景台日出日落皆可"],
+  "南投":["both","往日月潭/清境高處視野佳"],
+};
+function sunSpotKind(place) {
+  const hit = SUN_SPOTS[place];
+  return hit ? { kind: hit[0], tip: hit[1] } : null;
+}
+function azZh(az) {
+  if (az == null || isNaN(az)) return "";
+  const dirs = ["正北","東北","東","東南","正南","西南","西","西北"];
+  return `${dirs[Math.round(((az % 360) + 360) % 360 / 45) % 8]}方（方位角約 ${az}°）`;
+}
+async function sunCloudAt(geo, date, hhmm) {
+  if (!geo || !hhmm) return null;
+  const today = todayTaipei();
+  const horizon = new Date(Date.parse(today) + 15 * 86400000).toISOString().slice(0, 10);
+  if (date > horizon || date < today) return null;
+  try {
+    const resp = await fetch("https://api.open-meteo.com/v1/forecast?latitude=" + geo.lat +
+      "&longitude=" + geo.lon + "&hourly=cloud_cover,precipitation_probability" +
+      "&timezone=Asia%2FTaipei&start_date=" + date + "&end_date=" + date,
+      { signal: AbortSignal.timeout(6000) });
+    if (!resp.ok) return null;
+    const j = await resp.json();
+    const times = (j.hourly && j.hourly.time) || [];
+    const clouds = (j.hourly && j.hourly.cloud_cover) || [];
+    const rains = (j.hourly && j.hourly.precipitation_probability) || [];
+    const hr = Number(hhmm.slice(0, 2));
+    // 取該時刻前後 1 小時平均雲量
+    const picked = [], pickedRain = [];
+    times.forEach((tm, k) => {
+      const h = Number(String(tm).slice(11, 13));
+      if (Math.abs(h - hr) <= 1 && clouds[k] != null) picked.push(clouds[k]);
+      if (h === hr && rains[k] != null) pickedRain.push(rains[k]);
+    });
+    if (!picked.length) return null;
+    return { cloud: Math.round(picked.reduce((a, b) => a + b, 0) / picked.length),
+      rain: pickedRain.length ? pickedRain[0] : null };
+  } catch { return null; }
+}
+async function activitySun(act) {
+  const start = s(act.event_date).slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return { error: "此活動尚未設定日期，無法查日出日落。" };
+  const days = Math.min(10, Math.max(1, activityDayCount(act) || 1));
+  const texts = dayRawTexts(act);
+  const rows = await Promise.all(Array.from({ length: days }, async (_, i) => {
+    const date = new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10);
+    const place = dayPlaceName(act, i);
+    const geo = place ? await geocodePlace(place) : null;
+    const times = geo ? astroTimesForDay(date, geo.lat, geo.lon) : null;
+    // 當日行程提到的景點（依出現順序去重），供觀看地點建議
+    const text = s(texts[i]);
+    const spots = TW_PLACES.filter((pl) => text.includes(pl))
+      .sort((a, b) => text.indexOf(a) - text.indexOf(b));
+    const [riseCloud, setCloud] = times && geo ? await Promise.all([
+      sunCloudAt(geo, date, times.sunrise), sunCloudAt(geo, date, times.sunset)]) : [null, null];
+    return { date, place: place || s(act.area), times, spots, riseCloud, setCloud };
+  }));
+  return { rows };
+}
+function sunBestSections(result, kind) {
+  const isRise = kind === "/日出";
+  const want = isRise ? "east" : "west";
+  const rows = result.rows || [];
+  const lines = [];
+  // 逐日：行程景點中面東/面西/高山者優先推薦
+  rows.forEach((r) => {
+    const cands = (r.spots || []).map((pl) => ({ pl, info: sunSpotKind(pl) }))
+      .filter((x) => x.info && (x.info.kind === want || x.info.kind === "both"));
+    const cloud = isRise ? r.riseCloud : r.setCloud;
+    const cloudTxt = cloud ? `，該時段雲量約 ${cloud.cloud}%${cloud.rain != null ? `、降雨 ${cloud.rain}%` : ""}` : "";
+    if (cands.length) {
+      const best = cands[0];
+      lines.push(`${dateLabelZh(r.date)} ${r.place}：首選 ${best.pl}——${best.info.tip}${cloudTxt}。`);
+      if (cands.length > 1) lines.push(`　備選：${cands.slice(1).map((x) => x.pl).join("、")}。`);
+    } else {
+      lines.push(`${dateLabelZh(r.date)} ${r.place}：行程${isRise ? "面東" : "面西"}景點較少，建議找${isRise ? "東邊無遮蔽的高處/海邊" : "西邊無遮蔽的高處/海邊"}，或住宿點頂樓/陽台${cloudTxt}。`);
+    }
+  });
+  // 全程最佳一天：雲量最低（有預報才比）
+  const scored = rows.map((r) => ({ r, cloud: isRise ? r.riseCloud : r.setCloud }))
+    .filter((x) => x.cloud);
+  let bestLine;
+  if (scored.length) {
+    const best = scored.reduce((a, x) => x.cloud.cloud < a.cloud.cloud ? x : a, scored[0]);
+    const t = isRise ? best.r.times && best.r.times.sunrise : best.r.times && best.r.times.sunset;
+    bestLine = `全程最有機會：${dateLabelZh(best.r.date)} ${best.r.place} ${isRise ? "日出" : "日落"} ${t || "—"}，雲量約 ${best.cloud.cloud}%（全程最低）。`;
+  } else bestLine = "雲量預報未開放（出發前 15 天內再查），先依地點面東/面西挑日子。";
+  return [{ heading: isRise ? "🌅 最適合看日出的地點" : "🌇 最適合看日落的地點", lines },
+    { heading: "⭐ 全程最佳機會", lines: [bestLine] }];
+}
+function sunTipsSections(result, kind) {
+  const isRise = kind === "/日出";
+  const lines = isRise ? [
+    "晨光（民用曙光）開始天就漸亮，拍照建議日出前 30 分鐘到點架好腳架。",
+    "前一晚先確認集合/出發時間與車程，山區海邊清晨偏冷，保暖外套＋頭燈。",
+    "雲量高不代表沒戲：雲層縫隙的耶穌光與火燒雲常在日出前後 15 分鐘出現。",
+    "拍完日出順光拍景點人像光線最柔；回程注意補眠，開車者勿疲勞駕駛。",
+  ] : [
+    "日落前 30 分鐘是黃金時刻，建議提前到點卡位；日落後 20 分鐘暮光火燒雲最濃，別急著走。",
+    "面西海邊風大，腳架加重、防風外套；鹽田/濕地倒影要等退潮與無風。",
+    "雲量高時看西方地平線有無雲縫，有縫就有機會燒起來。",
+    "天黑後回程山路/海邊路燈少，手機開手電筒、結伴同行。",
+  ];
+  lines.push("時間為公式估算（誤差約數分鐘），實際以中央氣象署天文資料為準；雲量為 Open-Meteo 預報。");
+  return [{ heading: isRise ? "📸 看日出提醒" : "📸 看日落提醒", lines }];
+}
+function sunFlexCarousel(env, act, result, meta, kind) {
+  const isRise = kind === "/日出";
+  const dayNames = ["第一天","第二天","第三天","第四天","第五天","第六天","第七天","第八天","第九天","第十天"];
+  const title = isRise ? "🌅 日出" : "🌇 日落";
+  const bubble1 = { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
+    { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
+      { type: "box", layout: "horizontal", contents: [
+        { type: "text", text: `${title} ${tripNumberLabel(act)}`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true, flex: 1 },
+        { type: "text", text: "1/3", size: "sm", color: "#BECDE6", align: "end", flex: 0 },
+      ] },
+      { type: "text", text: ([s(act.area), s(act.date_text)].filter(Boolean).join("｜") || s(act.event_date).slice(0, 10)),
+        size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
+    ] },
+    { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
+      { type: "text", text: (s(act.title) || act.id).slice(0, 60), weight: "bold", size: "md", wrap: true },
+      ...(result.rows || []).map((r, i) => {
+        const tm = r.times || {};
+        const main = isRise ? tm.sunrise : tm.sunset;
+        const sub = isRise
+          ? `晨光 ${tm.dawn || "—"} 開始・日落 ${tm.sunset || "—"}`
+          : `日出 ${tm.sunrise || "—"}・暮光至 ${tm.dusk || "—"}`;
+        const az = isRise ? tm.sunriseAz : tm.sunsetAz;
+        const cloud = isRise ? r.riseCloud : r.setCloud;
+        return { type: "box", layout: "horizontal", backgroundColor: "#F6F1E7",
+          cornerRadius: "12px", paddingAll: "12px", margin: "sm", contents: [
+          { type: "box", layout: "vertical", flex: 5, contents: [
+            { type: "text", text: dateLabelZh(r.date), weight: "bold", size: "md", wrap: true },
+            { type: "text", text: `${dayNames[i] || ""}・${r.place}`, size: "sm", color: "#64748B", wrap: true },
+            { type: "text", text: sub, size: "sm", color: "#64748B", wrap: true },
+            ...(az != null ? [{ type: "text", text: `朝${azZh(az)}看`, size: "sm", color: "#64748B", wrap: true }] : []),
+          ] },
+          { type: "box", layout: "vertical", flex: 4, contents: [
+            { type: "text", text: main || "—", weight: "bold", size: "xl",
+              color: isRise ? "#D97706" : "#BE3C28", align: "end", wrap: true },
+            { type: "text", text: cloud ? `雲量約 ${cloud.cloud}%` : "雲量未開放",
+              size: "sm", align: "end", wrap: true,
+              color: cloud && cloud.cloud >= 70 ? "#BE3C28" : "#64748B" },
+          ] },
+        ] };
+      }),
+      { type: "text", text: "逐日地點依行程落腳處估算；時間公式估算誤差約數分鐘。",
+        size: "xs", color: "#94A3B8", margin: "md", wrap: true },
+    ] },
+  ] },
+  footer: { type: "box", layout: "vertical", contents: [
+    queryTimeFooterText(meta && meta.at, meta && meta.cached),
+    { type: "button", style: "primary", color: "#17233D", height: "sm",
+      action: { type: "uri", label: "查看活動",
+        uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
+  ] } };
+  return { type: "carousel", contents: [
+    bubble1,
+    queryPageBubble(env, act, meta, { title: `${title} ${tripNumberLabel(act)} 觀看地點`, pageLabel: "2/3",
+      subtitle: "依行程景點面東/面西/高山＋雲量建議", sections: sunBestSections(result, kind) }),
+    queryPageBubble(env, act, meta, { title: `${title} ${tripNumberLabel(act)} 提醒`, pageLabel: "3/3",
+      subtitle: isRise ? "出門時間與拍攝提醒" : "黃金時刻與回程提醒", sections: sunTipsSections(result, kind) }),
+  ] };
+}
+function sunText(act, result, kind) {
+  const isRise = kind === "/日出";
+  const head = `${isRise ? "🌅" : "🌇"} ${tripNumberLabel(act)} ${isRise ? "日出" : "日落"}｜${s(act.title) || act.id}\n` +
+    (result.rows || []).map((r) => {
+      const tm = r.times || {};
+      const cloud = isRise ? r.riseCloud : r.setCloud;
+      return `${dateLabelZh(r.date)} ${r.place}：${isRise ? "日出" : "日落"} ${(isRise ? tm.sunrise : tm.sunset) || "—"}` +
+        `（${isRise ? `晨光 ${tm.dawn || "—"}` : `暮光至 ${tm.dusk || "—"}`}${cloud ? `、雲量約 ${cloud.cloud}%` : ""}）`;
+    }).join("\n");
+  const rest = [...sunBestSections(result, kind), ...sunTipsSections(result, kind)]
+    .map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n");
+  return head + "\n" + rest;
+}
 // /拍星空 非同步工作（v214）：AI 慢（天氣+雲量+Gemini 可逾 replyToken 約 1 分鐘、
 // waitUntil 也可能被取消，13:45/13:49 實機無回覆且無 reply_fail）。改先文字回
 // 「正在處理」+quick reply /查星空，結果留底 galaxy_jobs/galaxy_cache，/查星空 取回；
@@ -2958,6 +3201,14 @@ async function prefetchQueries(env, act, skip) {
     const r = await activityTide(act);
     if (r && !r.error && !Array.isArray(r)) await queryCachePut(env, act.id, "/潮汐", r);
   })().catch((e) => console.error("prefetch tide failed", String(e && e.message || e))));
+  for (const sunCmd of ["/日出", "/日落"]) {
+    if (skip === sunCmd) continue;
+    jobs.push((async () => {
+      if (await queryCacheGet(env, act.id, sunCmd)) return;
+      const r = await activitySun(act);
+      if (r && !r.error && !Array.isArray(r)) await queryCachePut(env, act.id, sunCmd, r);
+    })().catch((e) => console.error("prefetch sun failed", String(e && e.message || e))));
+  }
   if (skip !== "/拍星空") jobs.push((async () => {
     if (await galaxyCacheGet(env, act.id)) return;
     const { existing } = await galaxyJobStart(env, act.id);
@@ -3623,7 +3874,7 @@ async function handleLineWebhook(request, env, ctx) {
               const numLabel = (s(act.id).match(/(\d+)$/) || [])[1];
               await replyLine(env, ev.replyToken, [{ type: "text", text:
                 `🧪 測試模式已開啟（1 小時，${new Date(expiresAt).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false })} 到期）\n測試活動：${numLabel ? "行程" + Number(numLabel) + " " : ""}${s(act.title) || act.id}\n` +
-                "現在到一對一聊天室也能用群組專用指令：/調查、/點歌、/分組、/繳費、/天氣、/潮汐、/拍星空（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
+                "現在到一對一聊天室也能用群組專用指令：/調查、/點歌、/分組、/繳費、/天氣、/潮汐、/拍星空、/日出、/日落（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
                 "切換活動：/測試編號（如 /測試19）；關閉：/測試關閉" }]);
             }
           } catch (e) {
@@ -3816,6 +4067,40 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
+
+      // /日出 /日落（v217）：綁定活動群組專用（/測試 模式一對一可用、免冷卻）；
+      // 逐日時間＋觀看地點建議多頁 Flex，4 小時冷卻留底，背景預查其餘四指令
+      if (cmd === "/日出" || cmd === "/日落") {
+        let boundAct = null;
+        try {
+          boundAct = await effectiveBoundActivity(env, ev);
+          if (!boundAct) {
+            await replyUnboundGroup(env, ev.replyToken, cmd);
+          } else {
+            const act = (await getActivityRow(env, boundAct.id).catch(() => null)) || boundAct;
+            const bypassCooldown = !(ev.source && (ev.source.groupId || ev.source.roomId));
+            let meta = bypassCooldown ? null : await queryCacheGet(env, act.id, cmd);
+            let result = meta ? meta.data : await activitySun(act);
+            if (result.error) {
+              await replyLine(env, ev.replyToken, [{ type: "text",
+                text: (cmd === "/日出" ? "🌅 " : "🌇 ") + result.error, quickReply: QUERY_QUICK_REPLY }]);
+            } else {
+              if (!meta) meta = { at: await queryCachePut(env, act.id, cmd, result), cached: false };
+              await replyFlexOrText(env, ev.replyToken,
+                `${tripNumberLabel(act)} ${cmd.slice(1)}`.slice(0, 100),
+                sunFlexCarousel(env, act, result, meta, cmd),
+                sunText(act, result, cmd) + "\n" + queryTimeTaipei(meta.at, meta.cached),
+                QUERY_QUICK_REPLY);
+              backgroundPrefetch(ctx, env, act, cmd);
+            }
+          }
+        } catch (e) {
+          console.error("sun command failed", String(e && e.message || e));
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: (cmd === "/日出" ? "🌅 日出" : "🌇 日落") + "查詢失敗，請稍後再輸入 " + cmd + "。" }]);
+        }
+        continue;
+      }
       // /潮汐（/海象 同義）/拍星空（/拍星星 /星星 /星空 /銀河 同義）：綁定活動群組專用（/測試 模式一對一可用）
       if (["/潮汐", "/海象", "/拍星空", "/拍星星", "/星星", "/星空", "/銀河", "/查星空"].includes(cmd)) {
         let boundAct = null;
@@ -3896,7 +4181,7 @@ async function handleLineWebhook(request, env, ctx) {
                 // （天氣存 D1 後接著預查潮汐+星空），查完天氣再打 /查星空 取結果
                 await replyLine(env, ev.replyToken, [{ type: "text",
                   text: "🌌 請先查天氣，再查星空。\n已在背景幫你查詢天氣（並預查潮汐與星空），請按下方「/天氣」看天氣，約 1 分鐘後再按「/查星空」取星空評估。",
-                  quickReply: { items: ["/天氣","/查星空","/潮汐","/拍星空"].map((c) => ({
+                  quickReply: { items: ["/天氣","/查星空","/潮汐","/拍星空","/日出","/日落"].map((c) => ({
                     type: "action", action: { type: "message", label: c, text: c } })) } }]);
                 backgroundPrefetch(ctx, env, act, null);
               } else {
