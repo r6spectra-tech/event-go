@@ -2254,6 +2254,84 @@ async function lodgingData(env, activityId) {
   return out;
 }
 const lodgingNorm = (v) => s(v).toLowerCase().replace(/[\s　·・.\-_*~～]/g, "");
+// v229：住宿名單與 LINE 名單（activity_bus_members）核對。
+// 未配對＝住宿有、LINE 名單無此稱呼或有但未綁定/同稱呼多人歧義；
+// 多出＝LINE 名單有、住宿任一晚都沒有。另列每晚缺席與同晚重複。
+// 回傳不含 userId，可直接複製給外部 AI 複核（稱呼不同但同一人靠 AI 判斷）。
+async function lodgingLineRoster(env, activityId) {
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT roster_name,line_name,status,user_id FROM activity_bus_members WHERE activity_id=? ORDER BY sort_order,id")
+      .bind(activityId).all();
+    return (results || []).map((r) => ({ rosterName: s(r.roster_name).trim(),
+      lineName: s(r.line_name).trim(), status: s(r.status) || "pending",
+      bound: r.status === "matched" && !!s(r.user_id).trim(), _uid: s(r.user_id).trim() }));
+  } catch { return []; }
+}
+function lodgingReconcile(nights, roster) {
+  const people = new Map(); // norm -> 住宿人員
+  const perNight = [];
+  let personNights = 0;
+  for (const night of nights || []) {
+    const tonight = new Map(); const notStaying = [];
+    for (const room of night.rooms || []) for (const m of room.members || []) {
+      const key = lodgingNorm(m.name); if (!key) continue;
+      personNights++;
+      if (!people.has(key)) people.set(key, { name: m.name, nights: new Set(),
+        notStayingNights: new Set(), userIds: new Set(), counts: new Map() });
+      const person = people.get(key);
+      person.nights.add(night.nightNo);
+      if (m.userId) person.userIds.add(m.userId);
+      person.counts.set(night.nightNo, (person.counts.get(night.nightNo) || 0) + 1);
+      if (/不住/.test(room.type)) { person.notStayingNights.add(night.nightNo);
+        if (!notStaying.includes(m.name)) notStaying.push(m.name); }
+      tonight.set(key, m.name);
+    }
+    perNight.push({ nightNo: night.nightNo, dateLabel: night.dateLabel, hotel: night.hotel,
+      people: tonight.size, notStaying, _keys: tonight });
+  }
+  const rosterKeys = (r) => [r.rosterName, r.lineName]
+    .map((n) => lodgingNorm(lodgingSplitName(n).name)).filter(Boolean);
+  const unmatched = []; const lodgingPeople = [];
+  for (const [key, person] of people) {
+    const rows = roster.filter((r) => rosterKeys(r).includes(key));
+    const boundUids = new Set(rows.filter((r) => r.bound).map((r) => r._uid));
+    const matched = person.userIds.size > 0 || boundUids.size === 1;
+    lodgingPeople.push({ name: person.name, nights: [...person.nights].sort((a, b) => a - b),
+      notStayingNights: [...person.notStayingNights].sort((a, b) => a - b), matched });
+    if (!matched) unmatched.push({ name: person.name,
+      nights: [...person.nights].sort((a, b) => a - b),
+      reason: boundUids.size > 1 ? "同稱呼對到多位已綁定者，待確認"
+        : rows.length ? `LINE 名單有但未綁定（${[...new Set(rows.map((r) => r.status))].join("/")}）`
+        : "LINE 名單無此稱呼" });
+  }
+  const seenExtra = new Set(); const extraLine = [];
+  for (const r of roster) {
+    if (rosterKeys(r).some((k) => people.has(k))) continue;
+    const label = r.rosterName || r.lineName; if (!label) continue;
+    const dedupe = `${lodgingNorm(label)}|${lodgingNorm(r.lineName)}|${r.status}`;
+    if (seenExtra.has(dedupe)) continue; seenExtra.add(dedupe);
+    extraLine.push({ rosterName: r.rosterName, lineName: r.lineName,
+      status: r.status, bound: r.bound });
+  }
+  const duplicates = [];
+  for (const person of people.values()) for (const [nightNo, count] of person.counts)
+    if (count > 1) duplicates.push({ name: person.name, nightNo, count });
+  return {
+    summary: { lodgingPeople: people.size, lodgingPersonNights: personNights,
+      lineRoster: roster.length, lineBound: roster.filter((r) => r.bound).length,
+      matchedPeople: lodgingPeople.filter((x) => x.matched).length,
+      unmatchedPeople: unmatched.length, extraLinePeople: extraLine.length },
+    unmatched, extraLine, duplicates, lodgingPeople,
+    lineRoster: roster.map(({ _uid, ...r }) => r),
+    perNight: perNight.map(({ _keys, ...n }) => ({ ...n,
+      absent: [...people.entries()].filter(([k]) => !_keys.has(k)).map(([, x]) => x.name) })),
+  };
+}
+async function lodgingReconcileFor(env, activityId, nights) {
+  return lodgingReconcile(nights || await lodgingData(env, activityId),
+    await lodgingLineRoster(env, activityId));
+}
 // 自己是誰：綁 LINE 名單 matched 的 roster/line 名稱優先，其次群組已見顯示名稱
 async function lodgingMyNames(env, activityId, userId) {
   const names = [];
@@ -7480,7 +7558,9 @@ export default {
           const membership = await activityMembership(env, id, user.userId);
           if (!membership.isMember) throw new ApiError(403, "此帳號沒有住宿名單匯入權限（需管理者或綁定群組成員）");
         }
-        if (method === "GET") return json({ activityId: id, nights: await lodgingData(env, id) });
+        if (method === "GET") { const nights = await lodgingData(env, id);
+          return json({ activityId: id, nights,
+            reconcile: await lodgingReconcileFor(env, id, nights) }); }
         // 接受 {nights:[...]} 或 AI 產的頂層陣列 [{night,date,hotel,rooms,not_staying}]
         const rawNights = Array.isArray(body) ? body
           : (body && Array.isArray(body.nights) ? body.nights : null);
@@ -7496,7 +7576,8 @@ export default {
             hotel: night.hotel || "", rooms };
         });
         const r = await lodgingReplace(env, id, nights);
-        return json({ ok: true, activityId: id, ...r });
+        return json({ ok: true, activityId: id, ...r,
+          reconcile: await lodgingReconcileFor(env, id) });
       }
 
       // 點歌補歌名/歌手：排隊清單裡補填、或從「大家常點」點曲號補填（songId=no:<曲號>），

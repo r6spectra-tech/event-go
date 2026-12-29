@@ -422,6 +422,7 @@ function bindCountHandlers(data) {
         rooms: n.rooms.map((r) => ({ type: r.type,
           members: r.members.map((m) => m.name + (m.note ? "（" + m.note + "）" : "")) })),
       })) }, null, 1);
+      lodgingCheckCache[activityId] = d; showLodgingCheck(activityId, d.reconcile);
       if (msg) msg.textContent = "已讀取 " + (d.nights || []).length + " 晚，可修改後再匯入。";
     } catch (e) { if (msg) msg.textContent = "❌ " + (e.message || e); }
   }));
@@ -440,9 +441,41 @@ function bindCountHandlers(data) {
       if (msg) msg.textContent = "✅ 匯入完成：" + d.nights + " 晚、" + d.members + " 人次"
         + (d.matched != null ? "，已配對 LINE 名單 " + d.matched + " 人次" : "")
         + (d.unmatched && d.unmatched.length ? "；未配對稱呼：" + d.unmatched.join("、") + "（綁 LINE 名單後會自動補配對）" : "")
+        + (d.reconcile && d.reconcile.summary
+          ? "；LINE 名單多出 " + d.reconcile.summary.extraLinePeople + " 人（見下方核對）" : "")
         + "。成員到官方帳號一對一打 /住宿 即可查。";
+      if (d.reconcile) { delete lodgingCheckCache[activityId]; showLodgingCheck(activityId, d.reconcile); }
     } catch (e) { if (msg) msg.textContent = "❌ " + (e.message || e); }
     finally { btn.disabled = false; btn.textContent = "🛏️ 匯入住宿名單（整批取代）"; }
+  }));
+  app.querySelectorAll("[data-lodging-check]").forEach((btn) => btn.addEventListener("click", async () => {
+    const activityId = btn.dataset.lodgingCheck;
+    const msg = document.getElementById("lodgingMsg-" + activityId);
+    if (msg) msg.textContent = "核對中…";
+    try {
+      const d = await cfApi("/api/activities/" + encodeURIComponent(activityId) + "/lodging", { auth: true });
+      lodgingCheckCache[activityId] = d; showLodgingCheck(activityId, d.reconcile);
+      const s = d.reconcile && d.reconcile.summary;
+      if (msg) msg.textContent = s ? "🔍 核對完成：住宿 " + s.lodgingPeople + " 人、未配對 "
+        + s.unmatchedPeople + " 人、LINE 名單多出 " + s.extraLinePeople + " 人。" : "核對完成。";
+    } catch (e) { if (msg) msg.textContent = "❌ " + (e.message || e); }
+  }));
+  app.querySelectorAll("[data-lodging-copy-check]").forEach((btn) => btn.addEventListener("click", async () => {
+    const activityId = btn.dataset.lodgingCopyCheck;
+    const msg = document.getElementById("lodgingMsg-" + activityId);
+    try {
+      let d = lodgingCheckCache[activityId];
+      if (!d || !d.reconcile) {
+        d = await cfApi("/api/activities/" + encodeURIComponent(activityId) + "/lodging", { auth: true });
+        lodgingCheckCache[activityId] = d; showLodgingCheck(activityId, d.reconcile);
+      }
+      const text = lodgingCheckCopyText(activityId, d);
+      try { await navigator.clipboard.writeText(text);
+        if (msg) msg.textContent = "✅ 核對 JSON+描述詞已複製，貼給 AI 即可比對。"; }
+      catch (e) { const ta = document.getElementById("lodgingImport-" + activityId);
+        if (ta) ta.value = text;
+        if (msg) msg.textContent = "複製失敗，核對 JSON+描述詞已放進下方欄位，請手動複製。"; }
+    } catch (e) { if (msg) msg.textContent = "❌ " + (e.message || e); }
   }));
   app.querySelectorAll("[data-override]").forEach((btn) => btn.addEventListener("click", async () => {
     const [activityId, override] = btn.dataset.override.split("|");
@@ -579,6 +612,43 @@ function normalizeLodgingJson(parsed) {
     return { dateLabel: n.dateLabel || n.date_label || n.date || "", hotel: n.hotel || "", rooms };
   }) };
 }
+/* 住宿與 LINE 名單核對（v229）：顯示未配對/多出/每晚缺席，
+   並可複製核對 JSON+描述詞給外部 AI 複核（疑似同一人不同稱呼）。 */
+const lodgingCheckCache = {};
+const LODGING_CHECK_PROMPT = "請比對以下住宿名單與 LINE 名單（綁 LINE 名單），用繁體中文條列，不要輸出完整名單：\n1) 住宿名單有、LINE 名單沒有或未綁定的人；\n2) LINE 名單有、住宿名單任一晚都沒有的人；\n3) 每晚缺席與標記不住的人，判斷是否合理（例如第一晚未到、最後一晚不住）；\n4) 疑似同一人但稱呼不同者（英文名/暱稱/空格/大小寫差異），列出對照建議與理由，不要自行改名；\n5) 同一人同晚重複出現。\nJSON 內 reconcile 是系統初步核對結果，請複核並指出不一致處。\n\nJSON：\n";
+function lodgingCheckHtml(rec) {
+  if (!rec || !rec.summary) return "";
+  const s = rec.summary;
+  const list = (items, fmt) => items && items.length
+    ? items.map(fmt).join("、") : "無";
+  const line = (label, body) => `<p style="margin:4px 0;"><strong>${label}</strong>${body}</p>`;
+  return `<div style="background:rgba(47,122,114,.07);border-radius:8px;padding:8px 10px;margin-top:8px;font-size:.86rem;line-height:1.6;">
+    ${line("🔍 核對：", `住宿 ${s.lodgingPeople} 人（${s.lodgingPersonNights} 人次）、LINE 名單 ${s.lineRoster} 人（已綁定 ${s.lineBound}）、已配對 ${s.matchedPeople} 人`)}
+    ${line("⚠️ 住宿未配對 " + s.unmatchedPeople + " 人：", escHtml(list(rec.unmatched,
+      (u) => `${u.name}（第${u.nights.join("/")}晚，${u.reason}）`)))}
+    ${line("➕ LINE 名單多出 " + s.extraLinePeople + " 人：", escHtml(list(rec.extraLine,
+      (u) => `${u.rosterName || u.lineName}${u.rosterName && u.lineName ? "／" + u.lineName : ""}（${u.bound ? "已綁定" : u.status}）`)))}
+    ${(rec.perNight || []).map((n) => line(`🌙 第${n.nightNo}晚 ${escHtml(n.dateLabel || "")} ${n.people} 人`,
+      `${n.notStaying && n.notStaying.length ? "，不住：" + escHtml(n.notStaying.join("、")) : ""}`
+      + `${n.absent && n.absent.length ? "，未列名單：" + escHtml(n.absent.join("、")) : ""}`)).join("")}
+    ${rec.duplicates && rec.duplicates.length
+      ? line("♻️ 同晚重複：", escHtml(list(rec.duplicates, (d) => `${d.name}（第${d.nightNo}晚 x${d.count}）`))) : ""}
+  </div>`;
+}
+function showLodgingCheck(activityId, rec) {
+  const box = document.getElementById("lodgingCheck-" + activityId);
+  if (box) box.innerHTML = lodgingCheckHtml(rec);
+}
+function lodgingCheckCopyText(activityId, d) {
+  const payload = { activityId,
+    lodging: { nights: (d.nights || []).map((n) => ({ nightNo: n.nightNo,
+      dateLabel: n.dateLabel, hotel: n.hotel,
+      rooms: (n.rooms || []).map((r) => ({ type: r.type,
+        members: (r.members || []).map((m) => m.name + (m.note ? "（" + m.note + "）" : "")) })) })) },
+    lineRoster: (d.reconcile && d.reconcile.lineRoster) || [],
+    reconcile: d.reconcile || null };
+  return LODGING_CHECK_PROMPT + JSON.stringify(payload, null, 1);
+}
 function lodgingActivityHtml(b) {
   const id = escHtml(b.activityId);
   return `<div>
@@ -586,12 +656,15 @@ function lodgingActivityHtml(b) {
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <button class="btn btn-ghost" data-lodging-prompt="${id}">📋 複製給 AI 的描述詞</button>
       <button class="btn btn-ghost" data-lodging-view="${id}">讀取目前名單</button>
+      <button class="btn btn-ghost" data-lodging-check="${id}">🔍 核對 LINE 名單</button>
+      <button class="btn btn-ghost" data-lodging-copy-check="${id}">📋 複製核對 JSON+描述詞</button>
     </div>
     <textarea id="lodgingImport-${id}" rows="6"
       placeholder='{"nights":[{"dateLabel":"12/30~31","hotel":"飯店名","rooms":[{"type":"雙人房","members":["姓名（備註）","姓名"]}]}]}'
       style="width:100%;box-sizing:border-box;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;margin-top:10px;font-family:monospace;font-size:12px;"></textarea>
     <button class="btn btn-primary" data-lodging-import="${id}" style="margin-top:6px;">🛏️ 匯入住宿名單（整批取代）</button>
     <p id="lodgingMsg-${id}" style="font-size:.88rem;margin:8px 0 0;line-height:1.7;"></p>
+    <div id="lodgingCheck-${id}"></div>
   </div>`;
 }
 function countSettingsHtml(g, schemaReady, bindHtmlStr) {

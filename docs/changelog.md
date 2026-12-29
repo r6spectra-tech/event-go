@@ -6,6 +6,8 @@
 
 ### Added
 
+- v229 住宿名單與 LINE 名單核對（Chuan 指示）：GET/POST /api/activities/:id/lodging 回 reconcile——住宿人數/人次、LINE 名單人數/已綁定、已配對、住宿未配對（附第幾晚與原因：LINE 名單無此稱呼／有但未綁定／同稱呼多人歧義）、LINE 名單多出（住宿任一晚都沒有，附稱呼/LINE 名/綁定狀態）、每晚人數/不住/未列名單、同晚重複；回傳不含 userId。群組記錄住宿匯入區加「🔍 核對 LINE 名單」顯示核對結果（讀取目前名單與匯入完成也會自動顯示，匯入訊息附多出人數），並加「📋 複製核對 JSON+描述詞」：複製描述詞＋{activityId,lodging nights,lineRoster,reconcile} JSON 給外部 AI 複核疑似同一人不同稱呼（複製失敗放進下方欄位手動複製）。
+
 - v228 住宿 Flex 卡底部加名單匯入時間（Chuan 指示：避免名單有更新但尚未匯入時，同行人誤認 Flex 已是最新）：每張每晚卡 footer 顯示「🕐 名單匯入時間：YYYY/MM/DD HH:mm（台北）」＋「若主辦有更新名單但尚未匯入，請以最新公告為準」，文字 fallback 同步附上。匯入時間取 activity_lodging_nights.created_at（整批匯入共用同一時間戳，舊資料取最晚一筆），無記錄顯示未記錄。
 
 - v227 住宿匯入接受頂層陣列（Chuan 回報陣列格式被擋「nights 需 1~14」）：後端 POST /api/activities/:id/lodging 同時接受 {nights:[...]} 與 AI 產的頂層陣列 [{night,date,hotel,rooms,not_staying}]，date 自動轉 dateLabel、not_staying 轉「不住」房組，不再只靠前端正規化（admin/lodging.html 直接貼陣列也可）。
