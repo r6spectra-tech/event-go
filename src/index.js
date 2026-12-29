@@ -2921,7 +2921,7 @@ const SUN_SPOTS = {
   "台中":["west","高美濕地經典日落"],
   "彰化":["west","王功漁港面西"],
   "雲林":["west","箔子寮/三條崙海邊面西"],
-  "嘉義":["west","布袋/東石漁港面西，鹽田夕照"],
+  "嘉義":["west","市區西邊無遮蔽高處/河堤看夕照（布袋鹽田車程較遠，住市區不建議趕）"],
   "台南":["west","安平/七股鹽山/漁光島面西"],
   "高雄":["west","西子灣/旗津面西"],
   "屏東":["west","大鵬灣/東港海邊面西"],
@@ -2941,11 +2941,6 @@ const SUN_SPOTS = {
 function sunSpotKind(place) {
   const hit = SUN_SPOTS[place];
   return hit ? { kind: hit[0], tip: hit[1] } : null;
-}
-function azZh(az) {
-  if (az == null || isNaN(az)) return "";
-  const dirs = ["正北","東北","東","東南","正南","西南","西","西北"];
-  return `${dirs[Math.round(((az % 360) + 360) % 360 / 45) % 8]}方（方位角約 ${az}°）`;
 }
 async function sunCloudAt(geo, date, hhmm) {
   if (!geo || !hhmm) return null;
@@ -2975,23 +2970,51 @@ async function sunCloudAt(geo, date, hhmm) {
       rain: pickedRain.length ? pickedRain[0] : null };
   } catch { return null; }
 }
+// 住宿名稱萃取：逐日文字優先，其次原文依序出現的住宿（第N晚對應第N間）
+function lodgingNames(act) {
+  const src = [s(act.original_text), s(act.itinerary), ...(dayRawTexts(act) || [])].join("\n");
+  const names = [];
+  const re = /([\u4e00-\u9fffA-Za-z0-9・·\-]{2,20}?(?:快捷酒店|酒店|飯店|民宿|旅館|渡假村|度假村|青年旅舍|背包客棧))/g;
+  let m;
+  while ((m = re.exec(src))) {
+    const name = m[1].replace(/^(入住|住宿|住|夜宿|晚餐後|後|到|抵達|前往)/, "");
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return names;
+}
+function lodgingNameForNight(act, nightIdx) {
+  const texts = dayRawTexts(act);
+  const dayText = s(texts[nightIdx]);
+  const m = dayText.match(/([\u4e00-\u9fffA-Za-z0-9・·\-]{2,20}?(?:快捷酒店|酒店|飯店|民宿|旅館|渡假村|度假村|青年旅舍|背包客棧))/);
+  if (m) return m[1].replace(/^(入住|住宿|住|夜宿|後|到|抵達|前往)/, "");
+  return lodgingNames(act)[nightIdx] || "";
+}
+function departurePlaceName(act) {
+  const text = s(dayRawTexts(act)[0]) + "\n" + s(act.original_text);
+  let best = "", bestPos = Infinity;
+  for (const pl of TW_PLACES) { const pos = text.indexOf(pl); if (pos >= 0 && pos < bestPos) { bestPos = pos; best = pl; } }
+  return best || s(act.area).replace(/[市縣]$/, "").trim();
+}
 async function activitySun(act) {
   const start = s(act.event_date).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return { error: "此活動尚未設定日期，無法查日出日落。" };
   const days = Math.min(10, Math.max(1, activityDayCount(act) || 1));
-  const texts = dayRawTexts(act);
   const rows = await Promise.all(Array.from({ length: days }, async (_, i) => {
     const date = new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10);
-    const place = dayPlaceName(act, i);
-    const geo = place ? await geocodePlace(place) : null;
-    const times = geo ? astroTimesForDay(date, geo.lat, geo.lon) : null;
-    // 當日行程提到的景點（依出現順序去重），供觀看地點建議
-    const text = s(texts[i]);
-    const spots = TW_PLACES.filter((pl) => text.includes(pl))
-      .sort((a, b) => text.indexOf(a) - text.indexOf(b));
-    const [riseCloud, setCloud] = times && geo ? await Promise.all([
-      sunCloudAt(geo, date, times.sunrise), sunCloudAt(geo, date, times.sunset)]) : [null, null];
-    return { date, place: place || s(act.area), times, spots, riseCloud, setCloud };
+    // 日出依前一晚住宿地（第一天出發日無前晚住宿，不列建議）；日落依當晚住宿/當日落腳
+    const risePlace = i === 0 ? departurePlaceName(act) : dayPlaceName(act, i - 1);
+    const riseLodging = i === 0 ? "" : lodgingNameForNight(act, i - 1);
+    const setPlace = dayPlaceName(act, i);
+    const setLodging = i < days - 1 ? lodgingNameForNight(act, i) : "";
+    const [riseGeo, setGeo] = await Promise.all([
+      risePlace ? geocodePlace(risePlace) : null, setPlace ? geocodePlace(setPlace) : null]);
+    const riseTimes = riseGeo ? astroTimesForDay(date, riseGeo.lat, riseGeo.lon) : null;
+    const setTimes = setGeo ? astroTimesForDay(date, setGeo.lat, setGeo.lon) : null;
+    const [riseCloud, setCloud] = await Promise.all([
+      riseTimes && riseGeo ? sunCloudAt(riseGeo, date, riseTimes.sunrise) : null,
+      setTimes && setGeo ? sunCloudAt(setGeo, date, setTimes.sunset) : null]);
+    return { date, place: setPlace, risePlace, riseLodging, riseTimes, riseCloud,
+      setPlace, setLodging, setTimes, setCloud };
   }));
   return { rows };
 }
@@ -3004,7 +3027,7 @@ function sunFingerprint(act) {
     s(act.itinerary), s(act.original_text)].join("\n");
   let h = 5381;
   for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
-  return "sun1:" + h.toString(36) + ":" + raw.length;
+  return "sun2:" + h.toString(36) + ":" + raw.length;
 }
 async function sunCacheGet(env, act, cmd) {
   const key = sunFingerprint(act);
@@ -3029,30 +3052,33 @@ function sunBestSections(result, kind) {
   const want = isRise ? "east" : "west";
   const rows = result.rows || [];
   const lines = [];
-  // 逐日：行程景點中面東/面西/高山者優先推薦
-  rows.forEach((r) => {
-    const cands = (r.spots || []).map((pl) => ({ pl, info: sunSpotKind(pl) }))
-      .filter((x) => x.info && (x.info.kind === want || x.info.kind === "both"));
+  rows.forEach((r, i) => {
+    const base = isRise ? r.risePlace : r.setPlace;
+    const lodging = isRise ? r.riseLodging : r.setLodging;
     const cloud = isRise ? r.riseCloud : r.setCloud;
     const cloudTxt = cloud ? `，該時段雲量約 ${cloud.cloud}%${cloud.rain != null ? `、降雨 ${cloud.rain}%` : ""}` : "";
-    if (cands.length) {
-      const best = cands[0];
-      lines.push(`${dateLabelZh(r.date)} ${r.place}：首選 ${best.pl}——${best.info.tip}${cloudTxt}。`);
-      if (cands.length > 1) lines.push(`　備選：${cands.slice(1).map((x) => x.pl).join("、")}。`);
+    if (isRise && i === 0) {
+      lines.push(`${dateLabelZh(r.date)} 出發日：前一晚未住宿於行程地點，不列日出建議。`);
+      return;
+    }
+    const stayTxt = lodging ? `住宿「${lodging}」附近` : `${base}住宿附近`;
+    const info = sunSpotKind(base);
+    if (info && (info.kind === want || info.kind === "both")) {
+      lines.push(`${dateLabelZh(r.date)} ${base}（${isRise ? "前晚住宿" : lodging ? "當晚住宿" : "當日落腳"}）：首選 ${stayTxt}——${info.tip}${cloudTxt}。`);
     } else {
-      lines.push(`${dateLabelZh(r.date)} ${r.place}：行程${isRise ? "面東" : "面西"}景點較少，建議找${isRise ? "東邊無遮蔽的高處/海邊" : "西邊無遮蔽的高處/海邊"}，或住宿點頂樓/陽台${cloudTxt}。`);
+      lines.push(`${dateLabelZh(r.date)} ${base}（${isRise ? "前晚住宿" : lodging ? "當晚住宿" : "當日落腳"}）：建議${stayTxt}找${isRise ? "東邊" : "西邊"}無遮蔽的高處/海邊/河堤，或住宿頂樓/陽台，步行或短程可達${cloudTxt}。`);
     }
   });
-  // 全程最佳一天：雲量最低（有預報才比）
-  const scored = rows.map((r) => ({ r, cloud: isRise ? r.riseCloud : r.setCloud }))
-    .filter((x) => x.cloud);
+  const scored = rows.map((r, i) => ({ r, i, cloud: isRise ? r.riseCloud : r.setCloud }))
+    .filter((x) => x.cloud && !(isRise && x.i === 0));
   let bestLine;
   if (scored.length) {
     const best = scored.reduce((a, x) => x.cloud.cloud < a.cloud.cloud ? x : a, scored[0]);
-    const t = isRise ? best.r.times && best.r.times.sunrise : best.r.times && best.r.times.sunset;
-    bestLine = `全程最有機會：${dateLabelZh(best.r.date)} ${best.r.place} ${isRise ? "日出" : "日落"} ${t || "—"}，雲量約 ${best.cloud.cloud}%（全程最低）。`;
-  } else bestLine = "雲量預報未開放（出發前 15 天內再查），先依地點面東/面西挑日子。";
-  return [{ heading: isRise ? "🌅 最適合看日出的地點" : "🌇 最適合看日落的地點", lines },
+    const tm = isRise ? best.r.riseTimes : best.r.setTimes;
+    const base = isRise ? best.r.risePlace : best.r.setPlace;
+    bestLine = `全程最有機會：${dateLabelZh(best.r.date)} ${base}住宿附近 ${isRise ? "日出" : "日落"} ${(tm && (isRise ? tm.sunrise : tm.sunset)) || "—"}，雲量約 ${best.cloud.cloud}%（全程最低）。`;
+  } else bestLine = "雲量預報未開放（出發前 15 天內再查），先依住宿地點挑日子。";
+  return [{ heading: isRise ? "🌅 最適合看日出的地點（依前晚住宿）" : "🌇 最適合看日落的地點（依當晚住宿）", lines },
     { heading: "⭐ 全程最佳機會", lines: [bestLine] }];
 }
 function sunTipsSections(result, kind) {
@@ -3087,20 +3113,20 @@ function sunFlexCarousel(env, act, result, meta, kind) {
     { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
       { type: "text", text: (s(act.title) || act.id).slice(0, 60), weight: "bold", size: "md", wrap: true },
       ...(result.rows || []).map((r, i) => {
-        const tm = r.times || {};
+        const tm = (isRise ? r.riseTimes : r.setTimes) || {};
         const main = isRise ? tm.sunrise : tm.sunset;
-        const sub = isRise
-          ? `晨光 ${tm.dawn || "—"} 開始・日落 ${tm.sunset || "—"}`
-          : `日出 ${tm.sunrise || "—"}・暮光至 ${tm.dusk || "—"}`;
-        const az = isRise ? tm.sunriseAz : tm.sunsetAz;
+        const sub = isRise ? `晨光 ${tm.dawn || "—"} 開始` : `暮光至 ${tm.dusk || "—"}`;
+        const base = isRise ? r.risePlace : r.setPlace;
+        const lodging = isRise ? r.riseLodging : r.setLodging;
+        const baseLabel = isRise ? (i === 0 ? "出發地・不列建議" : "前晚住宿") : (lodging ? "當晚住宿" : "當日落腳");
         const cloud = isRise ? r.riseCloud : r.setCloud;
         return { type: "box", layout: "horizontal", backgroundColor: "#F6F1E7",
           cornerRadius: "12px", paddingAll: "12px", margin: "sm", contents: [
           { type: "box", layout: "vertical", flex: 5, contents: [
             { type: "text", text: dateLabelZh(r.date), weight: "bold", size: "md", wrap: true },
-            { type: "text", text: `${dayNames[i] || ""}・${r.place}`, size: "sm", color: "#64748B", wrap: true },
+            { type: "text", text: `${dayNames[i] || ""}・${base}（${baseLabel}）`, size: "sm", color: "#64748B", wrap: true },
+            ...(lodging ? [{ type: "text", text: lodging, size: "sm", color: "#64748B", wrap: true }] : []),
             { type: "text", text: sub, size: "sm", color: "#64748B", wrap: true },
-            ...(az != null ? [{ type: "text", text: `朝${azZh(az)}看`, size: "sm", color: "#64748B", wrap: true }] : []),
           ] },
           { type: "box", layout: "vertical", flex: 4, contents: [
             { type: "text", text: main || "—", weight: "bold", size: "xl",
@@ -3111,7 +3137,7 @@ function sunFlexCarousel(env, act, result, meta, kind) {
           ] },
         ] };
       }),
-      { type: "text", text: "逐日地點依行程落腳處估算；時間公式估算誤差約數分鐘。",
+      { type: "text", text: isRise ? "日出依前晚住宿地、第一天出發日不列建議；時間公式估算誤差約數分鐘。" : "日落依當晚住宿/落腳地；時間公式估算誤差約數分鐘。",
         size: "xs", color: "#94A3B8", margin: "md", wrap: true },
     ] },
   ] },
@@ -3124,7 +3150,7 @@ function sunFlexCarousel(env, act, result, meta, kind) {
   return { type: "carousel", contents: [
     bubble1,
     queryPageBubble(env, act, meta, { title: `${title} ${tripNumberLabel(act)} 觀看地點`, pageLabel: "2/3",
-      subtitle: "依行程景點面東/面西/高山＋雲量建議", sections: sunBestSections(result, kind) }),
+      subtitle: isRise ? "依前晚住宿附近可達地點＋雲量建議" : "依當晚住宿附近可達地點＋雲量建議", sections: sunBestSections(result, kind) }),
     queryPageBubble(env, act, meta, { title: `${title} ${tripNumberLabel(act)} 提醒`, pageLabel: "3/3",
       subtitle: isRise ? "出門時間與拍攝提醒" : "黃金時刻與回程提醒", sections: sunTipsSections(result, kind) }),
   ] };
@@ -3132,10 +3158,11 @@ function sunFlexCarousel(env, act, result, meta, kind) {
 function sunText(act, result, kind) {
   const isRise = kind === "/日出";
   const head = `${isRise ? "🌅" : "🌇"} ${tripNumberLabel(act)} ${isRise ? "日出" : "日落"}｜${s(act.title) || act.id}\n` +
-    (result.rows || []).map((r) => {
-      const tm = r.times || {};
+    (result.rows || []).map((r, i) => {
+      const tm = (isRise ? r.riseTimes : r.setTimes) || {};
       const cloud = isRise ? r.riseCloud : r.setCloud;
-      return `${dateLabelZh(r.date)} ${r.place}：${isRise ? "日出" : "日落"} ${(isRise ? tm.sunrise : tm.sunset) || "—"}` +
+      const base = isRise ? r.risePlace : r.setPlace;
+      return `${dateLabelZh(r.date)} ${base}${isRise && i === 0 ? "（出發地，不列建議）" : ""}：${isRise ? "日出" : "日落"} ${(isRise ? tm.sunrise : tm.sunset) || "—"}` +
         `（${isRise ? `晨光 ${tm.dawn || "—"}` : `暮光至 ${tm.dusk || "—"}`}${cloud ? `、雲量約 ${cloud.cloud}%` : ""}）`;
     }).join("\n");
   const rest = [...sunBestSections(result, kind), ...sunTipsSections(result, kind)]
