@@ -2176,6 +2176,8 @@ async function lodgingReplace(env, activityId, nights) {
   }
   stmts.push(env.DB.prepare("DELETE FROM activity_lodging_nights WHERE activity_id=?").bind(activityId));
   if (stmts.length) await env.DB.batch(stmts);
+  // v228：整批匯入共用同一匯入時間，Flex 卡底部顯示，避免同行人誤認舊卡為最新名單
+  const importedAt = nowIso();
   let memberCount = 0;
   for (let i = 0; i < nights.length; i++) {
     const night = nights[i] || {};
@@ -2183,7 +2185,7 @@ async function lodgingReplace(env, activityId, nights) {
       `INSERT INTO activity_lodging_nights (activity_id,night_no,date_label,hotel,sort_order,created_at)
        VALUES (?,?,?,?,?,?)`).bind(activityId, i + 1,
       s(night.dateLabel || night.date_label).trim().slice(0, 40),
-      s(night.hotel).trim().slice(0, 80), i, nowIso()).run();
+      s(night.hotel).trim().slice(0, 80), i, importedAt).run();
     const nightId = ins.meta.last_row_id;
     const rooms = Array.isArray(night.rooms) ? night.rooms : [];
     for (let j = 0; j < rooms.length; j++) {
@@ -2237,7 +2239,7 @@ async function lodgingData(env, activityId) {
         members: (members || []).map((m) => ({ id: m.id, name: m.name, note: m.note, userId: s(m.user_id) })) });
     }
     out.push({ nightNo: Number(n.night_no), dateLabel: s(n.date_label),
-      hotel: s(n.hotel), rooms: roomOut });
+      hotel: s(n.hotel), importedAt: s(n.created_at), rooms: roomOut });
   }
   // 住宿先匯入、LINE 名單後綁定時補配對：user_id 空的成員以稱呼再對一次並寫回
   for (const night of out) for (const room of night.rooms) for (const m of room.members) {
@@ -2323,7 +2325,19 @@ async function lodgingEntryBubble(env, act) {
   }
   return bubble;
 }
+// v228：名單匯入時間（台北）顯示於每張住宿卡底部；主辦更新名單但尚未匯入時，
+// 同行人可由時間判斷這張卡是不是最新，不誤認舊名單為最新。
+function lodgingImportedLabel(found) {
+  const at = (found || []).map((f) => s(f.night && f.night.importedAt)).filter(Boolean).sort().pop() || "";
+  const t = Date.parse(at);
+  if (!Number.isFinite(t)) return "名單匯入時間：未記錄";
+  const parts = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei",
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })
+    .formatToParts(new Date(t)).reduce((o, x) => (o[x.type] = x.value, o), {});
+  return `名單匯入時間：${parts.year}/${parts.month}/${parts.day} ${parts.hour}:${parts.minute}（台北）`;
+}
 function lodgingMyCarousel(act, found, total) {
+  const importedLabel = lodgingImportedLabel(found);
   const nightLabel = ["第一晚","第二晚","第三晚","第四晚","第五晚","第六晚","第七晚"];
   const bubbles = found.map(({ night, room, me }, i) => {
     const head = `${nightLabel[night.nightNo - 1] || `第${night.nightNo}晚`}｜${night.dateLabel}`;
@@ -2357,7 +2371,14 @@ function lodgingMyCarousel(act, found, total) {
         { type: "text", text: `${tripNumberLabel(act)}｜${s(act.title) || act.id}`,
           size: "xs", color: "#C9D2E0", wrap: true },
       ] },
-      body: { type: "box", layout: "vertical", spacing: "sm", contents: lines } };
+      body: { type: "box", layout: "vertical", spacing: "sm", contents: lines },
+      footer: { type: "box", layout: "vertical", spacing: "xs", contents: [
+        { type: "separator" },
+        { type: "text", text: `🕐 ${importedLabel}`, size: "xs", color: "#94A3B8",
+          align: "center", wrap: true },
+        { type: "text", text: "若主辦有更新名單但尚未匯入，請以最新公告為準",
+          size: "xxs", color: "#94A3B8", align: "center", wrap: true },
+      ] } };
   });
   return bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles.slice(0, 10) };
 }
@@ -2365,7 +2386,8 @@ function lodgingMyText(act, found) {
   return `🛏️ ${tripNumberLabel(act)} 住宿分房\n` + found.map(({ night, room }) =>
     `第${night.nightNo}晚 ${night.dateLabel} ${night.hotel}：` +
     (!room ? "查不到你" : /不住/.test(room.type) ? "不住"
-      : `${room.type} ${room.members.map((m) => m.name).join("、")}`)).join("\n");
+      : `${room.type} ${room.members.map((m) => m.name).join("、")}`)).join("\n") +
+    `\n🕐 ${lodgingImportedLabel(found)}（若主辦有更新名單但尚未匯入，請以最新公告為準）`;
 }
 // 回 {ok} 或 {error}；只在一對一用 replyToken 回（免費），群組不顯示、不推播
 async function sendMyLodging(env, act, userId, opts) {

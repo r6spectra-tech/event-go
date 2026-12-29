@@ -6,6 +6,8 @@
 
 ### Added
 
+- v228 住宿 Flex 卡底部加名單匯入時間（Chuan 指示：避免名單有更新但尚未匯入時，同行人誤認 Flex 已是最新）：每張每晚卡 footer 顯示「🕐 名單匯入時間：YYYY/MM/DD HH:mm（台北）」＋「若主辦有更新名單但尚未匯入，請以最新公告為準」，文字 fallback 同步附上。匯入時間取 activity_lodging_nights.created_at（整批匯入共用同一時間戳，舊資料取最晚一筆），無記錄顯示未記錄。
+
 - v227 住宿匯入接受頂層陣列（Chuan 回報陣列格式被擋「nights 需 1~14」）：後端 POST /api/activities/:id/lodging 同時接受 {nights:[...]} 與 AI 產的頂層陣列 [{night,date,hotel,rooms,not_staying}]，date 自動轉 dateLabel、not_staying 轉「不住」房組，不再只靠前端正規化（admin/lodging.html 直接貼陣列也可）。
 
 - v226 住宿名單匯入入口做在群組記錄內（Chuan 指示）：群組記錄頁綁定活動卡片新增「🛏️ 住宿名單匯入」收合區（在綁 LINE 名單之後），複製給 AI 的描述詞、讀取目前名單、貼 JSON 整批取代匯入，顯示已配對 LINE 名單人次與未配對稱呼；與 detail 群組區同一 API。
