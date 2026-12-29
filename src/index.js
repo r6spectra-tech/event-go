@@ -403,7 +403,7 @@ async function logVisit(env, { activityId, userId, displayName, action, refUserI
 // ---------- LINE 推播（pushFlex 移植） ----------
 async function pushFlex(env, userId, bubble, altText) {
   if (!lineAccessToken(env)) return { ok: false, skipped: true, error: "尚未設定 LINE_CHANNEL_ACCESS_TOKEN" };
-  const resp = await fetch("https://api.line.me/v2/bot/message/push", {
+  const resp = await fetch(`${env.LINE_API_BASE_URL || "https://api.line.me"}/v2/bot/message/push`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${lineAccessToken(env)}` },
     body: JSON.stringify({ to: userId, messages: [{ type: "flex", altText, contents: sanitizeFlex(bubble) }] }),
@@ -2072,6 +2072,250 @@ function backupFlexCarousel(env, act) {
     ], [viewBtn]),
   ] };
 }
+// ---------- /住宿（v222）：逐晚房間名單，群組入口卡 postback → 一對一推播自己每晚卡 ----------
+// 資料：activity_lodging_nights/rooms/members（自動建表免 SQL）。
+// 匯入：管理者 POST /api/activities/:id/lodging/import（整批取代）或 admin/lodging.html 貼 JSON。
+// 行程11 三晚名單種子（Chuan 2026-12-29 截圖逐房轉錄）：無資料時自動寫入，之後匯入可覆蓋。
+const LODGING_SEED_TRIP011 = [
+  { dateLabel: "12/30~31", hotel: "嘉義德爾芙快捷", rooms: [
+    ["雙人房", ["克拉克（寵物房）","克拉克B（寵物房）"]],
+    ["雙人房", ["KE KE","STEVE"]],
+    ["雙床房", ["柯柯","HUNTER 賢"]],
+    ["雙床房", ["林企鵝","HSIN"]],
+    ["雙人房", ["熊爪（台中）"]],
+    ["三床房", ["儒（台中）","艾（台中）","肯特（素食）（台中）"]],
+    ["三床房", ["LAI 賴","台中查理（台中）","DANIELYANG（台中）"]],
+    ["4人房", ["KENJI","小夏","阿清","江將"]],
+    ["三床房", ["KAI","狼犬（台中）","WADE"]],
+    ["4人房", ["竹本","FRANK HUANG（台中）","WEI 仔","JJ"]],
+    ["4人房", ["阿和","ANDY KU","大雄","LARRY 文"]],
+    ["4人房", ["萌多","大蔡","好帥","賢賢"]],
+    ["4人房", ["照騙文","凱","JAFF","陳豪"]],
+  ] },
+  { dateLabel: "12/31~01/01", hotel: "台東千富大飯店", rooms: [
+    ["4人房", ["KENJI","小夏","SHAWN（高雄）","BRIAB 明偉（高雄）"]],
+    ["4人房", ["KE KE","STEVE","竹本","FRANK HUANG"]],
+    ["4人房", ["江將","LAI 賴","台中查理","WADE"]],
+    ["4人房", ["WEI 仔","JJ","JAFF","陳豪"]],
+    ["4人房", ["KAI","狼犬","小兵","鴻星"]],
+    ["4人房", ["柯柯","HUNTER 賢","林企鵝","HSIN"]],
+    ["4人房", ["DANIELYANG","艾","肯特（素食）","儒"]],
+    ["4人房", ["LARRY 文","阿和","ANDY KU","大雄"]],
+    ["4人房", ["萌多","大蔡","好帥","賢賢"]],
+    ["4人房", ["熊爪"]],
+    ["4人房", ["照騙文","凱","阿清","高雄志誠（高雄）"]],
+    ["不住", ["克拉克（不住）","克拉克B（不住）"]],
+  ] },
+  { dateLabel: "01/01~01/02", hotel: "花蓮 TC慢旅", rooms: [
+    ["雙人房", ["KE KE","STEVE"]],
+    ["雙人房", ["熊爪"]],
+    ["4人房（1大2小）", ["柯柯","HUNTER 賢","林企鵝","HSIN"]],
+    ["4人房（1大2小）", ["KAI","狼犬","小兵","鴻星"]],
+    ["4人房（1大2小）", ["台中查理","LAI 賴","萌多","大蔡"]],
+    ["4人房（2大）", ["DANIELYANG","艾","肯特（素食）","儒"]],
+    ["4人房（2大）", ["阿和","LARRY 文","ANDY KU","大雄"]],
+    ["4人房（2大）", ["江將","WADE","JAFF","陳豪"]],
+    ["4人房（2大）", ["KENJI","小夏","SHAWN","BRIAB 明偉"]],
+    ["4人房（2大）", ["WEI 仔","JJ","賢賢","好帥"]],
+    ["雙人房", ["竹本","FRANK HUANG"]],
+    ["4人房（2大）", ["阿清","照騙文","凱","高雄志誠"]],
+    ["不住", ["克拉克（不住）","克拉克B（不住）"]],
+  ] },
+];
+async function ensureLodgingTables(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS activity_lodging_nights (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, activity_id TEXT NOT NULL,
+    night_no INTEGER NOT NULL, date_label TEXT DEFAULT '', hotel TEXT DEFAULT '',
+    sort_order INTEGER DEFAULT 0, created_at TEXT DEFAULT '')`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS activity_lodging_rooms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, night_id INTEGER NOT NULL,
+    room_type TEXT DEFAULT '', sort_order INTEGER DEFAULT 0)`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS activity_lodging_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER NOT NULL,
+    name TEXT NOT NULL, note TEXT DEFAULT '', sort_order INTEGER DEFAULT 0)`).run();
+}
+function lodgingSplitName(raw) {
+  const text = s(raw).trim();
+  const notes = [...text.matchAll(/[（(]([^）)]+)[）)]/g)].map((m) => m[1].trim()).filter(Boolean);
+  const name = text.replace(/[（(][^）)]*[）)]/g, "").trim() || text;
+  return { name, note: notes.join("・") };
+}
+async function lodgingReplace(env, activityId, nights) {
+  await ensureLodgingTables(env);
+  const old = await env.DB.prepare(
+    "SELECT id FROM activity_lodging_nights WHERE activity_id=?").bind(activityId).all();
+  const stmts = [];
+  for (const n of old.results || []) {
+    stmts.push(env.DB.prepare(
+      "DELETE FROM activity_lodging_members WHERE room_id IN (SELECT id FROM activity_lodging_rooms WHERE night_id=?)").bind(n.id));
+    stmts.push(env.DB.prepare("DELETE FROM activity_lodging_rooms WHERE night_id=?").bind(n.id));
+  }
+  stmts.push(env.DB.prepare("DELETE FROM activity_lodging_nights WHERE activity_id=?").bind(activityId));
+  if (stmts.length) await env.DB.batch(stmts);
+  let memberCount = 0;
+  for (let i = 0; i < nights.length; i++) {
+    const night = nights[i] || {};
+    const ins = await env.DB.prepare(
+      `INSERT INTO activity_lodging_nights (activity_id,night_no,date_label,hotel,sort_order,created_at)
+       VALUES (?,?,?,?,?,?)`).bind(activityId, i + 1,
+      s(night.dateLabel || night.date_label).trim().slice(0, 40),
+      s(night.hotel).trim().slice(0, 80), i, nowIso()).run();
+    const nightId = ins.meta.last_row_id;
+    const rooms = Array.isArray(night.rooms) ? night.rooms : [];
+    for (let j = 0; j < rooms.length; j++) {
+      const room = Array.isArray(rooms[j])
+        ? { type: rooms[j][0], members: rooms[j][1] } : (rooms[j] || {});
+      const rIns = await env.DB.prepare(
+        "INSERT INTO activity_lodging_rooms (night_id,room_type,sort_order) VALUES (?,?,?)")
+        .bind(nightId, s(room.type || room.roomType || room.room_type).trim().slice(0, 40), j).run();
+      const roomId = rIns.meta.last_row_id;
+      const members = Array.isArray(room.members) ? room.members : [];
+      const mStmts = [];
+      members.forEach((m, k) => {
+        const parsed = typeof m === "string" ? lodgingSplitName(m)
+          : { name: s(m && m.name).trim(), note: s(m && m.note).trim() };
+        if (!parsed.name) return;
+        memberCount++;
+        mStmts.push(env.DB.prepare(
+          "INSERT INTO activity_lodging_members (room_id,name,note,sort_order) VALUES (?,?,?,?)")
+          .bind(roomId, parsed.name.slice(0, 60), parsed.note.slice(0, 60), k));
+      });
+      if (mStmts.length) await env.DB.batch(mStmts);
+    }
+  }
+  return { nights: nights.length, members: memberCount };
+}
+async function lodgingData(env, activityId) {
+  await ensureLodgingTables(env);
+  let { results: nights } = await env.DB.prepare(
+    "SELECT * FROM activity_lodging_nights WHERE activity_id=? ORDER BY sort_order,id")
+    .bind(activityId).all();
+  if (!(nights || []).length && activityId === "trip011") {
+    await lodgingReplace(env, activityId, LODGING_SEED_TRIP011);
+    ({ results: nights } = await env.DB.prepare(
+      "SELECT * FROM activity_lodging_nights WHERE activity_id=? ORDER BY sort_order,id")
+      .bind(activityId).all());
+  }
+  const out = [];
+  for (const n of nights || []) {
+    const { results: rooms } = await env.DB.prepare(
+      "SELECT * FROM activity_lodging_rooms WHERE night_id=? ORDER BY sort_order,id").bind(n.id).all();
+    const roomOut = [];
+    for (const r of rooms || []) {
+      const { results: members } = await env.DB.prepare(
+        "SELECT name,note FROM activity_lodging_members WHERE room_id=? ORDER BY sort_order,id")
+        .bind(r.id).all();
+      roomOut.push({ type: s(r.room_type), members: members || [] });
+    }
+    out.push({ nightNo: Number(n.night_no), dateLabel: s(n.date_label),
+      hotel: s(n.hotel), rooms: roomOut });
+  }
+  return out;
+}
+const lodgingNorm = (v) => s(v).toLowerCase().replace(/[\s　·・.\-_*~～]/g, "");
+// 自己是誰：綁 LINE 名單 matched 的 roster/line 名稱優先，其次群組已見顯示名稱
+async function lodgingMyNames(env, activityId, userId) {
+  const names = [];
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT roster_name,line_name FROM activity_bus_members WHERE activity_id=? AND user_id=? AND status='matched'")
+      .bind(activityId, userId).all();
+    for (const r of results || []) names.push(s(r.roster_name), s(r.line_name));
+  } catch {}
+  try {
+    const known = await knownDisplayNames(env, [userId]);
+    if (known[userId]) names.push(known[userId]);
+  } catch {}
+  return [...new Set(names.map((n) => lodgingSplitName(n).name).filter(Boolean))];
+}
+function lodgingFindMine(nights, myNames) {
+  const wanted = new Set(myNames.map(lodgingNorm).filter(Boolean));
+  return nights.map((night) => {
+    for (const room of night.rooms) {
+      const me = room.members.find((m) => wanted.has(lodgingNorm(m.name)));
+      if (me) return { night, room, me };
+    }
+    return { night, room: null, me: null };
+  });
+}
+function lodgingEntryBubble(env, act) {
+  return { type: "bubble",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "text", text: "🛏️ 住宿分房", weight: "bold", size: "lg", wrap: true },
+      { type: "text", text: `${tripNumberLabel(act)}｜${s(act.title) || act.id}`,
+        size: "sm", color: "#555555", wrap: true },
+      { type: "text", text: "點下方按鈕，你每晚跟誰睡的卡片會傳到你跟官方帳號的一對一聊天室，不會貼在群組。",
+        size: "sm", wrap: true },
+    ] },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "button", style: "primary", color: "#17233D", height: "sm",
+        action: { type: "postback", label: "查看我跟誰睡",
+          data: `lodging:${act.id}` } },
+    ] } };
+}
+function lodgingMyCarousel(act, found, total) {
+  const nightLabel = ["第一晚","第二晚","第三晚","第四晚","第五晚","第六晚","第七晚"];
+  const bubbles = found.map(({ night, room, me }, i) => {
+    const head = `${nightLabel[night.nightNo - 1] || `第${night.nightNo}晚`}｜${night.dateLabel}`;
+    const lines = [
+      { type: "text", text: `🏨 ${night.hotel || "住宿"}`, size: "sm", color: "#555555", wrap: true },
+    ];
+    if (!room) {
+      lines.push({ type: "text", text: "這晚名單上查不到你，請洽管理者確認。",
+        size: "sm", color: "#D8572A", wrap: true });
+    } else if (/不住/.test(room.type)) {
+      lines.push({ type: "text", text: "🚫 這晚不住（名單標記不住）",
+        size: "md", weight: "bold", wrap: true });
+    } else {
+      lines.push({ type: "text", text: `🛏️ ${room.type || "房間"}（${room.members.length} 人）`,
+        size: "md", weight: "bold", wrap: true });
+      for (const m of room.members) {
+        const isMe = lodgingNorm(m.name) === lodgingNorm(me.name);
+        lines.push({ type: "text", wrap: true, size: "md",
+          text: `${isMe ? "👉" : "・"} ${m.name}${m.note ? `（${m.note}）` : ""}${isMe ? "（你）" : ""}`,
+          ...(isMe ? { weight: "bold", color: "#2F7A72" } : {}) });
+      }
+    }
+    return { type: "bubble",
+      header: { type: "box", layout: "vertical", backgroundColor: "#17233D", contents: [
+        { type: "box", layout: "horizontal", contents: [
+          { type: "text", text: `🛏️ ${head}`, weight: "bold", size: "lg",
+            color: "#FFFFFF", wrap: true, flex: 1 },
+          { type: "text", text: `${i + 1}/${total}`, size: "sm",
+            color: "#E7C77A", align: "end", flex: 0 },
+        ] },
+        { type: "text", text: `${tripNumberLabel(act)}｜${s(act.title) || act.id}`,
+          size: "xs", color: "#C9D2E0", wrap: true },
+      ] },
+      body: { type: "box", layout: "vertical", spacing: "sm", contents: lines } };
+  });
+  return bubbles.length === 1 ? bubbles[0] : { type: "carousel", contents: bubbles.slice(0, 10) };
+}
+function lodgingMyText(act, found) {
+  return `🛏️ ${tripNumberLabel(act)} 住宿分房\n` + found.map(({ night, room }) =>
+    `第${night.nightNo}晚 ${night.dateLabel} ${night.hotel}：` +
+    (!room ? "查不到你" : /不住/.test(room.type) ? "不住"
+      : `${room.type} ${room.members.map((m) => m.name).join("、")}`)).join("\n");
+}
+// 回 {ok} 或 {error}；push=true 時推播到一對一（群組 postback），否則用 replyToken 回
+async function sendMyLodging(env, act, userId, opts) {
+  const nights = await lodgingData(env, act.id);
+  if (!nights.length) return { error: "此活動尚未匯入住宿名單，請管理者先匯入後再查。" };
+  const myNames = await lodgingMyNames(env, act.id, userId);
+  const found = lodgingFindMine(nights, myNames);
+  if (!found.some((f) => f.room)) {
+    return { error: "住宿名單上查不到你。可能是 LINE 名稱還沒跟乘車名單綁定，請洽管理者確認綁定後再查。" };
+  }
+  const alt = `${tripNumberLabel(act)} 住宿分房`.slice(0, 100);
+  const contents = lodgingMyCarousel(act, found, nights.length);
+  if (opts && opts.push) {
+    const sent = await pushFlex(env, userId, contents, alt);
+    if (!sent.ok) return { error: "push_failed", status: sent.status };
+    return { ok: true };
+  }
+  await replyFlexOrText(env, opts.replyToken, alt, contents, lodgingMyText(act, found));
+  return { ok: true };
+}
 const COMMAND_GENERAL = [
   ["阿清旅遊", "進行中活動；加編號看單一活動（阿清旅遊11）；加年月看該月活動（阿清旅遊 2026/2）"],
   ["/報到", "上車報到"],
@@ -2094,6 +2338,7 @@ const COMMAND_GROUP_ONLY = [
   ["/查星空", "取回 /拍星空 評估結果（處理中會提示稍後再查）"],
   ["/日出", "綁定活動逐日日出時間＋最適合觀看地點建議（/看日出 同義）"],
   ["/日落", "綁定活動逐日日落時間＋最適合觀看地點建議（/看夕陽 同義）"],
+  ["/住宿", "查看自己每晚跟誰睡（群組點按鈕傳到一對一；一對一直接顯示）"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -3951,6 +4196,25 @@ async function handleLineWebhook(request, env, ctx) {
         if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
         continue;
       }
+      // /住宿 群組入口卡 postback：把自己每晚卡片推播到一對一（不貼群組）；
+      // 推播失敗（未加官方帳號好友）才在群組提示改一對一打 /住宿。
+      if (ev.type === "postback" && s(ev.postback && ev.postback.data).startsWith("lodging:")) {
+        try {
+          const actId = s(ev.postback.data).slice("lodging:".length);
+          const act = await getActivityRow(env, actId).catch(() => null);
+          const uid = s(ev.source && ev.source.userId).trim();
+          if (act && uid) {
+            const r = await sendMyLodging(env, act, uid, { push: true });
+            if (r.error === "push_failed") {
+              await replyLine(env, ev.replyToken, [{ type: "text",
+                text: "🛏️ 傳不到你的一對一聊天室，請先加官方帳號好友，再到一對一輸入「/住宿」查看。" }]);
+            } else if (r.error) {
+              await replyLine(env, ev.replyToken, [{ type: "text", text: "🛏️ " + r.error }]);
+            }
+          }
+        } catch (e) { console.error("lodging postback failed", String(e && e.message || e)); }
+        continue;
+      }
       if (ev.type !== "message" || ev.message?.type !== "text") continue;
       // /活動相簿、/匿名照片（/匿名板同義）：綁定群組回該活動入口卡；
       // 一對一/未綁群組回進行中活動輪播（匿名只列已開啟的），點卡進對應頁。
@@ -4379,6 +4643,39 @@ async function handleLineWebhook(request, env, ctx) {
             text: (e instanceof ApiError ? "🌌 " + e.message
               : (cmd === "/潮汐" || cmd === "/海象") ? "🌊 潮汐查詢失敗，請稍後再輸入 /潮汐。"
               : "🌌 拍星空評估失敗，請稍後再輸入 /拍星空。") }]);
+        }
+        continue;
+      }
+      // /住宿（v222）：群組回入口卡（postback 按鈕，點了推播自己每晚卡到一對一）；
+      // 一對一直接回自己每晚卡（活動取測試模式，否則最近有住宿名單的進行中活動）。
+      const lodgingCmd = cmd.match(/^\/住宿\s*(\d{1,4})?$/);
+      if (lodgingCmd) {
+        try {
+          const uid = s(ev.source && ev.source.userId).trim();
+          const gid = ev.source && (ev.source.groupId || ev.source.roomId);
+          let act = null;
+          if (lodgingCmd[1]) act = await getActivityRow(env, "trip" + String(Number(lodgingCmd[1])).padStart(3, "0")).catch(() => null);
+          if (!act) act = await effectiveBoundActivity(env, ev);
+          if (!act && !gid) {
+            for (const a of await ongoingActivities(env, 10)) {
+              if ((await lodgingData(env, a.id)).length) { act = a; break; }
+            }
+          }
+          if (!act) {
+            if (gid) await replyUnboundGroup(env, ev.replyToken, "/住宿");
+            else await replyLine(env, ev.replyToken, [{ type: "text",
+              text: "🛏️ 目前沒有已匯入住宿名單的進行中活動。" }]);
+          } else if (gid && !lodgingCmd[1]) {
+            await replyFlexOrText(env, ev.replyToken, "住宿分房", lodgingEntryBubble(env, act),
+              "🛏️ 住宿分房：請到一對一聊天室輸入「/住宿」查看你每晚跟誰睡。");
+          } else {
+            const r = await sendMyLodging(env, act, uid, { replyToken: ev.replyToken });
+            if (r.error) await replyLine(env, ev.replyToken, [{ type: "text", text: "🛏️ " + r.error }]);
+          }
+        } catch (e) {
+          console.error("lodging command failed", String(e && e.message || e));
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: "🛏️ 住宿查詢失敗，請稍後再輸入 /住宿。" }]);
         }
         continue;
       }
@@ -7097,6 +7394,16 @@ export default {
       const seg = path.split("/").filter(Boolean); // ["api", ...]
       const id = seg[1] === "activities" && seg[2] ? decodeURIComponent(seg[2]) : null;
       if (id && seg[3] === "bbq-teams") return await handleBbq(request, env, id, seg, method, body);
+      // 住宿名單匯入/讀取（v222，管理者限定）：POST 整批取代
+      // body {nights:[{dateLabel,hotel,rooms:[{type,members:["姓名（備註）"]}]}]}
+      if (id && seg[3] === "lodging" && seg.length === 4 && (method === "GET" || method === "POST")) {
+        const user = await authenticate(request, env); await requireManager(env, user);
+        if (method === "GET") return json({ activityId: id, nights: await lodgingData(env, id) });
+        const nights = Array.isArray(body.nights) ? body.nights : null;
+        if (!nights || !nights.length || nights.length > 14) throw new ApiError(400, "nights 需為 1~14 晚陣列");
+        const r = await lodgingReplace(env, id, nights);
+        return json({ ok: true, activityId: id, ...r });
+      }
 
       // 點歌補歌名/歌手：排隊清單裡補填、或從「大家常點」點曲號補填（songId=no:<曲號>），
       // 歌名都有也能編輯改錯；同時存依曲號的全域資料，大家常點/我的歌單/各車清單都同步（表自動建立，免跑 SQL）
