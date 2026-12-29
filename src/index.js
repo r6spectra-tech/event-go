@@ -7406,10 +7406,14 @@ export default {
       const seg = path.split("/").filter(Boolean); // ["api", ...]
       const id = seg[1] === "activities" && seg[2] ? decodeURIComponent(seg[2]) : null;
       if (id && seg[3] === "bbq-teams") return await handleBbq(request, env, id, seg, method, body);
-      // 住宿名單匯入/讀取（v222，管理者限定）：POST 整批取代
+      // 住宿名單匯入/讀取（v222，v224 改管理者或綁定群組成員，同調查發起權限）：POST 整批取代
       // body {nights:[{dateLabel,hotel,rooms:[{type,members:["姓名（備註）"]}]}]}
       if (id && seg[3] === "lodging" && seg.length === 4 && (method === "GET" || method === "POST")) {
-        const user = await authenticate(request, env); await requireManager(env, user);
+        const user = await authenticate(request, env);
+        if (!await isManagerUser(env, user.userId).catch(() => false)) {
+          const membership = await activityMembership(env, id, user.userId);
+          if (!membership.isMember) throw new ApiError(403, "此帳號沒有住宿名單匯入權限（需管理者或綁定群組成員）");
+        }
         if (method === "GET") return json({ activityId: id, nights: await lodgingData(env, id) });
         const nights = Array.isArray(body.nights) ? body.nights : null;
         if (!nights || !nights.length || nights.length > 14) throw new ApiError(400, "nights 需為 1~14 晚陣列");

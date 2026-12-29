@@ -154,6 +154,8 @@ window.PAGES["detail"] = {
 
         <div id="pollSection"></div>
 
+        <div id="lodgingSection"></div>
+
         <div id="photoSection"></div>
         <div class="footer-card" style="margin-top:14px;">
           <strong>Discord 活動頻道</strong>
@@ -343,6 +345,17 @@ window.PAGES["detail"] = {
       });
       const createSectionBtn = document.getElementById("pollCreateSectionBtn");
       if(createSectionBtn) createSectionBtn.addEventListener("click", ()=> openPollCreate(a, currentProfile));
+      // 住宿名單匯入（v224）：放 detail 群組選單區（非管理者齒輪選單），
+      // 管理者或綁定群組成員（canCreate 同權限）可見可匯入，後端同查核。
+      const lodgingSection = document.getElementById("lodgingSection");
+      if(lodgingSection){
+        lodgingSection.innerHTML = canCreate
+          ? `<span class="section-label">住宿分房</span>
+             <button type="button" class="btn btn-teal btn-block" id="lodgingImportBtn" style="margin:4px 0 12px;">🛏️ 住宿名單匯入</button>`
+          : "";
+        const lodgingBtn = document.getElementById("lodgingImportBtn");
+        if(lodgingBtn) lodgingBtn.addEventListener("click", ()=> openLodgingImport(a));
+      }
     }
 
     // 齒輪選單「發起本活動的調查」表單（modal 首次開啟時才注入 DOM）
@@ -373,6 +386,87 @@ window.PAGES["detail"] = {
       document.getElementById("pollCreateClose").addEventListener("click", ()=>{ modal.style.display = "none"; });
       modal.addEventListener("click", (e)=>{ if(e.target === modal) modal.style.display = "none"; });
       return modal;
+    }
+
+    // 住宿名單匯入（v224，detail 群組選單區，管理者或綁定群組成員）：貼 JSON 整批取代本活動住宿名單，
+    // 可讀取目前名單修改再匯入；接受 {nights:[...]} 或 AI 產的陣列格式
+    // [{night,date,hotel,rooms:[{type,members}],not_staying:[...]}] 自動轉換。
+    function ensureLodgingImportModal(){
+      let modal = document.getElementById("lodgingImportModal");
+      if(modal) return modal;
+      modal = document.createElement("div");
+      modal.id = "lodgingImportModal";
+      modal.className = "modal-overlay";
+      modal.style.display = "none";
+      modal.innerHTML = `
+        <div class="modal-card modal-card-half">
+          <button type="button" class="modal-close" id="lodgingImportClose">✕</button>
+          <p class="big" style="text-align:left;">🛏️ 住宿名單匯入</p>
+          <div class="poll-form" style="text-align:left;">
+            <p class="join-note">貼上 JSON 整批取代本活動住宿名單（一晚一筆，成員查 /住宿 看自己每晚跟誰睡）。</p>
+            <button type="button" class="btn btn-ghost btn-block" id="lodgingPromptBtn">📋 複製給 AI 的描述詞（附住宿名單圖）</button>
+            <label for="lodgingJsonInput" style="margin-top:10px;">住宿名單 JSON</label>
+            <textarea id="lodgingJsonInput" rows="12" style="width:100%;box-sizing:border-box;font-family:monospace;font-size:12px;" placeholder='{"nights":[{"dateLabel":"12/30~31","hotel":"飯店名","rooms":[{"type":"雙人房","members":["姓名（備註）","姓名"]}]}]}'></textarea>
+            <button type="button" class="btn btn-ghost btn-block" id="lodgingViewBtn" style="margin-top:10px;">讀取目前名單</button>
+            <button type="button" class="btn btn-teal btn-block" id="lodgingImportSubmit" style="margin-top:10px;">匯入（整批取代）</button>
+            <p class="join-note" id="lodgingImportMsg"></p>
+          </div>
+        </div>`;
+      root.appendChild(modal);
+      document.getElementById("lodgingImportClose").addEventListener("click", ()=>{ modal.style.display = "none"; });
+      modal.addEventListener("click", (e)=>{ if(e.target === modal) modal.style.display = "none"; });
+      return modal;
+    }
+
+    function normalizeLodgingJson(parsed){
+      const nights = Array.isArray(parsed) ? parsed : parsed && parsed.nights;
+      if(!Array.isArray(nights) || !nights.length) throw new Error("JSON 需為 {nights:[...]} 或每晚一筆的陣列");
+      return { nights: nights.map((n)=>{
+        const rooms = (Array.isArray(n.rooms) ? n.rooms : []).map((r)=> Array.isArray(r)
+          ? { type: r[0], members: r[1] } : { type: r.type, members: r.members });
+        const notStaying = n.not_staying || n.notStaying;
+        if(Array.isArray(notStaying) && notStaying.length) rooms.push({ type: "不住", members: notStaying });
+        return { dateLabel: n.dateLabel || n.date_label || n.date || "", hotel: n.hotel || "", rooms };
+      }) };
+    }
+
+    function openLodgingImport(a){
+      const modal = ensureLodgingImportModal();
+      const input = document.getElementById("lodgingJsonInput");
+      const msgEl = document.getElementById("lodgingImportMsg");
+      const submitBtn = document.getElementById("lodgingImportSubmit");
+      msgEl.textContent = "";
+      modal.style.display = "flex";
+      document.getElementById("lodgingPromptBtn").onclick = async ()=>{
+        const prompt = "請辨識住宿名單圖片，輸出 JSON，不要說明文字。格式：{\"nights\":[{\"dateLabel\":\"12/30~31\",\"hotel\":\"飯店名\",\"rooms\":[{\"type\":\"雙人房\",\"members\":[\"姓名（備註）\",\"姓名\"]}]}]}。規則：依備註合併格分房，房型照原文（雙人房/雙床房/三床房/4人房/4人房（1大2小）等），姓名照原文含括號註記（素食/不住/台中/高雄/寵物房），不住者放該晚 rooms 最後一組 {\"type\":\"不住\",\"members\":[...]}，多晚依第一晚到最後一晚排序，辨識不清標 ? 不要猜。";
+        try{ await navigator.clipboard.writeText(prompt); msgEl.textContent = "✅ 描述詞已複製，貼給 AI 並附住宿名單圖。"; }
+        catch(e){ input.value = prompt; msgEl.textContent = "複製失敗，描述詞已放進下方欄位，請手動複製。"; }
+      };
+      document.getElementById("lodgingViewBtn").onclick = async ()=>{
+        msgEl.textContent = "讀取中…";
+        try{
+          const d = await cfApi("/api/activities/" + encodeURIComponent(a.id) + "/lodging", { auth: true });
+          input.value = JSON.stringify({ nights: (d.nights || []).map((n)=>({
+            dateLabel: n.dateLabel, hotel: n.hotel,
+            rooms: n.rooms.map((r)=>({ type: r.type,
+              members: r.members.map((m)=> m.name + (m.note ? "（" + m.note + "）" : "")) })),
+          })) }, null, 1);
+          msgEl.textContent = "已讀取 " + (d.nights || []).length + " 晚，可修改後再匯入。";
+        }catch(e){ msgEl.textContent = "❌ " + (e.message || e); }
+      };
+      submitBtn.onclick = async ()=>{
+        let body;
+        try{ body = normalizeLodgingJson(JSON.parse(input.value)); }
+        catch(e){ msgEl.textContent = "❌ JSON 格式錯誤：" + (e.message || e); return; }
+        if(!confirm("整批取代此活動住宿名單（" + body.nights.length + " 晚）？")) return;
+        submitBtn.disabled = true; submitBtn.textContent = "匯入中…";
+        try{
+          const d = await cfApi("/api/activities/" + encodeURIComponent(a.id) + "/lodging",
+            { method: "POST", auth: true, body });
+          msgEl.textContent = "✅ 匯入完成：" + d.nights + " 晚、" + d.members + " 人次。成員到官方帳號一對一打 /住宿 即可查。";
+        }catch(e){ msgEl.textContent = "❌ " + (e.message || e); }
+        finally{ submitBtn.disabled = false; submitBtn.textContent = "匯入（整批取代）"; }
+      };
     }
 
     function openPollCreate(a, profile){
