@@ -7459,8 +7459,20 @@ export default {
           if (!membership.isMember) throw new ApiError(403, "此帳號沒有住宿名單匯入權限（需管理者或綁定群組成員）");
         }
         if (method === "GET") return json({ activityId: id, nights: await lodgingData(env, id) });
-        const nights = Array.isArray(body.nights) ? body.nights : null;
-        if (!nights || !nights.length || nights.length > 14) throw new ApiError(400, "nights 需為 1~14 晚陣列");
+        // 接受 {nights:[...]} 或 AI 產的頂層陣列 [{night,date,hotel,rooms,not_staying}]
+        const rawNights = Array.isArray(body) ? body
+          : (body && Array.isArray(body.nights) ? body.nights : null);
+        if (!rawNights || !rawNights.length || rawNights.length > 14)
+          throw new ApiError(400, "nights 需為 1~14 晚陣列（可貼 {nights:[...]} 或每晚一筆的頂層陣列）");
+        const nights = rawNights.map((n) => {
+          const night = n || {};
+          const rooms = (Array.isArray(night.rooms) ? night.rooms : []).slice();
+          const notStaying = night.not_staying || night.notStaying;
+          if (Array.isArray(notStaying) && notStaying.length)
+            rooms.push({ type: "不住", members: notStaying });
+          return { dateLabel: night.dateLabel || night.date_label || night.date || "",
+            hotel: night.hotel || "", rooms };
+        });
         const r = await lodgingReplace(env, id, nights);
         return json({ ok: true, activityId: id, ...r });
       }

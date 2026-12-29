@@ -6,6 +6,8 @@
 
 ### Added
 
+- v227 住宿匯入接受頂層陣列（Chuan 回報陣列格式被擋「nights 需 1~14」）：後端 POST /api/activities/:id/lodging 同時接受 {nights:[...]} 與 AI 產的頂層陣列 [{night,date,hotel,rooms,not_staying}]，date 自動轉 dateLabel、not_staying 轉「不住」房組，不再只靠前端正規化（admin/lodging.html 直接貼陣列也可）。
+
 - v226 住宿名單匯入入口做在群組記錄內（Chuan 指示）：群組記錄頁綁定活動卡片新增「🛏️ 住宿名單匯入」收合區（在綁 LINE 名單之後），複製給 AI 的描述詞、讀取目前名單、貼 JSON 整批取代匯入，顯示已配對 LINE 名單人次與未配對稱呼；與 detail 群組區同一 API。
 
 - v225 住宿匯入與 LINE 名單配對（稱呼對 userId）：匯入時以稱呼對綁 LINE 名單 matched 的 roster_name/line_name，配到的 userId 存 activity_lodging_members.user_id（自動加欄免 SQL），同稱呼對到不同 userId 視為歧義不配；匯入回應與 detail 匯入彈窗顯示已配對人次與未配對稱呼清單。/住宿 查詢以 userId 優先（稱呼改名不受影響）、名稱比對 fallback；住宿先匯入、LINE 名單後綁定時，讀取住宿資料會自動補配對寫回。mock 驗證 roster/line 名稱配對、歧義不配全過。
