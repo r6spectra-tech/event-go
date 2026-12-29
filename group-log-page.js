@@ -652,19 +652,40 @@ function normalizeLodgingJson(parsed) {
    並可複製核對 JSON+描述詞給外部 AI 複核（疑似同一人不同稱呼）。 */
 const lodgingCheckCache = {};
 const LODGING_CHECK_PROMPT = "請比對以下住宿名單與 LINE 名單（綁 LINE 名單），只輸出 JSON、不要說明文字，格式：{\"analysis\":[\"條列結論\"],\"nights\":[原住宿名單每晚原樣保留],\"aliases\":[{\"lodgingName\":\"住宿稱呼\",\"rosterName\":\"LINE名單稱呼或LINE名\"}]}。analysis 條列：1) 住宿有、LINE 名單沒有或未綁定；2) LINE 名單有、住宿任一晚都沒有；3) 每晚缺席與不住是否合理；4) 同晚重複；5) 複核 reconcile 初步結果不一致處；6) obtainedUnmatched（已取得 ID 但未綁進 LINE 名單者）逐一判斷可能是住宿未配對的誰。aliases 只放你判斷為同一人但稱呼不同者（英文名/暱稱/空格/大小寫差異），不確定不要放、不要自行改住宿名單姓名；這份 JSON 可直接貼回住宿匯入，系統會依 aliases 套用配對。\n\nJSON：\n";
-function lodgingCheckHtml(rec) {
+function lodgingCheckHtml(rec, activityId) {
   if (!rec || !rec.summary) return "";
   const s = rec.summary;
   const ol = (items, fmt) => items && items.length
     ? `<ol style="margin:2px 0 8px;padding-left:1.6em;">${items.map((u) => `<li style="margin:2px 0;">${escHtml(fmt(u))}</li>`).join("")}</ol>`
     : `<p style="margin:2px 0 8px;">無</p>`;
   const head = (label) => `<p style="margin:8px 0 2px;"><strong>${label}</strong></p>`;
+  // v235 手動綁定下拉：住宿未配對稱呼＋LINE 名單未綁定稱呼（去重），
+  // 顯示名含稱呼者預選（如顏文字夾 Wade → WADE），管理者確認後按綁定。
+  const norm = (v) => String(v || "").toLowerCase().replace(/[\s　·・.\-_*~～]/g, "");
+  const bindNames = [];
+  for (const n of [...(rec.unmatched || []).map((u) => u.name),
+      ...(rec.lineRoster || []).filter((r) => !r.bound).map((r) => r.rosterName || r.lineName)])
+    if (n && !bindNames.some((x) => norm(x) === norm(n))) bindNames.push(n);
+  const obtainedOl = (items) => items && items.length
+    ? `<ol style="margin:2px 0 8px;padding-left:1.6em;">${items.map((u) => {
+        const dn = norm(u.displayName);
+        const suggest = bindNames.find((n) => dn && norm(n) && (dn.includes(norm(n)) || norm(n).includes(dn)));
+        return `<li style="margin:6px 0;">${escHtml(`${u.displayName}（${(u.sources || []).join("/") || "已取得"}，${u.userMasked}；${u.rosterHint}；${u.lodgingHint}）`)}
+          ${activityId && bindNames.length ? `<div style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap;">
+            <select data-manual-bind-name="${escHtml(u.userMasked)}" style="flex:1;min-width:140px;padding:6px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;">
+              <option value="">選稱呼手動綁定…</option>
+              ${bindNames.map((n) => `<option value="${escHtml(n)}"${n === suggest ? " selected" : ""}>${escHtml(n)}</option>`).join("")}
+            </select>
+            <button class="btn btn-primary" data-manual-bind="${escHtml(activityId)}|${escHtml(u.userMasked)}" style="padding:6px 14px;">綁定</button>
+          </div>` : ""}</li>`;
+      }).join("")}</ol>`
+    : `<p style="margin:2px 0 8px;">無</p>`;
   return `<div style="background:rgba(47,122,114,.07);border-radius:8px;padding:8px 10px;margin-top:8px;font-size:.86rem;line-height:1.6;">
     <p style="margin:4px 0;"><strong>🔍 核對：</strong>住宿 ${s.lodgingPeople} 人（${s.lodgingPersonNights} 人次）、LINE 名單 ${s.lineRoster} 人（已綁定 ${s.lineBound}）、已配對 ${s.matchedPeople} 人</p>
     ${head("⚠️ 住宿未配對 " + s.unmatchedPeople + " 人")}
     ${ol(rec.unmatched, (u) => `${u.name}（第${u.nights.join("/")}晚，${u.reason}）`)}
-    ${s.obtainedIds != null ? head("🆔 已取得 ID " + s.obtainedIds + " 人、未綁進 LINE 名單 " + (s.obtainedUnmatchedPeople || 0) + " 人")
-      + ol(rec.obtainedUnmatched, (u) => `${u.displayName}（${(u.sources || []).join("/") || "已取得"}，${u.userMasked}；${u.rosterHint}；${u.lodgingHint}）`) : ""}
+    ${s.obtainedIds != null ? head("🆔 已取得 ID " + s.obtainedIds + " 人、未綁進 LINE 名單 " + (s.obtainedUnmatchedPeople || 0) + " 人（可下拉選稱呼手動綁定）")
+      + obtainedOl(rec.obtainedUnmatched) : ""}
     ${head("➕ LINE 名單多出 " + s.extraLinePeople + " 人")}
     ${ol(rec.extraLine, (u) => `${u.rosterName || u.lineName}${u.rosterName && u.lineName ? "／" + u.lineName : ""}（${u.bound ? "已綁定" : u.status}）`)}
     ${(rec.perNight || []).map((n) => head(`🌙 第${n.nightNo}晚 ${escHtml(n.dateLabel || "")} ${n.people} 人`)
@@ -677,7 +698,27 @@ function lodgingCheckHtml(rec) {
 }
 function showLodgingCheck(activityId, rec) {
   const box = document.getElementById("lodgingCheck-" + activityId);
-  if (box) box.innerHTML = lodgingCheckHtml(rec);
+  if (!box) return;
+  box.innerHTML = lodgingCheckHtml(rec, activityId);
+  box.querySelectorAll("[data-manual-bind]").forEach((btn) => btn.addEventListener("click", async () => {
+    const [actId, userMasked] = btn.dataset.manualBind.split("|");
+    const sel = box.querySelector(`[data-manual-bind-name="${CSS.escape(userMasked)}"]`);
+    const name = sel && sel.value;
+    const msg = document.getElementById("lodgingMsg-" + actId);
+    if (!name) { if (msg) msg.textContent = "❌ 請先下拉選擇要綁定的稱呼。"; return; }
+    if (!confirm(`把這個已取得 ID（${userMasked}）手動綁定為「${name}」？\n住宿與 LINE 名單會一起綁定。`)) return;
+    btn.disabled = true; btn.textContent = "綁定中…";
+    try {
+      const d = await cfApi("/api/activities/" + encodeURIComponent(actId) + "/lodging/manual-bind",
+        { method: "POST", auth: true, body: { userMasked, name } });
+      if (msg) msg.textContent = `✅ 已手動綁定：${d.displayName || userMasked} →「${d.name}」，住宿與 LINE 名單已配對。`;
+      if (lodgingCheckCache[actId]) lodgingCheckCache[actId].reconcile = d.reconcile;
+      showLodgingCheck(actId, d.reconcile);
+    } catch (e) {
+      if (msg) msg.textContent = "❌ " + (e.message || e);
+      btn.disabled = false; btn.textContent = "綁定";
+    }
+  }));
 }
 function lodgingCheckCopyText(activityId, d) {
   const payload = { activityId,

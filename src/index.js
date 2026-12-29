@@ -2359,7 +2359,7 @@ async function lodgingObtainedIds(env, activityId) {
     if (source) e.sources.add(source);
   };
   const label = (src) => ({ token_click: "點卡", group: "群組查核", backup_card: "備份卡",
-    lodging_bind: "住宿自選綁定", message: "發言", join: "入群", check: "查核" }[src] || src || "");
+    lodging_bind: "住宿自選綁定", manual_bind: "管理者手動綁定", message: "發言", join: "入群", check: "查核" }[src] || src || "");
   try {
     let rows;
     try { rows = (await env.DB.prepare(
@@ -2696,6 +2696,83 @@ async function lodgingBindSelf(env, activityId, user, name) {
       .bind(activityId, user.userId, s(user.displayName).trim(), nowIso()).run();
   } catch {}
   return { ok: true, name: opt.name };
+}
+// v235 管理者手動綁定：已取得 ID（核對清單以遮罩尾碼指定，不露全 ID）
+// 綁到住宿/LINE 名單稱呼。顯示名對不上名單（如 Wade 夾在顏文字裡）自動配不到時，
+// 管理者下拉選稱呼即可綁，不必等本人發言/自選。已綁他人一律 409 擋下防認錯。
+async function lodgingManualBind(env, activityId, body) {
+  const masked = s(body && (body.userMasked || body.masked)).trim();
+  const name = lodgingSplitName(body && body.name).name;
+  const target = lodgingNorm(name);
+  if (!masked || !target) throw new ApiError(400, "請選擇要綁定的稱呼");
+  const obtained = await lodgingObtainedIds(env, activityId);
+  const hits = obtained.filter((e) => maskTailId(e._uid) === masked);
+  if (!hits.length) throw new ApiError(404, "找不到這個已取得 ID，請重新核對後再綁");
+  if (hits.length > 1) throw new ApiError(409, "遮罩尾碼對到多位，請洽系統確認後再綁");
+  const { _uid: userId, displayName } = hits[0];
+  const { options } = await lodgingBindOptions(env, activityId, userId);
+  const opt = options.find((o) => lodgingNorm(o.name) === target);
+  let rows = [];
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT id,roster_name,line_name,status,user_id FROM activity_bus_members WHERE activity_id=?")
+      .bind(activityId).all();
+    rows = results || [];
+  } catch {}
+  const nameRows = rows.filter((r) =>
+    lodgingNorm(r.roster_name) === target || lodgingNorm(r.line_name) === target);
+  if (!opt && !nameRows.length) throw new ApiError(404, "住宿與 LINE 名單上都沒有這個稱呼");
+  if (opt && opt.bound && !opt.mine)
+    throw new ApiError(409, `「${opt.name}」住宿已被綁定，如需更改請先確認不是認錯人`);
+  const other = nameRows.find((r) => r.status === "matched" && r.user_id && r.user_id !== userId);
+  if (other) throw new ApiError(409, `「${name}」在 LINE 名單已被綁定，請先確認不是認錯人`);
+  const mineOther = rows.find((r) => r.status === "matched" && r.user_id === userId
+    && lodgingNorm(r.roster_name) !== target && lodgingNorm(r.line_name) !== target);
+  if (mineOther) throw new ApiError(409,
+    `此 ID 已綁定為「${mineOther.roster_name || mineOther.line_name}」，如需改綁請先解除原綁定`);
+  const boundName = opt ? opt.name : name;
+  // 綁 LINE 名單：同稱呼列改 matched 並補實際顯示名；無列新增
+  try {
+    const row = nameRows.find((r) => r.user_id === userId) || nameRows[0];
+    if (row) {
+      await env.DB.prepare(
+        "UPDATE activity_bus_members SET user_id=?,status='matched',matched_at=?,line_name=? WHERE id=?")
+        .bind(userId, nowIso(), displayName || s(row.line_name) || boundName, row.id).run();
+    } else {
+      try {
+        await env.DB.prepare(
+          `INSERT INTO activity_bus_members
+             (activity_id,roster_name,line_name,status,user_id,matched_at,sort_order,created_at)
+           VALUES (?,?,?,'matched',?,?,9999,?)
+           ON CONFLICT(activity_id,roster_name,line_name) DO UPDATE SET
+             user_id=excluded.user_id,status='matched',matched_at=excluded.matched_at`)
+          .bind(activityId, boundName, displayName || boundName, userId, nowIso(), nowIso()).run();
+      } catch {
+        await env.DB.prepare(
+          `INSERT INTO activity_bus_members
+             (activity_id,roster_name,line_name,status,user_id,matched_at,sort_order,created_at)
+           VALUES (?,?,?,'matched',?,?,9999,?)`)
+          .bind(activityId, boundName, displayName || boundName, userId, nowIso(), nowIso()).run();
+      }
+    }
+  } catch (err) { if (err instanceof ApiError) throw err; }
+  // 住宿成員逐筆綁同名者（每晚）
+  const nights = await lodgingData(env, activityId);
+  const stmts = [];
+  for (const night of nights) for (const room of night.rooms) for (const m of room.members)
+    if (lodgingNorm(m.name) === target && m.userId !== userId)
+      stmts.push(env.DB.prepare(
+        "UPDATE activity_lodging_members SET user_id=? WHERE id=?").bind(userId, m.id));
+  if (stmts.length) await env.DB.batch(stmts);
+  try {
+    await env.DB.prepare(
+      `INSERT INTO activity_members (activity_id,user_id,display_name,source,share_token,bound_at)
+       VALUES (?,?,?,'manual_bind',NULL,?)
+       ON CONFLICT(activity_id,user_id) DO NOTHING`)
+      .bind(activityId, userId, displayName || "", nowIso()).run();
+  } catch {}
+  return { ok: true, name: boundName, displayName: displayName || "",
+    reconcile: await lodgingReconcileFor(env, activityId) };
 }
 // 回 {ok} 或 {error}；只在一對一用 replyToken 回（免費），群組不顯示、不推播
 async function sendMyLodging(env, act, userId, opts) {
@@ -7829,10 +7906,17 @@ export default {
       // v232 住宿自選綁定：查不到時 LIFF 頁選自己是名單上誰
       if (id && seg[3] === "lodging" && seg.length === 5
           && ((seg[4] === "bind-options" && method === "GET")
-            || (seg[4] === "bind-self" && method === "POST"))) {
+            || (seg[4] === "bind-self" && method === "POST")
+            || (seg[4] === "manual-bind" && method === "POST"))) {
         const user = await authenticate(request, env);
         const act = await getActivityRow(env, id);
         if (!act) throw new ApiError(404, "找不到這個活動");
+        // v235 管理者手動綁定已取得 ID 到稱呼（核對清單下拉），僅管理者
+        if (seg[4] === "manual-bind") {
+          if (!await isManagerUser(env, user.userId).catch(() => false))
+            throw new ApiError(403, "手動綁定僅管理者可用");
+          return json(await lodgingManualBind(env, id, body));
+        }
         if (seg[4] === "bind-options") {
           const check = await checkActivityGroupMembership(env, id, user.userId).catch(() => "unknown");
           if (check === "nonmember") throw new ApiError(403, "你不在此活動綁定群組內，請洽管理者");
