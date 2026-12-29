@@ -2290,15 +2290,16 @@ async function activityWeather(act, opts) {
   }
   return { rows, taipei };
 }
-function queryTimeTaipei(at, cached) {
+function queryTimeTaipei(at, cached, permanent) {
   const parts = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei",
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })
     .formatToParts(at ? new Date(at) : new Date()).reduce((o, x) => (o[x.type] = x.value, o), {});
-  const label = cached ? "上次查詢時間（4 小時內顯示留底結果）" : "查詢時間";
+  const label = permanent && cached ? "留底結果（日出日落不太會變，不重查）・查詢時間"
+    : cached ? "上次查詢時間（4 小時內顯示留底結果）" : "查詢時間";
   return `${label}：${parts.year}/${parts.month}/${parts.day} ${parts.hour}:${parts.minute}（台北）`;
 }
-function queryTimeFooterText(at, cached) {
-  return { type: "text", text: queryTimeTaipei(at, cached), size: "xs", color: "#94A3B8", align: "center", margin: "sm", wrap: true };
+function queryTimeFooterText(at, cached, permanent) {
+  return { type: "text", text: queryTimeTaipei(at, cached, permanent), size: "xs", color: "#94A3B8", align: "center", margin: "sm", wrap: true };
 }
 // /天氣 /潮汐 /拍星空：每活動每指令 4 小時冷卻，冷卻內回留底結果
 const QUERY_COOLDOWN_MS = 4 * 3600000;
@@ -2307,14 +2308,15 @@ const QUERY_QUICK_REPLY = { items: ["/天氣","/潮汐","/拍星空","/日出","
 // 拍星空處理中/結果卡 quick reply：/查星空 取回留底結果
 const GALAXY_QUICK_REPLY = { items: ["/查星空","/天氣","/潮汐","/拍星空","/日出","/日落"].map((c) => ({
   type: "action", action: { type: "message", label: c, text: c } })) };
-async function queryCacheGet(env, actId, cmd) {
+async function queryCacheGet(env, actId, cmd, opts) {
   try {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS query_result_cache
       (activity_id TEXT, cmd TEXT, result TEXT, created_at TEXT, PRIMARY KEY(activity_id,cmd))`).run();
     const hit = await env.DB.prepare("SELECT * FROM query_result_cache WHERE activity_id=? AND cmd=?")
       .bind(actId, cmd).first();
-    if (hit && hit.result && Date.now() - Date.parse(hit.created_at) < QUERY_COOLDOWN_MS)
-      return { data: JSON.parse(hit.result), at: hit.created_at, cached: true };
+    const permanent = !!(opts && opts.permanent);
+    if (hit && hit.result && (permanent || Date.now() - Date.parse(hit.created_at) < QUERY_COOLDOWN_MS))
+      return { data: JSON.parse(hit.result), at: hit.created_at, cached: true, permanent };
   } catch (e) { console.log("query cache read failed", String(e && e.message || e)); }
   return null;
 }
@@ -2345,7 +2347,7 @@ function queryPageBubble(env, act, meta, page) {
       ]) },
   ] },
   footer: { type: "box", layout: "vertical", contents: [
-    queryTimeFooterText(meta && meta.at, meta && meta.cached),
+    queryTimeFooterText(meta && meta.at, meta && meta.cached, meta && meta.permanent),
     { type: "button", style: "primary", color: "#17233D", height: "sm",
       action: { type: "uri", label: "查看活動",
         uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
@@ -2400,7 +2402,7 @@ function weatherFlexBubble(env, act, rows, meta, pageLabel) {
   ];
   return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents },
     footer: { type: "box", layout: "vertical", contents: [
-      queryTimeFooterText(meta && meta.at, meta && meta.cached),
+      queryTimeFooterText(meta && meta.at, meta && meta.cached, meta && meta.permanent),
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "查看活動",
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
@@ -2599,7 +2601,7 @@ function tideFlexBubble(env, act, rows, meta, pageLabel) {
   ];
   return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents },
     footer: { type: "box", layout: "vertical", contents: [
-      queryTimeFooterText(meta && meta.at, meta && meta.cached),
+      queryTimeFooterText(meta && meta.at, meta && meta.cached, meta && meta.permanent),
       { type: "button", style: "primary", color: "#17233D", height: "sm",
         action: { type: "uri", label: "查看活動",
           uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
@@ -2889,7 +2891,7 @@ async function geminiGalaxy(env, act, bypassCooldown) {
 
 // /日出 /日落（v217）：逐日地點日出日落（天文公式）＋該時段雲量（Open-Meteo
 // hourly cloud_cover，預報範圍內）＋依行程景點面東/面西/高山規則建議觀看地點。
-// 兩指令共用同一份計算，分別留底 query_result_cache（/日出、/日落 各 4 小時）。
+// 兩指令共用同一份計算，永久留底 query_result_cache（v218，不重算；行程變才重算）。
 const SUN_SPOTS = {
   // 面東（看日出）：東海岸/東北角
   "三仙台":["east","拱橋與礁岩剪影配太平洋日出，台灣經典日出點"],
@@ -2993,6 +2995,35 @@ async function activitySun(act) {
   }));
   return { rows };
 }
+// v218 日出/日落永久留底（Chuan：不太會變，查過就留存、下次不再重算/重問 AI）。
+// 依活動存 query_result_cache 且不設期限（/測試 模式也不重查）；只有行程指紋
+// （日期/地區/逐日行程/原文）變了才重算一次，避免行程改了還回舊建議。
+// /日出 與 /日落 共用同一份計算，任一有留底就複用、不重打雲量 API。
+function sunFingerprint(act) {
+  const raw = [s(act.event_date).slice(0, 10), s(act.area), s(act.itinerary_days),
+    s(act.itinerary), s(act.original_text)].join("\n");
+  let h = 5381;
+  for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
+  return "sun1:" + h.toString(36) + ":" + raw.length;
+}
+async function sunCacheGet(env, act, cmd) {
+  const key = sunFingerprint(act);
+  for (const c of [cmd, cmd === "/日出" ? "/日落" : "/日出"]) {
+    const hit = await queryCacheGet(env, act.id, c, { permanent: true });
+    if (hit && hit.data && hit.data._sunKey === key) {
+      if (c !== cmd) await queryCachePut(env, act.id, cmd, hit.data);
+      return hit;
+    }
+  }
+  return null;
+}
+async function sunCachePut(env, act, cmd, result) {
+  result._sunKey = sunFingerprint(act);
+  const at = await queryCachePut(env, act.id, cmd, result);
+  // 同一份計算同時留底另一指令，之後打哪個都直接回
+  await queryCachePut(env, act.id, cmd === "/日出" ? "/日落" : "/日出", result);
+  return at;
+}
 function sunBestSections(result, kind) {
   const isRise = kind === "/日出";
   const want = isRise ? "east" : "west";
@@ -3085,7 +3116,7 @@ function sunFlexCarousel(env, act, result, meta, kind) {
     ] },
   ] },
   footer: { type: "box", layout: "vertical", contents: [
-    queryTimeFooterText(meta && meta.at, meta && meta.cached),
+    queryTimeFooterText(meta && meta.at, meta && meta.cached, meta && meta.permanent),
     { type: "button", style: "primary", color: "#17233D", height: "sm",
       action: { type: "uri", label: "查看活動",
         uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
@@ -3201,14 +3232,12 @@ async function prefetchQueries(env, act, skip) {
     const r = await activityTide(act);
     if (r && !r.error && !Array.isArray(r)) await queryCachePut(env, act.id, "/潮汐", r);
   })().catch((e) => console.error("prefetch tide failed", String(e && e.message || e))));
-  for (const sunCmd of ["/日出", "/日落"]) {
-    if (skip === sunCmd) continue;
-    jobs.push((async () => {
-      if (await queryCacheGet(env, act.id, sunCmd)) return;
-      const r = await activitySun(act);
-      if (r && !r.error && !Array.isArray(r)) await queryCachePut(env, act.id, sunCmd, r);
-    })().catch((e) => console.error("prefetch sun failed", String(e && e.message || e))));
-  }
+  // 日出/日落永久留底：已有留底（指紋相符）不重算，算一次同時留底兩指令
+  if (skip !== "/日出" && skip !== "/日落") jobs.push((async () => {
+    if (await sunCacheGet(env, act, "/日出")) return;
+    const r = await activitySun(act);
+    if (r && !r.error && !Array.isArray(r)) await sunCachePut(env, act, "/日出", r);
+  })().catch((e) => console.error("prefetch sun failed", String(e && e.message || e))));
   if (skip !== "/拍星空") jobs.push((async () => {
     if (await galaxyCacheGet(env, act.id)) return;
     const { existing } = await galaxyJobStart(env, act.id);
@@ -4068,8 +4097,8 @@ async function handleLineWebhook(request, env, ctx) {
         continue;
       }
 
-      // /日出 /日落（v217）：綁定活動群組專用（/測試 模式一對一可用、免冷卻）；
-      // 逐日時間＋觀看地點建議多頁 Flex，4 小時冷卻留底，背景預查其餘四指令
+      // /日出 /日落（v217，v218 永久留底）：綁定活動群組專用（/測試 模式一對一可用）；
+      // 查過就留存不重算（/測試 也不重查），行程指紋變了才重算；背景預查其餘指令
       if (cmd === "/日出" || cmd === "/日落") {
         let boundAct = null;
         try {
@@ -4078,18 +4107,17 @@ async function handleLineWebhook(request, env, ctx) {
             await replyUnboundGroup(env, ev.replyToken, cmd);
           } else {
             const act = (await getActivityRow(env, boundAct.id).catch(() => null)) || boundAct;
-            const bypassCooldown = !(ev.source && (ev.source.groupId || ev.source.roomId));
-            let meta = bypassCooldown ? null : await queryCacheGet(env, act.id, cmd);
+            let meta = await sunCacheGet(env, act, cmd);
             let result = meta ? meta.data : await activitySun(act);
             if (result.error) {
               await replyLine(env, ev.replyToken, [{ type: "text",
                 text: (cmd === "/日出" ? "🌅 " : "🌇 ") + result.error, quickReply: QUERY_QUICK_REPLY }]);
             } else {
-              if (!meta) meta = { at: await queryCachePut(env, act.id, cmd, result), cached: false };
+              if (!meta) meta = { at: await sunCachePut(env, act, cmd, result), cached: false, permanent: true };
               await replyFlexOrText(env, ev.replyToken,
                 `${tripNumberLabel(act)} ${cmd.slice(1)}`.slice(0, 100),
                 sunFlexCarousel(env, act, result, meta, cmd),
-                sunText(act, result, cmd) + "\n" + queryTimeTaipei(meta.at, meta.cached),
+                sunText(act, result, cmd) + "\n" + queryTimeTaipei(meta.at, meta.cached, meta.permanent),
                 QUERY_QUICK_REPLY);
               backgroundPrefetch(ctx, env, act, cmd);
             }
