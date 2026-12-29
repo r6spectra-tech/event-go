@@ -2072,7 +2072,7 @@ function backupFlexCarousel(env, act) {
     ], [viewBtn]),
   ] };
 }
-// ---------- /住宿（v222）：逐晚房間名單，群組入口卡 postback → 一對一推播自己每晚卡 ----------
+// ---------- /住宿（v222，v223 改）：逐晚房間名單，群組只提示到官方帳號一對一打（不推播、不耗額度） ----------
 // 資料：activity_lodging_nights/rooms/members（自動建表免 SQL）。
 // 匯入：管理者 POST /api/activities/:id/lodging/import（整批取代）或 admin/lodging.html 貼 JSON。
 // 行程11 三晚名單種子（Chuan 2026-12-29 截圖逐房轉錄）：無資料時自動寫入，之後匯入可覆蓋。
@@ -2238,20 +2238,46 @@ function lodgingFindMine(nights, myNames) {
     return { night, room: null, me: null };
   });
 }
-function lodgingEntryBubble(env, act) {
-  return { type: "bubble",
-    body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+// 官方帳號 basic ID：env LINE_OA_BASIC_ID 優先，否則向 LINE bot info 查（快取於模組變數）
+let lodgingOaBasicIdCache = "";
+async function lodgingOaBasicId(env) {
+  if (s(env.LINE_OA_BASIC_ID).trim()) return s(env.LINE_OA_BASIC_ID).trim();
+  if (lodgingOaBasicIdCache) return lodgingOaBasicIdCache;
+  try {
+    const resp = await fetch(`${env.LINE_API_BASE_URL || "https://api.line.me"}/v2/bot/info`,
+      { headers: { Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` } });
+    if (resp.ok) {
+      const info = await resp.json().catch(() => ({}));
+      if (s(info.basicId).trim()) lodgingOaBasicIdCache = s(info.basicId).trim();
+    }
+  } catch {}
+  return lodgingOaBasicIdCache;
+}
+// 群組提示卡（v223）：此指令群組不可用，需到官方帳號一對一打 /住宿<編號>；
+// 按鈕開官方帳號一對一並預填指令（oaMessage），使用者送出即回自己每晚卡，全程 reply 免費、不推播。
+async function lodgingEntryBubble(env, act) {
+  const tripNo = Number(String(act.id).replace(/\D/g, "")) || "";
+  const cmdText = `/住宿${tripNo}`;
+  const basicId = await lodgingOaBasicId(env);
+  const oaUri = basicId
+    ? `https://line.me/R/oaMessage/${encodeURIComponent(basicId)}/?${encodeURIComponent(cmdText)}`
+    : "";
+  const contents = [
       { type: "text", text: "🛏️ 住宿分房", weight: "bold", size: "lg", wrap: true },
       { type: "text", text: `${tripNumberLabel(act)}｜${s(act.title) || act.id}`,
         size: "sm", color: "#555555", wrap: true },
-      { type: "text", text: "點下方按鈕，你每晚跟誰睡的卡片會傳到你跟官方帳號的一對一聊天室，不會貼在群組。",
+      { type: "text", text: `此指令群組不可用。請到 LINE 官方帳號「活動管理小幫手」一對一聊天室輸入「${cmdText}」，即可查看你每晚跟誰睡（只會顯示給你自己）。`,
         size: "sm", wrap: true },
-    ] },
-    footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
-      { type: "button", style: "primary", color: "#17233D", height: "sm",
-        action: { type: "postback", label: "查看我跟誰睡",
-          data: `lodging:${act.id}` } },
-    ] } };
+  ];
+  const bubble = { type: "bubble",
+    body: { type: "box", layout: "vertical", spacing: "sm", contents } };
+  if (oaUri) {
+    bubble.footer = { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "button", style: "primary", color: "#06C755", height: "sm",
+        action: { type: "uri", label: "開啟官方帳號", uri: oaUri } },
+    ] };
+  }
+  return bubble;
 }
 function lodgingMyCarousel(act, found, total) {
   const nightLabel = ["第一晚","第二晚","第三晚","第四晚","第五晚","第六晚","第七晚"];
@@ -2297,7 +2323,7 @@ function lodgingMyText(act, found) {
     (!room ? "查不到你" : /不住/.test(room.type) ? "不住"
       : `${room.type} ${room.members.map((m) => m.name).join("、")}`)).join("\n");
 }
-// 回 {ok} 或 {error}；push=true 時推播到一對一（群組 postback），否則用 replyToken 回
+// 回 {ok} 或 {error}；只在一對一用 replyToken 回（免費），群組不顯示、不推播
 async function sendMyLodging(env, act, userId, opts) {
   const nights = await lodgingData(env, act.id);
   if (!nights.length) return { error: "此活動尚未匯入住宿名單，請管理者先匯入後再查。" };
@@ -2308,11 +2334,6 @@ async function sendMyLodging(env, act, userId, opts) {
   }
   const alt = `${tripNumberLabel(act)} 住宿分房`.slice(0, 100);
   const contents = lodgingMyCarousel(act, found, nights.length);
-  if (opts && opts.push) {
-    const sent = await pushFlex(env, userId, contents, alt);
-    if (!sent.ok) return { error: "push_failed", status: sent.status };
-    return { ok: true };
-  }
   await replyFlexOrText(env, opts.replyToken, alt, contents, lodgingMyText(act, found));
   return { ok: true };
 }
@@ -2338,7 +2359,7 @@ const COMMAND_GROUP_ONLY = [
   ["/查星空", "取回 /拍星空 評估結果（處理中會提示稍後再查）"],
   ["/日出", "綁定活動逐日日出時間＋最適合觀看地點建議（/看日出 同義）"],
   ["/日落", "綁定活動逐日日落時間＋最適合觀看地點建議（/看夕陽 同義）"],
-  ["/住宿", "查看自己每晚跟誰睡（群組點按鈕傳到一對一；一對一直接顯示）"],
+  ["/住宿", "查看自己每晚跟誰睡（群組不可用，請到官方帳號一對一打 /住宿11，編號換活動）"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -4196,23 +4217,13 @@ async function handleLineWebhook(request, env, ctx) {
         if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
         continue;
       }
-      // /住宿 群組入口卡 postback：把自己每晚卡片推播到一對一（不貼群組）；
-      // 推播失敗（未加官方帳號好友）才在群組提示改一對一打 /住宿。
+      // /住宿 舊入口卡 postback（v223 前的卡）：只提示改到官方帳號一對一打，不推播。
       if (ev.type === "postback" && s(ev.postback && ev.postback.data).startsWith("lodging:")) {
-        try {
-          const actId = s(ev.postback.data).slice("lodging:".length);
-          const act = await getActivityRow(env, actId).catch(() => null);
-          const uid = s(ev.source && ev.source.userId).trim();
-          if (act && uid) {
-            const r = await sendMyLodging(env, act, uid, { push: true });
-            if (r.error === "push_failed") {
-              await replyLine(env, ev.replyToken, [{ type: "text",
-                text: "🛏️ 傳不到你的一對一聊天室，請先加官方帳號好友，再到一對一輸入「/住宿」查看。" }]);
-            } else if (r.error) {
-              await replyLine(env, ev.replyToken, [{ type: "text", text: "🛏️ " + r.error }]);
-            }
-          }
-        } catch (e) { console.error("lodging postback failed", String(e && e.message || e)); }
+        const actId = s(ev.postback.data).slice("lodging:".length);
+        const tripNo = Number(actId.replace(/\D/g, "")) || "";
+        await replyLine(env, ev.replyToken, [{ type: "text",
+          text: `🛏️ 此指令群組不可用。請到 LINE 官方帳號「活動管理小幫手」一對一聊天室輸入「/住宿${tripNo}」查看你每晚跟誰睡。` }])
+          .catch(() => {});
         continue;
       }
       if (ev.type !== "message" || ev.message?.type !== "text") continue;
@@ -4646,8 +4657,8 @@ async function handleLineWebhook(request, env, ctx) {
         }
         continue;
       }
-      // /住宿（v222）：群組回入口卡（postback 按鈕，點了推播自己每晚卡到一對一）；
-      // 一對一直接回自己每晚卡（活動取測試模式，否則最近有住宿名單的進行中活動）。
+      // /住宿（v223）：群組只回提示卡（此指令群組不可用＋官方帳號按鈕，不推播）；
+      // 一對一直接回自己每晚卡（/住宿11 指定活動，否則測試模式/最近有住宿名單的進行中活動）。
       const lodgingCmd = cmd.match(/^\/住宿\s*(\d{1,4})?$/);
       if (lodgingCmd) {
         try {
@@ -4665,9 +4676,10 @@ async function handleLineWebhook(request, env, ctx) {
             if (gid) await replyUnboundGroup(env, ev.replyToken, "/住宿");
             else await replyLine(env, ev.replyToken, [{ type: "text",
               text: "🛏️ 目前沒有已匯入住宿名單的進行中活動。" }]);
-          } else if (gid && !lodgingCmd[1]) {
-            await replyFlexOrText(env, ev.replyToken, "住宿分房", lodgingEntryBubble(env, act),
-              "🛏️ 住宿分房：請到一對一聊天室輸入「/住宿」查看你每晚跟誰睡。");
+          } else if (gid) {
+            const tripNo = Number(String(act.id).replace(/\D/g, "")) || "";
+            await replyFlexOrText(env, ev.replyToken, "住宿分房", await lodgingEntryBubble(env, act),
+              `🛏️ 此指令群組不可用。請到 LINE 官方帳號「活動管理小幫手」一對一聊天室輸入「/住宿${tripNo}」查看你每晚跟誰睡。`);
           } else {
             const r = await sendMyLodging(env, act, uid, { replyToken: ev.replyToken });
             if (r.error) await replyLine(env, ev.replyToken, [{ type: "text", text: "🛏️ " + r.error }]);

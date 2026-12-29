@@ -6,6 +6,8 @@
 
 ### Added
 
+- v223 /住宿 群組改提示到官方帳號一對一打（Chuan 指示，群組 postback 推播到一對一算 push 額度）：群組打 /住宿（含 /住宿11）只回提示 Flex「此指令群組不可用，請到 LINE 官方帳號一對一輸入 /住宿11」＋綠色「開啟官方帳號」按鈕（oaMessage 連結開一對一並預填 /住宿<活動編號>，basic ID 由 env LINE_OA_BASIC_ID 或 LINE bot info 查詢快取），不推播、不在群組顯示個人分房；舊入口卡 postback 只回提示文字。一對一打 /住宿 直接回每晚卡（reply 免費）不變。/指令 清單同步。
+
 - v222 新增 /住宿 分房查詢（Chuan 指示，三晚床伴都不同人）：一晚一張卡 carousel（日期/飯店/房型/床伴名單，自己標 👉，不住標記）。群組打 /住宿 回入口 Flex，按鈕 postback 點了把自己每晚卡推播到一對一聊天室（不貼群組；未加官方帳號好友推播失敗才在群組提示改一對一打 /住宿）；一對一打 /住宿 直接回三晚卡（活動取測試模式，否則最近有住宿名單的進行中活動，/住宿11 可指定）。自己身分依綁 LINE 名單 matched 稱呼對住宿名單，未綁定查不到提示洽管理者。資料表 activity_lodging_nights/rooms/members 自動建表；行程11 三晚名單依截圖逐房轉錄種子（38+43+43 人次，無資料自動寫入）；管理者匯入 POST /api/activities/:id/lodging 整批取代（JSON nights/rooms/members，姓名括號備註自動拆），匯入頁 admin/lodging.html 貼 JSON。mock 驗證群組入口 postback/推播三晚/一對一直達/不住/查不到/未綁定/匯入權限全過。
 
 - v221 Flex 縮排對齊＋日出日落 AI 建議（Chuan 指示）：Flex 字首 emoji 拆 baseline box 兩欄（emoji flex:0、文字 flex:1 wrap），換行文字對齊 emoji 之後起點，套用日出日落卡、附加頁（天氣衣物/海象/日落月出）與拍星空頁。/日出 /日落（別名 /看日出、/看夕陽）建議改 Gemini AI 評估一次永久留底：行程 JSON＋逐日住宿給具體觀看地點（如河堤/景觀橋/湖畔真實地名），標步行可達或需交通工具、距離算得出才寫（不確定不編造），Maps 按鈕開 AI 建議地點；AI 成功才留底、失敗退規則式不留底下次重試，每日上限 20 次。留底指紋 sun3→sun4。mock 驗證 baseline 縮排、AI 地點/交通/距離行、步行無距離不寫全過。
