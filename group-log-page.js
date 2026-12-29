@@ -257,12 +257,28 @@ function bindCountHandlers(data) {
   }));
 // 分批匯入顯示進度：每批 25 筆循序送，逐批更新「匯入中 done/total（pct%）」，
   // 中途失敗已匯入批次保留（重匯冪等略過），錯誤訊息帶已完成筆數。
-  async function importBusChunked(activityId, entries, btn) {
+  function busImportMode(activityId) {
+    const sel = document.querySelector(`input[name="busMode-${activityId}"]:checked`);
+    return sel ? sel.value : "append";
+  }
+  function confirmReplace(activityId, newCount) {
+    const box = document.querySelector(`[data-bus-mode-box="${activityId}"]`);
+    const cur = box ? Number(box.dataset.current) || 0 : 0;
+    return confirm(`取代匯入：將清除目前 ${cur} 人舊名單（含已綁定），改匯入這 ${newCount} 人，匯入時自動重新配對。確定？`);
+  }
+  async function importBusChunked(activityId, entries, btn, mode) {
     const total = entries.length;
-    const agg = { added: 0, skipped: 0, matched: 0, pending: 0, ambiguous: 0 };
+    const agg = { added: 0, updated: 0, skipped: 0, matched: 0, pending: 0, ambiguous: 0, cleared: 0 };
     const show = (done) => { btn.textContent =
       `匯入中 ${done}/${total}（${total ? Math.round(done / total * 100) : 100}%）`; };
     show(0);
+    if (mode === "replace") {
+      // 取代模式整批一次送：後端清舊＋匯入同一操作完成，失敗不留空名單
+      const r = await importBusEntries(activityId, entries, "replace");
+      for (const k of Object.keys(agg)) agg[k] += Number(r[k]) || 0;
+      show(total);
+      return agg;
+    }
     for (let i = 0; i < total; i += 25) {
       const chunk = entries.slice(i, i + 25);
       let r;
@@ -291,8 +307,12 @@ function bindCountHandlers(data) {
           return { rosterName: parts[0] || "", lineName: parts[1] || parts[0] || "" };
         });
       }
-      const r = await importBusChunked(btn.dataset.busImport, entries, btn);
-      alert(`匯入完成：新增 ${r.added} 人（已綁定 ${r.matched}、待發言綁定 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
+      const mode = busImportMode(btn.dataset.busImport);
+      if (mode === "replace" && !confirmReplace(btn.dataset.busImport, entries.length)) {
+        btn.disabled = false; btn.textContent = origLabel; return;
+      }
+      const r = await importBusChunked(btn.dataset.busImport, entries, btn, mode);
+      alert(`匯入完成：${mode === "replace" ? `已清除舊名單 ${r.cleared} 人，` : ""}新增 ${r.added} 人${r.updated ? `、補稱呼 ${r.updated} 人` : ""}（已綁定 ${r.matched}、待發言綁定 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
       await load();
     } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; btn.textContent = origLabel; }
   }));
@@ -373,11 +393,56 @@ function bindCountHandlers(data) {
     const origLabel = btn.textContent;
     btn.disabled = true;
     try {
-      const r = await importBusChunked(activityId, entries, btn);
+      const mode = busImportMode(activityId);
+      if (mode === "replace" && !confirmReplace(activityId, entries.length)) {
+        btn.disabled = false; btn.textContent = origLabel; return;
+      }
+      const r = await importBusChunked(activityId, entries, btn, mode);
       delete ocrState[activityId];
-      alert(`匯入完成：新增 ${r.added} 人（已綁定 ${r.matched}、待發言綁定 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
+      alert(`匯入完成：${mode === "replace" ? `已清除舊名單 ${r.cleared} 人，` : ""}新增 ${r.added} 人${r.updated ? `、補稱呼 ${r.updated} 人` : ""}（已綁定 ${r.matched}、待發言綁定 ${r.pending}、同名待確認 ${r.ambiguous}），略過重複 ${r.skipped} 人`);
       await load();
     } catch (e) { alert("匯入失敗：" + (e.message || e)); btn.disabled = false; btn.textContent = origLabel; }
+  }));
+  
+  app.querySelectorAll("[data-lodging-prompt]").forEach((btn) => btn.addEventListener("click", async () => {
+    const msg = document.getElementById("lodgingMsg-" + btn.dataset.lodgingPrompt);
+    try { await navigator.clipboard.writeText(LODGING_PROMPT); if (msg) msg.textContent = "✅ 描述詞已複製，貼給 AI 並附住宿名單圖。"; }
+    catch (e) { const ta = document.getElementById("lodgingImport-" + btn.dataset.lodgingPrompt);
+      if (ta) ta.value = LODGING_PROMPT; if (msg) msg.textContent = "複製失敗，描述詞已放進下方欄位，請手動複製。"; }
+  }));
+  app.querySelectorAll("[data-lodging-view]").forEach((btn) => btn.addEventListener("click", async () => {
+    const activityId = btn.dataset.lodgingView;
+    const ta = document.getElementById("lodgingImport-" + activityId);
+    const msg = document.getElementById("lodgingMsg-" + activityId);
+    if (msg) msg.textContent = "讀取中…";
+    try {
+      const d = await cfApi("/api/activities/" + encodeURIComponent(activityId) + "/lodging", { auth: true });
+      if (ta) ta.value = JSON.stringify({ nights: (d.nights || []).map((n) => ({
+        dateLabel: n.dateLabel, hotel: n.hotel,
+        rooms: n.rooms.map((r) => ({ type: r.type,
+          members: r.members.map((m) => m.name + (m.note ? "（" + m.note + "）" : "")) })),
+      })) }, null, 1);
+      if (msg) msg.textContent = "已讀取 " + (d.nights || []).length + " 晚，可修改後再匯入。";
+    } catch (e) { if (msg) msg.textContent = "❌ " + (e.message || e); }
+  }));
+  app.querySelectorAll("[data-lodging-import]").forEach((btn) => btn.addEventListener("click", async () => {
+    const activityId = btn.dataset.lodgingImport;
+    const ta = document.getElementById("lodgingImport-" + activityId);
+    const msg = document.getElementById("lodgingMsg-" + activityId);
+    let body;
+    try { body = normalizeLodgingJson(JSON.parse(ta && ta.value)); }
+    catch (e) { if (msg) msg.textContent = "❌ JSON 格式錯誤：" + (e.message || e); return; }
+    if (!confirm("整批取代此活動住宿名單（" + body.nights.length + " 晚）？")) return;
+    btn.disabled = true; btn.textContent = "匯入中…";
+    try {
+      const d = await cfApi("/api/activities/" + encodeURIComponent(activityId) + "/lodging",
+        { method: "POST", auth: true, body });
+      if (msg) msg.textContent = "✅ 匯入完成：" + d.nights + " 晚、" + d.members + " 人次"
+        + (d.matched != null ? "，已配對 LINE 名單 " + d.matched + " 人次" : "")
+        + (d.unmatched && d.unmatched.length ? "；未配對稱呼：" + d.unmatched.join("、") + "（綁 LINE 名單後會自動補配對）" : "")
+        + "。成員到官方帳號一對一打 /住宿 即可查。";
+    } catch (e) { if (msg) msg.textContent = "❌ " + (e.message || e); }
+    finally { btn.disabled = false; btn.textContent = "🛏️ 匯入住宿名單（整批取代）"; }
   }));
   app.querySelectorAll("[data-override]").forEach((btn) => btn.addEventListener("click", async () => {
     const [activityId, override] = btn.dataset.override.split("|");
@@ -448,7 +513,7 @@ const nAmbiguous = busList.filter((m) => m.status === "ambiguous").length;
 const busRows = busList.length ? busList.map((m, i) => `
   <div data-bus-row="${escHtml(m.rosterName + " " + (m.lineName || "") + " " + (m.displayName || ""))}" data-bus-status="${escHtml(m.status)}"
     style="display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px dashed rgba(23,35,61,.12);font-size:.9rem;flex-wrap:wrap;">
-    <span style="flex:1;">${i + 1}. ${escHtml(m.rosterName)}${m.displayName && m.displayName !== m.rosterName ? ` <span style="color:#555;">（${escHtml(m.displayName)}）</span>` : ""}
+    <span style="flex:1;">${i + 1}. ${escHtml(m.rosterName || m.lineName || m.displayName || "")}${!m.rosterName ? ` <span class="tag" style="color:#b54708;font-weight:800;">待補稱呼</span>` : ""}${m.displayName && m.displayName !== m.rosterName && m.displayName !== m.lineName ? ` <span style="color:#555;">（${escHtml(m.displayName)}）</span>` : ""}
       ${statusTagHtml(m.status)}
 </span>
     ${(m.candidates || []).length ? m.candidates.map((c) =>
@@ -464,7 +529,7 @@ return `<div>
         <div style="flex:1;background:#fdecec;border-radius:10px;padding:8px;"><strong style="font-size:1.1rem;color:#d92d20;">${nPending}</strong><br><span style="font-size:.8rem;">待發言綁定</span></div>
         <div style="flex:1;background:#fff4e5;border-radius:10px;padding:8px;"><strong style="font-size:1.1rem;color:#b54708;">${nAmbiguous}</strong><br><span style="font-size:.8rem;">同名待確認</span></div>
       </div>
-      <p style="color:#999;font-size:.82rem;margin:6px 0;">預建稱呼與 LINE 名稱，成員在群組發言就自動綁定；同名多人（例如兩位 Jeff）才需要按確認。✏️ 可編輯 LINE 名稱，已綁定不會丟綁定。</p>
+      <p style="color:#999;font-size:.82rem;margin:6px 0;">預建稱呼與 LINE 名稱，成員在群組發言就自動綁定；只有 LINE 名稱（roster_name 為 null）也可先匯入，之後配對匯入會補稱呼不重複。同名多人（例如兩位 Jeff）才需要按確認。✏️ 可編輯 LINE 名稱，已綁定不會丟綁定。</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <input data-bus-search="${escHtml(b.activityId)}" placeholder="搜尋稱呼／LINE 名稱…"
           style="flex:1;min-width:150px;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;">
@@ -475,6 +540,12 @@ return `<div>
       </div>
       <div id="busList-${escHtml(b.activityId)}">${busRows}</div>
       <div style="margin-top:14px;border-top:1px solid rgba(23,35,61,.12);padding-top:10px;">
+        <div data-bus-mode-box="${escHtml(b.activityId)}" data-current="${busList.length}"
+          style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;background:#f7f3ea;border-radius:10px;padding:8px 10px;margin-bottom:10px;">
+          <strong style="font-size:.9rem;">匯入方式</strong>
+          <label style="font-size:.9rem;"><input type="radio" name="busMode-${escHtml(b.activityId)}" value="append" checked> 累積匯入（去重累加）</label>
+          <label style="font-size:.9rem;color:#b54708;"><input type="radio" name="busMode-${escHtml(b.activityId)}" value="replace"> 取代匯入（清舊 ${busList.length} 人再匯）</label>
+        </div>
         <p style="font-weight:800;margin:0 0 4px;">📷 截圖辨識匯入（Gemini）</p>
         <p style="color:#999;font-size:.82rem;margin:0 0 8px;">兩區都可多張（每區最多 12 張、合計 20 張，160 人捲動截圖分段上傳即可）。截圖會送 Gemini 免費 API 辨識，結果先進確認清單、不直接匯入。</p>
         <label style="display:block;font-size:.9rem;font-weight:700;margin:6px 0 2px;">LINE 群組成員截圖（可多張）
@@ -492,6 +563,36 @@ return `<div>
         style="width:100%;box-sizing:border-box;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;margin-top:12px;"></textarea>
       <button class="btn btn-primary" data-bus-import="${escHtml(b.activityId)}" style="margin-top:6px;">匯入綁 LINE 名單</button>
     </div>`;
+}
+
+/* 住宿名單匯入（v226）：群組記錄綁定活動卡片內，貼 JSON 整批取代，
+   與 detail 群組區同一 API，匯入時配對綁 LINE 名單。 */
+const LODGING_PROMPT = "請辨識住宿名單圖片，輸出 JSON，不要說明文字。格式：{\"nights\":[{\"dateLabel\":\"12/30~31\",\"hotel\":\"飯店名\",\"rooms\":[{\"type\":\"雙人房\",\"members\":[\"姓名（備註）\",\"姓名\"]}]}]}。規則：依備註合併格分房，房型照原文（雙人房/雙床房/三床房/4人房/4人房（1大2小）等），姓名照原文含括號註記（素食/不住/台中/高雄/寵物房），不住者放該晚 rooms 最後一組 {\"type\":\"不住\",\"members\":[...]}，多晚依第一晚到最後一晚排序，辨識不清標 ? 不要猜。";
+function normalizeLodgingJson(parsed) {
+  const nights = Array.isArray(parsed) ? parsed : parsed && parsed.nights;
+  if (!Array.isArray(nights) || !nights.length) throw new Error("JSON 需為 {nights:[...]} 或每晚一筆的陣列");
+  return { nights: nights.map((n) => {
+    const rooms = (Array.isArray(n.rooms) ? n.rooms : []).map((r) => Array.isArray(r)
+      ? { type: r[0], members: r[1] } : { type: r.type, members: r.members });
+    const notStaying = n.not_staying || n.notStaying;
+    if (Array.isArray(notStaying) && notStaying.length) rooms.push({ type: "不住", members: notStaying });
+    return { dateLabel: n.dateLabel || n.date_label || n.date || "", hotel: n.hotel || "", rooms };
+  }) };
+}
+function lodgingActivityHtml(b) {
+  const id = escHtml(b.activityId);
+  return `<div>
+    <p style="color:#999;font-size:.82rem;margin:6px 0;">貼上 JSON 整批取代本活動住宿名單（一晚一筆），匯入時自動配對綁 LINE 名單；成員到官方帳號一對一打 /住宿 看自己每晚跟誰睡。</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="btn btn-ghost" data-lodging-prompt="${id}">📋 複製給 AI 的描述詞</button>
+      <button class="btn btn-ghost" data-lodging-view="${id}">讀取目前名單</button>
+    </div>
+    <textarea id="lodgingImport-${id}" rows="6"
+      placeholder='{"nights":[{"dateLabel":"12/30~31","hotel":"飯店名","rooms":[{"type":"雙人房","members":["姓名（備註）","姓名"]}]}]}'
+      style="width:100%;box-sizing:border-box;padding:8px;border:1.5px solid rgba(23,35,61,.25);border-radius:8px;margin-top:10px;font-family:monospace;font-size:12px;"></textarea>
+    <button class="btn btn-primary" data-lodging-import="${id}" style="margin-top:6px;">🛏️ 匯入住宿名單（整批取代）</button>
+    <p id="lodgingMsg-${id}" style="font-size:.88rem;margin:8px 0 0;line-height:1.7;"></p>
+  </div>`;
 }
 function countSettingsHtml(g, schemaReady, bindHtmlStr) {
   if (!schemaReady) return `<div>${bindHtmlStr || ""}
@@ -680,6 +781,11 @@ function render(data) {
           g.boundActivities.map((b) => `
             ${g.boundActivities.length > 1 ? `<p style="font-weight:800;margin:8px 0 4px;">${escHtml(activityLabel(b.activityId, b.activityTitle))}</p>` : ""}
             ${busActivityHtml(b)}`).join("")) : ""}
+        ${g.boundActivities.length ? sectionHtml(`${g.groupId}|lodging`, "🛏️ 住宿名單匯入",
+          "",
+          g.boundActivities.map((b) => `
+            ${g.boundActivities.length > 1 ? `<p style="font-weight:800;margin:8px 0 4px;">${escHtml(activityLabel(b.activityId, b.activityTitle))}</p>` : ""}
+            ${lodgingActivityHtml(b)}`).join("")) : ""}
         ${sectionHtml(`${g.groupId}|members`, "👥 成員名單", `${g.members.length} 人`,
           membersHtml(g))}
         ${g.boundActivities.length ? sectionHtml(`${g.groupId}|bound`, "🎫 成員資格記錄",
