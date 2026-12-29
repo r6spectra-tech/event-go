@@ -3027,7 +3027,7 @@ function sunFingerprint(act) {
     s(act.itinerary), s(act.original_text)].join("\n");
   let h = 5381;
   for (let i = 0; i < raw.length; i++) h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
-  return "sun2:" + h.toString(36) + ":" + raw.length;
+  return "sun3:" + h.toString(36) + ":" + raw.length;
 }
 async function sunCacheGet(env, act, cmd) {
   const key = sunFingerprint(act);
@@ -3047,127 +3047,130 @@ async function sunCachePut(env, act, cmd, result) {
   await queryCachePut(env, act.id, cmd === "/日出" ? "/日落" : "/日出", result);
   return at;
 }
-function sunBestSections(result, kind) {
+// v220 一日一頁（Chuan 指示）：多日行程 carousel 一天一頁、共天數-1 頁
+// （日出第一天不給建議、日落最後一天不給建議）；每頁附建議地點 Google Maps
+// 按鈕，每段文字字首放 emoji 小圖。
+function sunSpotFor(row, kind) {
   const isRise = kind === "/日出";
+  const base = isRise ? row.risePlace : row.setPlace;
+  const lodging = isRise ? row.riseLodging : row.setLodging;
   const want = isRise ? "east" : "west";
-  const rows = result.rows || [];
-  const lines = [];
-  rows.forEach((r, i) => {
-    const base = isRise ? r.risePlace : r.setPlace;
-    const lodging = isRise ? r.riseLodging : r.setLodging;
-    const cloud = isRise ? r.riseCloud : r.setCloud;
-    const cloudTxt = cloud ? `，該時段雲量約 ${cloud.cloud}%${cloud.rain != null ? `、降雨 ${cloud.rain}%` : ""}` : "";
-    if (isRise && i === 0) {
-      lines.push(`${dateLabelZh(r.date)} 出發日：前一晚未住宿於行程地點，不列日出建議。`);
-      return;
-    }
-    const stayTxt = lodging ? `住宿「${lodging}」附近` : `${base}住宿附近`;
-    const info = sunSpotKind(base);
-    if (info && (info.kind === want || info.kind === "both")) {
-      lines.push(`${dateLabelZh(r.date)} ${base}（${isRise ? "前晚住宿" : lodging ? "當晚住宿" : "當日落腳"}）：首選 ${stayTxt}——${info.tip}${cloudTxt}。`);
-    } else {
-      lines.push(`${dateLabelZh(r.date)} ${base}（${isRise ? "前晚住宿" : lodging ? "當晚住宿" : "當日落腳"}）：建議${stayTxt}找${isRise ? "東邊" : "西邊"}無遮蔽的高處/海邊/河堤，或住宿頂樓/陽台，步行或短程可達${cloudTxt}。`);
-    }
-  });
-  const scored = rows.map((r, i) => ({ r, i, cloud: isRise ? r.riseCloud : r.setCloud }))
-    .filter((x) => x.cloud && !(isRise && x.i === 0));
-  let bestLine;
-  if (scored.length) {
-    const best = scored.reduce((a, x) => x.cloud.cloud < a.cloud.cloud ? x : a, scored[0]);
-    const tm = isRise ? best.r.riseTimes : best.r.setTimes;
-    const base = isRise ? best.r.risePlace : best.r.setPlace;
-    bestLine = `全程最有機會：${dateLabelZh(best.r.date)} ${base}住宿附近 ${isRise ? "日出" : "日落"} ${(tm && (isRise ? tm.sunrise : tm.sunset)) || "—"}，雲量約 ${best.cloud.cloud}%（全程最低）。`;
-  } else bestLine = "雲量預報未開放（出發前 15 天內再查），先依住宿地點挑日子。";
-  return [{ heading: isRise ? "🌅 最適合看日出的地點（依前晚住宿）" : "🌇 最適合看日落的地點（依當晚住宿）", lines },
-    { heading: "⭐ 全程最佳機會", lines: [bestLine] }];
+  const info = sunSpotKind(base);
+  if (info && (info.kind === want || info.kind === "both")) {
+    let first = info.tip.split(/[\/／、，（(]/)[0].trim();
+    if (first.startsWith("往")) first = first.replace(/^往/, "");
+    first = first.replace(/面(太平洋|台灣海峽|東北海|東|西).*$/, "");
+    const generic = /^(市區|找|住宿)/.test(first);
+    return { name: generic ? `${base}住宿附近` : first, desc: info.tip, generic,
+      query: generic ? (lodging || base) : `${base} ${first}` };
+  }
+  return { name: `${base}住宿附近${isRise ? "東" : "西"}邊`, generic: true,
+    desc: `找${isRise ? "東邊" : "西邊"}無遮蔽的高處/海邊/河堤，或住宿頂樓/陽台，步行或短程可達`,
+    query: lodging || base };
 }
-function sunTipsSections(result, kind) {
+function sunDayEntries(result, kind) {
   const isRise = kind === "/日出";
-  const lines = isRise ? [
-    "晨光（民用曙光）開始天就漸亮，拍照建議日出前 30 分鐘到點架好腳架。",
+  const rows = result.rows || [];
+  const entries = rows.map((r, i) => ({ r, i })).filter(({ i }) =>
+    isRise ? i > 0 : i < rows.length - 1).map(({ r, i }) => ({
+    r, i,
+    base: isRise ? r.risePlace : r.setPlace,
+    lodging: isRise ? r.riseLodging : r.setLodging,
+    cloud: isRise ? r.riseCloud : r.setCloud,
+    tm: (isRise ? r.riseTimes : r.setTimes) || {},
+    spot: sunSpotFor(r, kind),
+  }));
+  const scored = entries.filter((e) => e.cloud);
+  if (scored.length) {
+    const best = scored.reduce((a, e) => e.cloud.cloud < a.cloud.cloud ? e : a, scored[0]);
+    best.isBest = true;
+  }
+  return entries;
+}
+function sunDayLines(e, kind) {
+  const isRise = kind === "/日出";
+  const main = isRise ? e.tm.sunrise : e.tm.sunset;
+  const sub = isRise ? `晨光 ${e.tm.dawn || "—"} 開始` : `暮光至 ${e.tm.dusk || "—"}`;
+  const baseLabel = isRise ? "前晚住宿" : "當晚住宿"; // 日落頁不含最後一天，每頁都有當晚住宿
+  const tips = isRise ? [
+    "日出前 30 分鐘到點架好腳架，晨光開始天就漸亮。",
     "前一晚先確認集合/出發時間與車程，山區海邊清晨偏冷，保暖外套＋頭燈。",
-    "雲量高不代表沒戲：雲層縫隙的耶穌光與火燒雲常在日出前後 15 分鐘出現。",
+    "雲量高不代表沒戲：雲層縫隙的耶穌光常在日出前後 15 分鐘出現。",
     "拍完日出順光拍景點人像光線最柔；回程注意補眠，開車者勿疲勞駕駛。",
   ] : [
-    "日落前 30 分鐘是黃金時刻，建議提前到點卡位；日落後 20 分鐘暮光火燒雲最濃，別急著走。",
+    "日落前 30 分鐘是黃金時刻，提前到點卡位；日落後 20 分鐘暮光最濃，別急著走。",
     "面西海邊風大，腳架加重、防風外套；鹽田/濕地倒影要等退潮與無風。",
     "雲量高時看西方地平線有無雲縫，有縫就有機會燒起來。",
     "天黑後回程山路/海邊路燈少，手機開手電筒、結伴同行。",
   ];
-  lines.push("時間為公式估算（誤差約數分鐘），實際以中央氣象署天文資料為準；雲量為 Open-Meteo 預報。");
-  return [{ heading: isRise ? "📸 看日出提醒" : "📸 看日落提醒", lines }];
+  const lines = [
+    `🕐 ${isRise ? "日出" : "日落"} ${main || "—"}（${sub}）`,
+    `🏨 ${baseLabel}：${e.base}${e.lodging ? `・${e.lodging.startsWith(e.base) ? e.lodging.slice(e.base.length) : e.lodging}` : ""}`,
+    `📍 建議地點：${e.spot.name}——${e.spot.desc}。`,
+    e.cloud ? `☁️ 該時段雲量約 ${e.cloud.cloud}%${e.cloud.rain != null ? `、降雨 ${e.cloud.rain}%` : ""}。`
+      : "☁️ 雲量預報未開放（出發前 15 天內再查）。",
+  ];
+  if (e.isBest) lines.push(`⭐ 全程最佳機會：這天雲量全程最低（約 ${e.cloud.cloud}%）。`);
+  lines.push(`💡 ${tips[e.i % tips.length]}`);
+  lines.push("ℹ️ 時間為公式估算（誤差約數分鐘），實際以中央氣象署天文資料為準。");
+  return lines;
+}
+function sunMapsUrl(e) {
+  return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(e.spot.query);
 }
 function sunFlexCarousel(env, act, result, meta, kind) {
   const isRise = kind === "/日出";
   const dayNames = ["第一天","第二天","第三天","第四天","第五天","第六天","第七天","第八天","第九天","第十天"];
   const title = isRise ? "🌅 日出" : "🌇 日落";
-  const bubble1 = { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
-    { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
-      { type: "box", layout: "horizontal", contents: [
-        { type: "text", text: `${title} ${tripNumberLabel(act)}`, weight: "bold", size: "lg", color: "#FFFFFF", wrap: true, flex: 1 },
-        { type: "text", text: "1/3", size: "sm", color: "#BECDE6", align: "end", flex: 0 },
-      ] },
-      { type: "text", text: ([s(act.area), s(act.date_text)].filter(Boolean).join("｜") || s(act.event_date).slice(0, 10)),
-        size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
-    ] },
-    { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
-      { type: "text", text: (s(act.title) || act.id).slice(0, 60), weight: "bold", size: "md", wrap: true },
-      ...(result.rows || []).map((r, i) => {
-        const tm = (isRise ? r.riseTimes : r.setTimes) || {};
-        const main = isRise ? tm.sunrise : tm.sunset;
-        const sub = isRise ? `晨光 ${tm.dawn || "—"} 開始` : `暮光至 ${tm.dusk || "—"}`;
-        const base = isRise ? r.risePlace : r.setPlace;
-        const lodging = isRise ? r.riseLodging : r.setLodging;
-        const baseLabel = isRise ? (i === 0 ? "出發地・不列建議" : "前晚住宿") : (lodging ? "當晚住宿" : "當日落腳");
-        const cloud = isRise ? r.riseCloud : r.setCloud;
-        return { type: "box", layout: "horizontal", backgroundColor: "#F6F1E7",
-          cornerRadius: "12px", paddingAll: "12px", margin: "sm", contents: [
-          { type: "box", layout: "vertical", flex: 5, contents: [
-            { type: "text", text: dateLabelZh(r.date), weight: "bold", size: "md", wrap: true },
-            { type: "text", text: `${dayNames[i] || ""}・${base}（${baseLabel}）`, size: "sm", color: "#64748B", wrap: true },
-            ...(lodging ? [{ type: "text", text: lodging, size: "sm", color: "#64748B", wrap: true }] : []),
-            { type: "text", text: sub, size: "sm", color: "#64748B", wrap: true },
-          ] },
-          { type: "box", layout: "vertical", flex: 4, contents: [
-            { type: "text", text: main || "—", weight: "bold", size: "xl",
-              color: isRise ? "#D97706" : "#BE3C28", align: "end", wrap: true },
-            { type: "text", text: cloud ? `雲量約 ${cloud.cloud}%` : "雲量未開放",
-              size: "sm", align: "end", wrap: true,
-              color: cloud && cloud.cloud >= 70 ? "#BE3C28" : "#64748B" },
-          ] },
-        ] };
-      }),
-      { type: "text", text: isRise ? "日出依前晚住宿地、第一天出發日不列建議；時間公式估算誤差約數分鐘。" : "日落依當晚住宿/落腳地；時間公式估算誤差約數分鐘。",
-        size: "xs", color: "#94A3B8", margin: "md", wrap: true },
-    ] },
-  ] },
-  footer: { type: "box", layout: "vertical", contents: [
-    queryTimeFooterText(meta && meta.at, meta && meta.cached, meta && meta.permanent),
+  const entries = sunDayEntries(result, kind);
+  const footer = (e) => ({ type: "box", layout: "vertical", spacing: "sm", contents: [
+    { type: "text", text: "🕐 " + queryTimeTaipei(meta && meta.at, meta && meta.cached, meta && meta.permanent),
+      size: "xs", color: "#94A3B8", align: "center", margin: "sm", wrap: true },
+    ...(e ? [{ type: "button", style: "secondary", height: "sm",
+      action: { type: "uri", label: e.spot.generic ? "🗺️ Google Maps（住宿附近）" : "🗺️ Google Maps 開建議地點",
+        uri: sunMapsUrl(e) } }] : []),
     { type: "button", style: "primary", color: "#17233D", height: "sm",
       action: { type: "uri", label: "查看活動",
         uri: liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`) } },
-  ] } };
-  return { type: "carousel", contents: [
-    bubble1,
-    queryPageBubble(env, act, meta, { title: `${title} ${tripNumberLabel(act)} 觀看地點`, pageLabel: "2/3",
-      subtitle: isRise ? "依前晚住宿附近可達地點＋雲量建議" : "依當晚住宿附近可達地點＋雲量建議", sections: sunBestSections(result, kind) }),
-    queryPageBubble(env, act, meta, { title: `${title} ${tripNumberLabel(act)} 提醒`, pageLabel: "3/3",
-      subtitle: isRise ? "出門時間與拍攝提醒" : "黃金時刻與回程提醒", sections: sunTipsSections(result, kind) }),
-  ] };
+  ] });
+  const bubble = (e, pageLabel, lines) => ({ type: "bubble",
+    body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
+      { type: "box", layout: "vertical", backgroundColor: "#17233D", paddingAll: "16px", contents: [
+        { type: "box", layout: "horizontal", contents: [
+          { type: "text", text: `${title} ${tripNumberLabel(act)}${e ? `・${dayNames[e.i] || ""}` : ""}`,
+            weight: "bold", size: "lg", color: "#FFFFFF", wrap: true, flex: 1 },
+          { type: "text", text: `📄 ${pageLabel}`, size: "sm", color: "#BECDE6", align: "end", flex: 0 },
+        ] },
+        { type: "text", text: e ? `📅 ${dateLabelZh(e.r.date)}・${e.base}` :
+            ("📅 " + ([s(act.area), s(act.date_text)].filter(Boolean).join("｜") || s(act.event_date).slice(0, 10))),
+          size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
+      ] },
+      { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
+        { type: "text", text: `🎒 ${(s(act.title) || act.id).slice(0, 60)}`, weight: "bold", size: "md", wrap: true },
+        ...lines.map((line, k) => ({ type: "text", text: line, wrap: true,
+          size: k === 0 ? "lg" : "sm", weight: k === 0 ? "bold" : "regular",
+          color: k === 0 ? (isRise ? "#D97706" : "#BE3C28") : "#334155" })),
+      ] },
+    ] },
+    footer: footer(e) });
+  if (!entries.length) return { type: "carousel", contents: [bubble(null, "1/1", [
+    isRise ? "🌅 一日行程第一天出發、無前晚住宿，不列日出建議。"
+      : "🌇 一日行程最後一天返程，不列日落建議。",
+    "💡 多日行程會依住宿地點一日一頁給建議。",
+  ])] };
+  return { type: "carousel", contents: entries.map((e, k) =>
+    bubble(e, `${k + 1}/${entries.length}`, sunDayLines(e, kind))) };
 }
 function sunText(act, result, kind) {
   const isRise = kind === "/日出";
-  const head = `${isRise ? "🌅" : "🌇"} ${tripNumberLabel(act)} ${isRise ? "日出" : "日落"}｜${s(act.title) || act.id}\n` +
-    (result.rows || []).map((r, i) => {
-      const tm = (isRise ? r.riseTimes : r.setTimes) || {};
-      const cloud = isRise ? r.riseCloud : r.setCloud;
-      const base = isRise ? r.risePlace : r.setPlace;
-      return `${dateLabelZh(r.date)} ${base}${isRise && i === 0 ? "（出發地，不列建議）" : ""}：${isRise ? "日出" : "日落"} ${(isRise ? tm.sunrise : tm.sunset) || "—"}` +
-        `（${isRise ? `晨光 ${tm.dawn || "—"}` : `暮光至 ${tm.dusk || "—"}`}${cloud ? `、雲量約 ${cloud.cloud}%` : ""}）`;
-    }).join("\n");
-  const rest = [...sunBestSections(result, kind), ...sunTipsSections(result, kind)]
-    .map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n");
-  return head + "\n" + rest;
+  const entries = sunDayEntries(result, kind);
+  const head = `${isRise ? "🌅" : "🌇"} ${tripNumberLabel(act)} ${isRise ? "日出" : "日落"}｜${s(act.title) || act.id}`;
+  if (!entries.length) return head + "\n" + (isRise
+    ? "🌅 一日行程第一天出發、無前晚住宿，不列日出建議。"
+    : "🌇 一日行程最後一天返程，不列日落建議。");
+  return head + "\n" + entries.map((e) =>
+    `📅 ${dateLabelZh(e.r.date)}\n` + sunDayLines(e, kind).join("\n") +
+    `\n🗺️ Google Maps：${sunMapsUrl(e)}`).join("\n\n");
 }
 // /拍星空 非同步工作（v214）：AI 慢（天氣+雲量+Gemini 可逾 replyToken 約 1 分鐘、
 // waitUntil 也可能被取消，13:45/13:49 實機無回覆且無 reply_fail）。改先文字回
