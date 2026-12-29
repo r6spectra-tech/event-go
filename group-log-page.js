@@ -651,7 +651,7 @@ function normalizeLodgingJson(parsed) {
 /* 住宿與 LINE 名單核對（v229）：顯示未配對/多出/每晚缺席，
    並可複製核對 JSON+描述詞給外部 AI 複核（疑似同一人不同稱呼）。 */
 const lodgingCheckCache = {};
-const LODGING_CHECK_PROMPT = "請比對以下住宿名單與 LINE 名單（綁 LINE 名單），只輸出 JSON、不要說明文字，格式：{\"analysis\":[\"條列結論\"],\"nights\":[原住宿名單每晚原樣保留],\"aliases\":[{\"lodgingName\":\"住宿稱呼\",\"rosterName\":\"LINE名單稱呼或LINE名\"}]}。analysis 條列：1) 住宿有、LINE 名單沒有或未綁定；2) LINE 名單有、住宿任一晚都沒有；3) 每晚缺席與不住是否合理；4) 同晚重複；5) 複核 reconcile 初步結果不一致處。aliases 只放你判斷為同一人但稱呼不同者（英文名/暱稱/空格/大小寫差異），不確定不要放、不要自行改住宿名單姓名；這份 JSON 可直接貼回住宿匯入，系統會依 aliases 套用配對。\n\nJSON：\n";
+const LODGING_CHECK_PROMPT = "請比對以下住宿名單與 LINE 名單（綁 LINE 名單），只輸出 JSON、不要說明文字，格式：{\"analysis\":[\"條列結論\"],\"nights\":[原住宿名單每晚原樣保留],\"aliases\":[{\"lodgingName\":\"住宿稱呼\",\"rosterName\":\"LINE名單稱呼或LINE名\"}]}。analysis 條列：1) 住宿有、LINE 名單沒有或未綁定；2) LINE 名單有、住宿任一晚都沒有；3) 每晚缺席與不住是否合理；4) 同晚重複；5) 複核 reconcile 初步結果不一致處；6) obtainedUnmatched（已取得 ID 但未綁進 LINE 名單者）逐一判斷可能是住宿未配對的誰。aliases 只放你判斷為同一人但稱呼不同者（英文名/暱稱/空格/大小寫差異），不確定不要放、不要自行改住宿名單姓名；這份 JSON 可直接貼回住宿匯入，系統會依 aliases 套用配對。\n\nJSON：\n";
 function lodgingCheckHtml(rec) {
   if (!rec || !rec.summary) return "";
   const s = rec.summary;
@@ -662,6 +662,8 @@ function lodgingCheckHtml(rec) {
     ${line("🔍 核對：", `住宿 ${s.lodgingPeople} 人（${s.lodgingPersonNights} 人次）、LINE 名單 ${s.lineRoster} 人（已綁定 ${s.lineBound}）、已配對 ${s.matchedPeople} 人`)}
     ${line("⚠️ 住宿未配對 " + s.unmatchedPeople + " 人：", escHtml(list(rec.unmatched,
       (u) => `${u.name}（第${u.nights.join("/")}晚，${u.reason}）`)))}
+    ${s.obtainedIds != null ? line("🆔 已取得 ID " + s.obtainedIds + " 人、未綁進 LINE 名單 " + (s.obtainedUnmatchedPeople || 0) + " 人：",
+      escHtml(list(rec.obtainedUnmatched, (u) => `${u.displayName}（${(u.sources || []).join("/") || "已取得"}，${u.userMasked}；${u.rosterHint}；${u.lodgingHint}）`))) : ""}
     ${line("➕ LINE 名單多出 " + s.extraLinePeople + " 人：", escHtml(list(rec.extraLine,
       (u) => `${u.rosterName || u.lineName}${u.rosterName && u.lineName ? "／" + u.lineName : ""}（${u.bound ? "已綁定" : u.status}）`)))}
     ${(rec.perNight || []).map((n) => line(`🌙 第${n.nightNo}晚 ${escHtml(n.dateLabel || "")} ${n.people} 人`,

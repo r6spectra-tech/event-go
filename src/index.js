@@ -2347,7 +2347,53 @@ async function lodgingLineRoster(env, activityId) {
       bound: r.status === "matched" && !!s(r.user_id).trim(), _uid: s(r.user_id).trim() }));
   } catch { return []; }
 }
-function lodgingReconcile(nights, roster) {
+// v233：已取得 ID（綁定群組發言/已見 ∪ 活動成員點卡/查核/備份卡/自選綁定）清單，
+// 供核對顯示「已取得 ID 但未綁進 LINE 名單」者（顯示名/來源/遮罩 ID），方便手動對人。
+async function lodgingObtainedIds(env, activityId) {
+  const map = new Map();
+  const add = (uid, name, source) => {
+    uid = s(uid).trim(); if (!uid) return;
+    if (!map.has(uid)) map.set(uid, { _uid: uid, displayName: "", sources: new Set() });
+    const e = map.get(uid);
+    if (s(name).trim() && !e.displayName) e.displayName = s(name).trim();
+    if (source) e.sources.add(source);
+  };
+  const label = (src) => ({ token_click: "點卡", group: "群組查核", backup_card: "備份卡",
+    lodging_bind: "住宿自選綁定", message: "發言", join: "入群", check: "查核" }[src] || src || "");
+  try {
+    let rows;
+    try { rows = (await env.DB.prepare(
+      "SELECT user_id,display_name,source FROM activity_members WHERE activity_id=?")
+      .bind(activityId).all()).results; }
+    catch { rows = (await env.DB.prepare(
+      "SELECT user_id,display_name FROM activity_members WHERE activity_id=?")
+      .bind(activityId).all()).results; }
+    for (const r of rows || []) add(r.user_id, r.display_name, label(s(r.source)));
+  } catch {}
+  try {
+    const bound = await boundGroupRow(env, activityId).catch(() => null);
+    if (bound) {
+      let rows;
+      try { rows = (await env.DB.prepare(
+        "SELECT user_id,display_name,source,message_count FROM group_members_seen WHERE group_id=? AND left_at IS NULL")
+        .bind(bound.group_id).all()).results; }
+      catch { rows = (await env.DB.prepare(
+        "SELECT user_id,display_name FROM group_members_seen WHERE group_id=? AND left_at IS NULL")
+        .bind(bound.group_id).all()).results; }
+      for (const r of rows || [])
+        add(r.user_id, r.display_name,
+          Number(r.message_count) > 0 ? "發言" : label(s(r.source)) || "群組已見");
+    }
+  } catch {}
+  // 顯示名缺漏者以本地已知名稱補（不打 LINE API）
+  const missing = [...map.values()].filter((e) => !e.displayName).map((e) => e._uid);
+  if (missing.length) {
+    const known = await knownDisplayNames(env, missing).catch(() => ({}));
+    for (const e of map.values()) if (!e.displayName && known[e._uid]) e.displayName = known[e._uid];
+  }
+  return [...map.values()];
+}
+function lodgingReconcile(nights, roster, obtained = []) {
   const people = new Map(); // norm -> 住宿人員
   const perNight = [];
   let personNights = 0;
@@ -2396,20 +2442,50 @@ function lodgingReconcile(nights, roster) {
   const duplicates = [];
   for (const person of people.values()) for (const [nightNo, count] of person.counts)
     if (count > 1) duplicates.push({ name: person.name, nightNo, count });
+  // v233：已取得 ID 但未綁進 LINE 名單者（已取得 33 − 名單已綁 26 ＝ 這 7 人），
+  // 附顯示名/來源/遮罩 ID，並註明顯示名對到的名單列與住宿稱呼，方便手動對。
+  const rosterBoundUids = new Set(roster.filter((r) => r.bound).map((r) => r._uid));
+  const lodgingUids = new Set();
+  for (const person of people.values()) for (const uid of person.userIds) lodgingUids.add(uid);
+  const obtainedUnmatched = [];
+  for (const e of obtained || []) {
+    if (!e._uid || rosterBoundUids.has(e._uid)) continue;
+    const key = lodgingNorm(lodgingSplitName(e.displayName).name);
+    const rosterRow = key ? roster.find((r) => rosterKeys(r).includes(key)) : null;
+    const lodgingPerson = key ? people.get(key) : null;
+    obtainedUnmatched.push({
+      displayName: e.displayName || "（未取得顯示名）",
+      userMasked: maskTailId(e._uid),
+      sources: [...(e.sources || [])],
+      rosterHint: rosterRow
+        ? `名單有「${rosterRow.rosterName || rosterRow.lineName}」但未綁定（${rosterRow.status}），顯示名對得上卻沒配到`
+        : "LINE 名單無此顯示名",
+      lodgingHint: lodgingUids.has(e._uid) ? "住宿已配對到此 ID"
+        : lodgingPerson ? `住宿有「${lodgingPerson.name}」（第${[...lodgingPerson.nights].sort((a, b) => a - b).join("/")}晚）但未配對`
+        : "住宿名單無此顯示名",
+    });
+  }
+  obtainedUnmatched.sort((a, b) => a.displayName.localeCompare(b.displayName, "zh-Hant"));
   return {
     summary: { lodgingPeople: people.size, lodgingPersonNights: personNights,
       lineRoster: roster.length, lineBound: roster.filter((r) => r.bound).length,
       matchedPeople: lodgingPeople.filter((x) => x.matched).length,
-      unmatchedPeople: unmatched.length, extraLinePeople: extraLine.length },
-    unmatched, extraLine, duplicates, lodgingPeople,
+      unmatchedPeople: unmatched.length, extraLinePeople: extraLine.length,
+      obtainedIds: (obtained || []).length,
+      obtainedUnmatchedPeople: obtainedUnmatched.length },
+    unmatched, extraLine, duplicates, lodgingPeople, obtainedUnmatched,
     lineRoster: roster.map(({ _uid, ...r }) => r),
     perNight: perNight.map(({ _keys, ...n }) => ({ ...n,
       absent: [...people.entries()].filter(([k]) => !_keys.has(k)).map(([, x]) => x.name) })),
   };
 }
 async function lodgingReconcileFor(env, activityId, nights) {
-  return lodgingReconcile(nights || await lodgingData(env, activityId),
-    await lodgingLineRoster(env, activityId));
+  const data = nights || await lodgingData(env, activityId);
+  const [roster, obtained] = await Promise.all([
+    lodgingLineRoster(env, activityId),
+    lodgingObtainedIds(env, activityId).catch(() => []),
+  ]);
+  return lodgingReconcile(data, roster, obtained);
 }
 // 自己是誰：綁 LINE 名單 matched 的 roster/line 名稱優先，其次群組已見顯示名稱
 async function lodgingMyNames(env, activityId, userId) {
