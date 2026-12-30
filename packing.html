@@ -33,7 +33,7 @@
 <body>
 <div class="top"><div class="bag">🎒</div><div><h1>行前打包清單</h1><div class="sub">● LINE LIFF・各人進度分開存</div></div><div class="count" id="count">0/0</div></div>
 <div id="app"><div class="msg">載入打包清單中…</div></div>
-<div class="footer"><button class="reset" id="reset" disabled>↺ 重置</button><button class="saveBtn" id="saveBtn" disabled>💾 存檔</button><button class="share" id="share" disabled>分享未帶清單</button></div>
+<div class="footer"><button class="reset" id="reset" disabled>↺ 重置</button><button class="saveBtn" id="saveBtn" disabled>💾 存檔</button><button class="share" id="share" disabled>分享打包清單</button></div>
 <script>
 const LIFF_ID="2008568136-hwE2jXK5";
 const activityId=new URLSearchParams(location.search).get("activityId")||"";
@@ -103,16 +103,21 @@ document.getElementById("reset").onclick=()=>{
   checked=new Set();writeCache();render();
 };
 document.getElementById("share").onclick=async()=>{
-  const left=allItems().filter(i=>!checked.has(i.id));
-  const text=left.length?`🎒 ${data.tripLabel} ${data.title}｜還沒帶 ${left.length} 項\n`+
-    left.map((i,n)=>`${n+1}. ${i.title}${i.note?"（"+i.note+"）":""}`).join("\n")
-    :`🎒 ${data.tripLabel} ${data.title}｜打包完成，全部帶齊！`;
+  // 分享的是 /打包檢查清單 的 Flex 本身（伺服器產生、與指令同一份），
+  // 用 shareTargetPicker 選好友/群組送出；舊暫存沒有 Flex 時先重讀一次。
   try{
+    if(!data.shareFlex){const fresh=await api("GET");
+      data={...data,shareFlex:fresh.shareFlex,shareAltText:fresh.shareAltText};writeCache()}
+    if(!data.shareFlex)throw new Error("清單產生失敗，請重新整理後再分享");
     if(liff.isApiAvailable&&liff.isApiAvailable("shareTargetPicker")){
-      const r=await liff.shareTargetPicker([{type:"text",text}]);
-      if(r)alert("已分享");
-    }else if(navigator.share){await navigator.share({text})}
-    else{await navigator.clipboard.writeText(text);alert("未帶清單已複製")}
+      const r=await liff.shareTargetPicker([{type:"flex",
+        altText:data.shareAltText||"打包檢查清單",contents:data.shareFlex}]);
+      if(r)alert("已分享打包清單");
+    }else{
+      await navigator.clipboard.writeText(
+        `https://liff.line.me/${LIFF_ID}/packing.html?activityId=${encodeURIComponent(activityId)}`);
+      alert("此環境不支援 LINE 分享，已複製清單連結");
+    }
   }catch(e){if(e&&e.name!=="AbortError")alert("分享失敗："+(e.message||e))}
 };
 (async()=>{

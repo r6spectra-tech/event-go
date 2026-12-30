@@ -2950,7 +2950,7 @@ function packingFlexCarousel(env, act, data) {
       ] })) },
     footer: { type: "box", layout: "vertical", contents: [
       { type: "button", style: "primary", color: "#06C755", height: "sm",
-        action: { type: "uri", label: idx === 2 ? "開啟完整 LIFF 清單" : "開啟互動打包清單", uri } },
+        action: { type: "uri", label: "進行個人核對", uri } },
       ...(idx === 2 ? [{ type: "text",
         text: `${data.tripLabel}｜${data.title}${data.dateText ? "｜" + data.dateText : ""}`,
         size: "xxs", color: "#6B7280", align: "center", margin: "sm", wrap: true }] : []),
@@ -8124,7 +8124,10 @@ export default {
         }
         const mine = await packingChecksFor(env, id, user.userId);
         return json({ ...data, checked: mine.checked.filter((x) => validIds.has(x)),
-          updatedAt: mine.updatedAt, displayName: user.displayName || "" });
+          updatedAt: mine.updatedAt, displayName: user.displayName || "",
+          // LIFF 分享用：與 /打包檢查清單 指令同一份 Flex，shareTargetPicker 直接送
+          shareAltText: `${data.tripLabel} 打包檢查清單`.slice(0, 100),
+          shareFlex: packingFlexCarousel(env, act, data) });
       }
       // 住宿名單匯入/讀取（v222，v224 改管理者或綁定群組成員，同調查發起權限）：POST 整批取代
       // body {nights:[{dateLabel,hotel,rooms:[{type,members:["姓名（備註）"]}]}]}
