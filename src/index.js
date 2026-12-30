@@ -3338,7 +3338,7 @@ function weatherText(act, rows) {
     return `${label}：${cond[0]} ${cond[1]} ${r.w.tmin}～${r.w.tmax}°C 降雨 ${r.w.rain == null ? "—" : r.w.rain + "%"}`;
   }).join("\n");
 }
-// /天氣第 2 頁衣物建議（含回程台北）＋第 3 頁打包/風險提醒（規則式，依預報數值）
+// /天氣共 2 頁：第 1 頁逐日天氣，第 2 頁衣物建議＋回程台北＋逐日重點（v238 移除打包清單頁）
 function weatherAdviceSections(result) {
   const rows = (result.rows || []).filter((r) => r.w);
   const taipei = result.taipei;
@@ -3378,9 +3378,9 @@ function weatherAdviceSections(result) {
   } else back.push("回程台北預報未開放，出發前再打 /天氣 確認溫差。");
   return [{ heading: "🧥 衣物建議", lines: clothes }, { heading: "🏠 回程台北天氣", lines: back }];
 }
-function weatherPackingSections(result) {
+function weatherHighlightSections(result) {
   const rows = (result.rows || []).filter((r) => r.w);
-  if (!rows.length) return [{ heading: "🎒 打包提醒", lines: ["預報未開放，出發前再確認。"] }];
+  if (!rows.length) return [{ heading: "📌 逐日重點", lines: ["預報未開放，出發前再確認。"] }];
   const pick = (fn) => rows.reduce((a, r) => fn(r) > fn(a) ? r : a, rows[0]);
   const cold = rows.reduce((a, r) => r.w.tmin < a.w.tmin ? r : a, rows[0]);
   const wet = pick((r) => r.w.rain || 0), windy = pick((r) => r.w.gust || 0), sunny = pick((r) => r.w.uv || 0);
@@ -3390,26 +3390,19 @@ function weatherPackingSections(result) {
   ];
   if ((windy.w.gust || 0) >= 30) lines.push(`風最大：${dateLabelZh(windy.date)} ${windy.place} 陣風約 ${windy.w.gust} km/h，海邊/山上拍照注意帽子與腳架。`);
   if ((sunny.w.uv || 0) >= 6) lines.push(`最曬：${dateLabelZh(sunny.date)} ${sunny.place} UV 約 ${sunny.w.uv}，防曬補擦。`);
-  const pack = ["證件、充電線、行動電源、常用藥"];
-  if (Math.max(...rows.map((r) => r.w.rain || 0)) >= 30) pack.push("摺疊傘、防水袋（手機/相機）");
-  if (Math.min(...rows.map((r) => r.w.tmin)) <= 15) pack.push("暖暖包、圍巾手套");
-  if (Math.max(...rows.map((r) => r.w.uv || 0)) >= 6) pack.push("防曬乳、帽子、太陽眼鏡");
-  pack.push("備用衣物一套放隨身（淋濕/弄髒可換）");
-  return [{ heading: "📌 逐日重點", lines },
-    { heading: "🎒 打包清單建議", lines: [pack.join("、") + "。", "預報會變，出發前一天再打 /天氣 對一次。"] }];
+  return [{ heading: "📌 逐日重點", lines }];
 }
 function weatherFlexCarousel(env, act, result, meta) {
   const bubbles = [
-    weatherFlexBubble(env, act, result.rows, meta, "1/3"),
-    queryPageBubble(env, act, meta, { title: `🧥 ${tripNumberLabel(act)} 衣物建議`, pageLabel: "2/3",
-      subtitle: "依活動期間預報＋回程台北評估", sections: weatherAdviceSections(result) }),
-    queryPageBubble(env, act, meta, { title: `🎒 ${tripNumberLabel(act)} 打包提醒`, pageLabel: "3/3",
-      subtitle: "逐日重點與打包清單建議", sections: weatherPackingSections(result) }),
+    weatherFlexBubble(env, act, result.rows, meta, "1/2"),
+    queryPageBubble(env, act, meta, { title: `🧥 ${tripNumberLabel(act)} 衣物建議`, pageLabel: "2/2",
+      subtitle: "依活動期間預報＋回程台北＋逐日重點",
+      sections: [...weatherAdviceSections(result), ...weatherHighlightSections(result)] }),
   ];
   return { type: "carousel", contents: bubbles };
 }
 function weatherAdviceText(result) {
-  return [...weatherAdviceSections(result), ...weatherPackingSections(result)]
+  return [...weatherAdviceSections(result), ...weatherHighlightSections(result)]
     .map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n");
 }
 // /潮汐（v205）：綁定活動逐日地點潮汐。Open-Meteo Marine 免費 API
