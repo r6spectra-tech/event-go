@@ -20,11 +20,12 @@
 .item{display:flex;gap:14px;align-items:flex-start;background:#141D2E;border:1px solid #263248;border-radius:18px;padding:16px;margin-bottom:12px;cursor:pointer}
 .item.done{opacity:.62}.box{flex:none;width:30px;height:30px;border:2px solid #475569;border-radius:9px;display:grid;place-items:center;color:#111827;font-weight:900;margin-top:1px}
 .item.done .box{background:#FBBF24;border-color:#FBBF24}.item.done .title{text-decoration:line-through}
-.main{flex:1;min-width:0}.title{font-size:1.08rem;font-weight:800;line-height:1.4}.note{color:#94A3B8;line-height:1.55;margin-top:5px}
+.main{flex:1;min-width:0}.title{font-size:1.08rem;font-weight:800;line-height:1.4}.note{color:#94A3B8;line-height:1.55;margin-top:5px;white-space:pre-line}
 .cat{flex:none;background:#263248;color:#CBD5E1;border-radius:999px;padding:4px 9px;font-size:.75rem;max-width:38%;text-align:center}
 .hl{border-color:#8A6D1F;background:#211D12}.msg{background:#141D2E;border:1px solid #263248;border-radius:16px;padding:16px;line-height:1.6}.err{color:#FCA5A5}
 .footer{position:fixed;left:0;right:0;bottom:0;background:rgba(11,18,32,.96);border-top:1px solid #263248;padding:12px 14px calc(12px + env(safe-area-inset-bottom));display:flex;gap:10px}
-.footer button{border-radius:16px;padding:15px 12px;font-size:1rem;font-weight:900}.reset{flex:0 0 34%;background:#141D2E;color:#E2E8F0;border:1px solid #334155}
+.footer button{border-radius:16px;padding:15px 12px;font-size:1rem;font-weight:900}.reset{flex:0 0 27%;background:#141D2E;color:#E2E8F0;border:1px solid #334155}
+.saveBtn{flex:0 0 27%;background:#06C755;color:#fff;border:0}
 .share{flex:1;background:#FBBF24;color:#111827;border:0}.footer button:disabled{opacity:.5}
 .save{color:#94A3B8;font-size:.8rem;text-align:center;margin:4px 0 10px}
 </style>
@@ -32,12 +33,21 @@
 <body>
 <div class="top"><div class="bag">🎒</div><div><h1>行前打包清單</h1><div class="sub">● LINE LIFF・各人進度分開存</div></div><div class="count" id="count">0/0</div></div>
 <div id="app"><div class="msg">載入打包清單中…</div></div>
-<div class="footer"><button class="reset" id="reset" disabled>↺ 重置勾選</button><button class="share" id="share" disabled>分享未帶清單</button></div>
+<div class="footer"><button class="reset" id="reset" disabled>↺ 重置</button><button class="saveBtn" id="saveBtn" disabled>💾 存檔</button><button class="share" id="share" disabled>分享未帶清單</button></div>
 <script>
 const LIFF_ID="2008568136-hwE2jXK5";
 const activityId=new URLSearchParams(location.search).get("activityId")||"";
 const app=document.getElementById("app"),countEl=document.getElementById("count");
-let token="",data=null,checked=new Set(),filter="all",saving=false;
+let token="",data=null,checked=new Set(),savedChecked=new Set(),filter="all",saving=false,owner="";
+const CACHE_KEY="packing-cache:"+activityId;
+const sameSet=(a,b)=>a.size===b.size&&[...a].every(x=>b.has(x));
+const isDirty=()=>!sameSet(checked,savedChecked);
+function writeCache(){try{if(data)localStorage.setItem(CACHE_KEY,JSON.stringify(
+  {data,checked:[...checked],savedChecked:[...savedChecked],owner,at:Date.now()}))}catch(e){}}
+function readCache(){try{const c=JSON.parse(localStorage.getItem(CACHE_KEY)||"null");
+  if(c&&c.data&&Array.isArray(c.data.categories)){data=c.data;checked=new Set(c.checked||[]);
+    savedChecked=new Set(c.savedChecked||[]);owner=c.owner||"";return true}}catch(e){}return false}
+function tokenSub(t){try{return JSON.parse(atob(t.split(".")[1].replace(/-/g,"+").replace(/_/g,"/"))).sub||""}catch(e){return ""}}
 const esc=s=>String(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(method,body){
   const r=await fetch(`/api/activities/${encodeURIComponent(activityId)}/packing`,{
@@ -63,7 +73,7 @@ function render(){
   </section>
   <div class="tabs"><button class="tab ${filter==="all"?"on":""}" data-filter="all">全部 <b>${items.length}</b></button>
   ${data.categories.map(c=>`<button class="tab ${filter===c.id?"on":""}" data-filter="${esc(c.id)}">${esc(c.title)} <b>${c.items.length}</b></button>`).join("")}</div>
-  <div class="save" id="saveState">${saving?"儲存中…":"勾選會自動存到你的 LINE 帳號"}</div>
+  <div class="save" id="saveState">${saving?"存檔中…":isDirty()?"● 有未存檔變更，勾完按下方「存檔」":"✓ 已存檔（勾選先存本機，按存檔才上傳）"}</div>
   ${shown.map(i=>`<div class="item ${checked.has(i.id)?"done":""} ${i.highlight?"hl":""}" data-id="${esc(i.id)}" role="checkbox" aria-checked="${checked.has(i.id)}">
     <div class="box">${checked.has(i.id)?"✓":""}</div>
     <div class="main"><div class="title">${i.highlight?"★ ":""}${esc(i.title)}</div>${i.note?`<div class="note">${esc(i.note)}</div>`:""}</div>
@@ -71,23 +81,26 @@ function render(){
   app.querySelectorAll("[data-filter]").forEach(b=>b.onclick=()=>{filter=b.dataset.filter;render()});
   app.querySelectorAll(".item").forEach(el=>el.onclick=()=>toggle(el.dataset.id));
   document.getElementById("reset").disabled=saving||!done;
+  document.getElementById("saveBtn").disabled=saving||!isDirty();
   document.getElementById("share").disabled=saving;
 }
-async function save(payload,rollback){
-  saving=true;render();
-  try{const d=await api("POST",payload);checked=new Set(d.checked||[])}
-  catch(e){checked=rollback;alert("儲存失敗："+e.message)}
-  saving=false;render();
-}
+// 勾選只改本機暫存，不逐項丟請求；按「存檔」才一次上傳全部勾選
 function toggle(id){
   if(saving)return;
-  const before=new Set(checked),next=!checked.has(id);
-  next?checked.add(id):checked.delete(id);
-  save({itemId:id,checked:next},before);
+  checked.has(id)?checked.delete(id):checked.add(id);
+  writeCache();render();
 }
+document.getElementById("saveBtn").onclick=async()=>{
+  if(saving||!isDirty())return;
+  saving=true;render();
+  try{const d=await api("POST",{checked:[...checked]});
+    checked=new Set(d.checked||[]);savedChecked=new Set(checked);writeCache();
+  }catch(e){alert("存檔失敗（本機暫存還在，可再按存檔）："+e.message)}
+  saving=false;render();
+};
 document.getElementById("reset").onclick=()=>{
-  if(saving||!checked.size||!confirm("確定重置全部勾選？"))return;
-  save({checked:[]},new Set(checked));checked=new Set();render();
+  if(saving||!checked.size||!confirm("確定重置全部勾選？（按存檔後才生效）"))return;
+  checked=new Set();writeCache();render();
 };
 document.getElementById("share").onclick=async()=>{
   const left=allItems().filter(i=>!checked.has(i.id));
@@ -105,12 +118,23 @@ document.getElementById("share").onclick=async()=>{
 (async()=>{
   try{
     if(!activityId)throw new Error("缺少活動編號");
+    if(readCache())render(); // 本機暫存先畫，不等登入/API
     await liff.init({liffId:LIFF_ID});
     if(!liff.isLoggedIn()){liff.login({redirectUri:location.href});return}
     token=liff.getIDToken()||"";
     if(!token)throw new Error("LINE 登入失敗，請重新開啟");
-    data=await api("GET");checked=new Set(data.checked||[]);render();
-  }catch(e){app.innerHTML=`<div class="msg err">❌ ${esc(e.message||e)}</div>`}
+    const sub=tokenSub(token);
+    if(owner&&sub&&owner!==sub){checked=new Set();savedChecked=new Set();if(data)render()}
+    owner=sub||owner;
+    const hadDirty=isDirty(),localChecked=new Set(checked);
+    const fresh=await api("GET");
+    data=fresh;
+    if(hadDirty){checked=localChecked;savedChecked=new Set(fresh.checked||[])}
+    else{checked=new Set(fresh.checked||[]);savedChecked=new Set(checked)}
+    writeCache();render();
+  }catch(e){if(data){const el=document.getElementById("saveState");
+      if(el)el.textContent="⚠ 讀取最新清單失敗，先顯示本機暫存："+(e.message||e)}
+    else app.innerHTML=`<div class="msg err">❌ ${esc(e.message||e)}</div>`}
 })();
 </script>
 </body>

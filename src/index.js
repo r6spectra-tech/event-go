@@ -2804,8 +2804,16 @@ async function sendMyLodging(env, act, userId, opts) {
 }
 // /打包檢查清單（v236，/檢查清單 /確認清單 同義）：依活動天數、行程關鍵字、
 // 住宿名單與天氣產生三頁 Flex；LIFF 互動清單各人勾選存 D1（activity+userId）。
-const PACKING_QUICK_REPLY = { items: ["/打包檢查清單","/天氣","/潮汐","/拍星空","/日出","/日落"].map((c) => ({
-  type: "action", action: { type: "message", label: c, text: c } })) };
+// quick reply 顯示 emoji+名稱（label），送出仍是完整指令（text，如 /天氣）
+function commandQuickReply(cmds) {
+  const labels = { "/天氣": "🌦️ 天氣", "/潮汐": "🌊 潮汐", "/拍星空": "🌌 拍星空",
+    "/查星空": "🔭 查星空", "/日出": "🌅 日出", "/日落": "🌇 日落",
+    "/打包檢查清單": "🎒 打包清單" };
+  return { items: cmds.map((c) => ({ type: "action",
+    action: { type: "message", label: labels[c] || c, text: c } })) };
+}
+const PACKING_QUICK_REPLY = commandQuickReply(
+  ["/打包檢查清單","/天氣","/潮汐","/拍星空","/日出","/日落"]);
 function packingActivityText(act) {
   return [act.title, act.area, act.date_text, act.itinerary, act.original_text,
     act.notes, act.itinerary_days].map(s).join("\n");
@@ -2820,7 +2828,7 @@ function packingClothesNote(rows, sets) {
     const wear = feel <= 12 ? "發熱衣＋厚長袖" : feel <= 17 ? "長袖＋保暖層"
       : feel <= 21 ? "薄長袖" : "短袖＋薄外套";
     return `${dateLabelZh(r.date)} ${r.place} ${r.w.tmin}～${r.w.tmax}°C：${wear}`;
-  }).join("；");
+  }).join("\n");
 }
 async function packingChecklistData(env, act, opts = {}) {
   const days = Math.min(10, Math.max(1, activityDayCount(act) || 1));
@@ -2899,13 +2907,13 @@ async function packingChecklistData(env, act, opts = {}) {
     area: s(act.area), dateText: s(act.date_text) || s(act.event_date).slice(0, 10),
     days, sets, hasLodging, concert,
     categories: [
-      { id: "clothing", step: "STEP 1/3", title: concert ? "衣物與跨年必備" : "衣物與戶外必備",
+      { id: "clothing", step: "清單 1/3", title: concert ? "衣物與跨年必備" : "衣物與戶外必備",
         subtitle: [s(act.date_text), s(act.title)].filter(Boolean).join(" ") || "依行程與天氣準備",
         color: "#06C755", items: clothing },
-      { id: "toiletries", step: "STEP 2/3", title: "盥洗與個人小物",
+      { id: "toiletries", step: "清單 2/3", title: "盥洗與個人小物",
         subtitle: hasLodging ? "環保旅宿自備・同房好眠必備" : "個人小物別漏帶",
         color: "#0A7E56", items: toiletries },
-      { id: "docs", step: "STEP 3/3", title: "證件財物與 3C",
+      { id: "docs", step: "清單 3/3", title: "證件財物與 3C",
         subtitle: concert ? "跨年不斷電・長途車程舒適" : "重要物品放隨身",
         color: "#1F3A5F", items: docs },
     ],
@@ -3202,11 +3210,9 @@ function queryTimeFooterText(at, cached, permanent) {
 }
 // /天氣 /潮汐 /拍星空：每活動每指令 4 小時冷卻，冷卻內回留底結果
 const QUERY_COOLDOWN_MS = 4 * 3600000;
-const QUERY_QUICK_REPLY = { items: ["/天氣","/潮汐","/拍星空","/日出","/日落"].map((c) => ({
-  type: "action", action: { type: "message", label: c, text: c } })) };
+const QUERY_QUICK_REPLY = commandQuickReply(["/天氣","/潮汐","/拍星空","/日出","/日落"]);
 // 拍星空處理中/結果卡 quick reply：/查星空 取回留底結果
-const GALAXY_QUICK_REPLY = { items: ["/查星空","/天氣","/潮汐","/拍星空","/日出","/日落"].map((c) => ({
-  type: "action", action: { type: "message", label: c, text: c } })) };
+const GALAXY_QUICK_REPLY = commandQuickReply(["/查星空","/天氣","/潮汐","/拍星空","/日出","/日落"]);
 async function queryCacheGet(env, actId, cmd, opts) {
   try {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS query_result_cache
@@ -5005,7 +5011,8 @@ async function handleLineWebhook(request, env, ctx) {
             } else {
               await replyFlexOrText(env, ev.replyToken, `${tripNumberLabel(act)} ${s(act.title)}`.slice(0, 100),
                 originalFlexCarousel(env, [act]),
-                `${tripNumberLabel(act)} ${s(act.title)}\n${liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`)}`);
+                `${tripNumberLabel(act)} ${s(act.title)}\n${liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`)}`,
+                QUERY_QUICK_REPLY);
             }
           } else {
             let acts, title, emptyText;
@@ -5265,8 +5272,7 @@ async function handleLineWebhook(request, env, ctx) {
                 // （天氣存 D1 後接著預查潮汐+星空），查完天氣再打 /查星空 取結果
                 await replyLine(env, ev.replyToken, [{ type: "text",
                   text: "🌌 請先查天氣，再查星空。\n已在背景幫你查詢天氣（並預查潮汐與星空），請按下方「/天氣」看天氣，約 1 分鐘後再按「/查星空」取星空評估。",
-                  quickReply: { items: ["/天氣","/查星空","/潮汐","/拍星空","/日出","/日落"].map((c) => ({
-                    type: "action", action: { type: "message", label: c, text: c } })) } }]);
+                  quickReply: commandQuickReply(["/天氣","/查星空","/潮汐","/拍星空","/日出","/日落"]) }]);
                 backgroundPrefetch(ctx, env, act, null);
               } else {
                 const { existing } = await galaxyJobStart(env, act.id);
