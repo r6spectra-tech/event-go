@@ -68,7 +68,9 @@ textarea{width:100%;min-height:130px;background:#0F0A24;color:#EDE9FE;border:1px
 const LIFF_ID="2008568136-hwE2jXK5";
 const app=document.getElementById("app");
 const CACHE_KEY="zodiac-cache",SIGN_KEY="zodiac-my-sign";
-let token="",data=null,selected=localStorage.getItem(SIGN_KEY)||"",viewed="",jumped=false;
+let token="",data=null,selected=localStorage.getItem(SIGN_KEY)||"",viewed="",jumped=false,contextType="";
+// LIFF context 類型（utou 一對一/group 群組/room/none）：拿不到群組名稱，只記類型進觀看記錄
+const zodiacUrl=extra=>"/api/zodiac?context="+encodeURIComponent(contextType||"none")+(extra?"&"+extra:"");
 const esc=s=>String(s||"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path,method,body){
   const r=await fetch(path,{method:method||"GET",
@@ -127,7 +129,7 @@ function render(){
   ${data.isManager?managerHtml():""}
   <section class="card"><h3>👀 觀看記錄${data.isManager?"（全部）":""}</h3>
     ${(data.views&&data.views.length)?data.views.map(v=>`<div class="viewRow">
-      <span>${esc(v.name||"我")}${v.sign?"・"+esc(v.sign):""}${v.period?"・"+esc(v.period):""}</span>
+      <span>${esc(v.name||"我")}${v.sign?"・"+esc(v.sign):""}${v.period?"・"+esc(v.period):""}${v.contextLabel?"・"+esc(v.contextLabel):""}</span>
       <span class="t">${esc(v.viewedAt)}</span></div>`).join("")
       :`<p>還沒有觀看記錄</p>`}</section>`;
   document.getElementById("share").disabled=false;
@@ -167,7 +169,7 @@ function bindManager(){
     }catch(e){alert("切換失敗："+e.message);b.disabled=false}
   });
   app.querySelectorAll("[data-view]").forEach(b=>b.onclick=async()=>{
-    try{data=await api("/api/zodiac?weeklyId="+b.dataset.view);cache();render();
+    try{data=await api(zodiacUrl("weeklyId="+b.dataset.view));cache();render();
       window.scrollTo({top:0,behavior:"smooth"});
     }catch(e){alert("讀取失敗："+e.message)}
   });
@@ -222,7 +224,7 @@ document.getElementById("mySign").onchange=e=>{
   if(token)api("/api/zodiac/sign","POST",{sign:id}).catch(()=>{});
 };
 async function reload(){
-  data=await api("/api/zodiac");
+  data=await api(zodiacUrl());
   if(data.mySign)selected=data.mySign;
   cache();render();
 }
@@ -243,7 +245,7 @@ async function importWeekly(updateId){
 function cache(){try{localStorage.setItem(CACHE_KEY,JSON.stringify(data))}catch(e){}}
 document.getElementById("share").onclick=async()=>{
   try{
-    if(!data||!data.shareFlex){data=await api("/api/zodiac");cache();render()}
+    if(!data||!data.shareFlex){data=await api(zodiacUrl());cache();render()}
     if(liff.isApiAvailable&&liff.isApiAvailable("shareTargetPicker")){
       const r=await liff.shareTargetPicker([{type:"flex",
         altText:data.shareAltText||"星座周報",contents:data.shareFlex}]);
@@ -259,10 +261,11 @@ document.getElementById("share").onclick=async()=>{
     try{const c=JSON.parse(localStorage.getItem(CACHE_KEY)||"null");
       if(c&&c.weekly){data=c;render()}}catch(e){} // 本機暫存先畫
     await liff.init({liffId:LIFF_ID});
+    try{contextType=(liff.getContext()||{}).type||""}catch(e){}
     if(!liff.isLoggedIn()){liff.login({redirectUri:location.href});return}
     token=liff.getIDToken()||"";
     if(!token)throw new Error("LINE 登入失敗，請重新開啟");
-    const fresh=await api("/api/zodiac");
+    const fresh=await api(zodiacUrl());
     data=fresh;
     if(fresh.mySign)selected=fresh.mySign; // D1 記住的優先，其次本機
     viewed=selected;jumped=false;

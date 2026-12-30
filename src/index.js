@@ -3002,6 +3002,8 @@ async function packingChecksFor(env, activityId, userId) {
 // 系統解析總覽/排行/12 星座存 D1 zodiac_weekly；沒匯入過先用內建本週種子。
 // v252：匯入新週舊資料保留（多列，is_active 標目前給大家看的那週，管理者可切換/更新所選週）；
 // 觀看記錄存 zodiac_views，LIFF 底部顯示。
+// v253：觀看記錄加記 LIFF context 類型（utou 一對一/group 群組/room 多人聊天室/
+// none 外部開啟，LIFF 拿不到群組名稱與 groupId，只能記類型）。
 // 各人選擇的星座存 D1 zodiac_prefs（userId）＋LIFF 本機暫存，下次開啟預設該星座。
 const ZODIAC_SIGNS = [
   ["aries","牡羊座","♈","3/21–4/19"],["taurus","金牛座","♉","4/20–5/20"],
@@ -3134,10 +3136,13 @@ async function ensureZodiacTables(env) {
       user_id TEXT PRIMARY KEY, sign_id TEXT NOT NULL, updated_at TEXT NOT NULL)`),
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS zodiac_views (
       id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, display_name TEXT,
-      weekly_id INTEGER, period TEXT, sign_id TEXT, viewed_at TEXT NOT NULL)`),
+      weekly_id INTEGER, period TEXT, sign_id TEXT, context_type TEXT, viewed_at TEXT NOT NULL)`),
   ]);
   // v252 舊表補 is_active（已存在會失敗，忽略）
   await env.DB.prepare("ALTER TABLE zodiac_weekly ADD COLUMN is_active INTEGER DEFAULT 0")
+    .run().catch(() => {});
+  // v253 舊表補 context_type（已存在會失敗，忽略）
+  await env.DB.prepare("ALTER TABLE zodiac_views ADD COLUMN context_type TEXT")
     .run().catch(() => {});
 }
 async function zodiacWeekly(env, weeklyId) {
@@ -8615,26 +8620,37 @@ export default {
           const pref = await env.DB.prepare(
             "SELECT sign_id FROM zodiac_prefs WHERE user_id=?")
             .bind(user.userId).first().catch(() => null);
-          // 觀看記錄：同人同週 10 分鐘內只記一筆，避免重整灌水
+          // 觀看記錄：同人同週同 context 類型 10 分鐘內只記一筆，避免重整灌水；
+          // context 類型由 LIFF getContext().type 傳入（拿不到群組名稱/ID，只記類型）
+          const ctxType = ["utou", "group", "room", "none", "square_chat"]
+            .includes(s(url.searchParams.get("context")))
+            ? s(url.searchParams.get("context")) : "";
           const lastView = await env.DB.prepare(
             `SELECT viewed_at FROM zodiac_views WHERE user_id=? AND weekly_id=?
-             ORDER BY id DESC LIMIT 1`).bind(user.userId, weekly.weeklyId || 0)
+             AND COALESCE(context_type,'')=? ORDER BY id DESC LIMIT 1`)
+            .bind(user.userId, weekly.weeklyId || 0, ctxType)
             .first().catch(() => null);
           if (!lastView || Date.now() - Date.parse(lastView.viewed_at) > 10 * 60 * 1000) {
             await env.DB.prepare(`INSERT INTO zodiac_views
-              (user_id,display_name,weekly_id,period,sign_id,viewed_at) VALUES (?,?,?,?,?,?)`)
+              (user_id,display_name,weekly_id,period,sign_id,context_type,viewed_at)
+              VALUES (?,?,?,?,?,?,?)`)
               .bind(user.userId, user.displayName || "", weekly.weeklyId || 0,
-                weekly.period || "", pref ? pref.sign_id : "", nowIso()).run().catch(() => {});
+                weekly.period || "", pref ? pref.sign_id : "", ctxType, nowIso())
+              .run().catch(() => {});
           }
           const viewRows = manager
-            ? await env.DB.prepare(`SELECT display_name,period,sign_id,viewed_at
+            ? await env.DB.prepare(`SELECT display_name,period,sign_id,context_type,viewed_at
                 FROM zodiac_views ORDER BY id DESC LIMIT 30`).all().catch(() => ({ results: [] }))
-            : await env.DB.prepare(`SELECT display_name,period,sign_id,viewed_at
+            : await env.DB.prepare(`SELECT display_name,period,sign_id,context_type,viewed_at
                 FROM zodiac_views WHERE user_id=? ORDER BY id DESC LIMIT 20`)
                 .bind(user.userId).all().catch(() => ({ results: [] }));
+          const ctxLabels = { utou: "一對一", group: "群組", room: "多人聊天室",
+            none: "外部開啟", square_chat: "社群" };
           const views = (viewRows.results || []).map((r) => ({
             name: r.display_name || "", period: r.period || "",
             sign: (ZODIAC_SIGNS.find((z) => z.id === r.sign_id) || {}).name || "",
+            contextType: r.context_type || "",
+            contextLabel: ctxLabels[r.context_type] || "",
             viewedAt: formatTaipei(r.viewed_at) }));
           let history = [];
           if (manager) {
