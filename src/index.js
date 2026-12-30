@@ -1380,7 +1380,8 @@ async function buildDayFlexCarousel(env,act,day){
  const first=()=>{const shown=items.slice(0,shownCount),hasTime=shown.some(x=>x.time);
   return{type:"bubble",size:"mega",body:{type:"box",layout:"vertical",paddingAll:"none",contents:[
    {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",background:{type:"linearGradient",angle:"45deg",startColor:accent,endColor:end},contents:[
-    {type:"text",text:`第 ${day} 天行程`,weight:"bold",size:"xl",color:"#FFFFFF",wrap:true},
+    {type:"box",layout:"horizontal",contents:[{type:"text",text:`第 ${day} 天行程`,weight:"bold",size:"xl",color:"#FFFFFF",wrap:true,flex:1},
+     {type:"text",text:"1/2",size:"xs",color:"#FFFFFF",flex:0,align:"end"}]},
     {type:"text",text:flexTxt(act.title,"旅行活動",80),size:"sm",color:"#FFFFFF",wrap:true},
     ...(dateOnly?[{type:"text",text:`🗓️ ${dateOnly}`,size:"xs",color:"#FFFFFF"}]:[])]},
    {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",contents:[
@@ -1388,7 +1389,8 @@ async function buildDayFlexCarousel(env,act,day){
      ...(hasTime?[{type:"box",layout:"vertical",width:"52px",flex:0,contents:[{type:"text",text:it.time||"・",size:"xs",color:it.time?accent:"#CCCCCC",weight:"bold"}]}]:[]),
      {type:"box",layout:"vertical",flex:1,contents:[{type:"text",text:flexTxt(it.name,"（行程）",60),size:"sm",wrap:true},
       ...(it.memo?[{type:"text",text:flexTxt(it.memo,"",60),size:"xs",color:"#888888",wrap:true,margin:"xs"}]:[])]},
-     ...(it.links.length?[{type:"text",text:it.links.map(linkIcon).join(""),size:"xs",flex:0}]:[]),
+     ...it.links.map(u=>cleanFlexUri(u)).filter(Boolean).map(u=>({type:"text",text:linkIcon(u),size:"sm",flex:0,margin:"sm",
+       action:{type:"uri",label:linkIcon(u),uri:u}})),
      ...(badge(pollFor(it))?[badge(pollFor(it))]:[])]}))
      :[{type:"text",text:"這天還沒有行程內容",size:"sm",color:"#888888"}]),
     ...(items.length>shown.length?[{type:"text",text:`…還有 ${items.length-shown.length} 項，點開查看`,size:"xs",color:"#888888",margin:"md"}]:[])]}
@@ -1399,23 +1401,33 @@ async function buildDayFlexCarousel(env,act,day){
    ...(it.memo?[{type:"text",text:flexTxt(it.memo,"",60),size:"xs",color:"#888888",wrap:true,margin:"xs"}]:[])]},
   ...(it.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).map(u=>({type:"text",text:linkIcon(u),size:"xs",color:"#2F7A72",weight:"bold",flex:0,margin:"sm",
    action:{type:"uri",label:linkIcon(u),uri:u}})),...(b?[b]:[])]});
- for(const [key,label,icon] of DAY_FLEX_CATS){
-  let catItems;
-  if(key==="stay"){catItems=[];for(let d=day;d>=1;d--){const st=dayFlexItems(act,d).filter(x=>x.category==="stay");
-   if(st.length){catItems=st.map(x=>({...x,fromDay:d,consecutive:d<day}));break}}}
-  else catItems=items.filter(x=>x.category===key);
-  catItems=catItems.filter(x=>x.links.length);
-  const catSugg=suggestions.filter(x=>x.category===key);
-  if(!catItems.length&&!catSugg.length)continue;
-  const contents=[{type:"text",text:flexTxt(act.title,"旅行活動",80),size:"xs",color:"#8a8a8a",wrap:true},
-   {type:"text",text:`${icon} ${label}・${dateLabel}`,weight:"bold",size:"lg",wrap:true,margin:"sm",color:accent}];
-  catItems.slice(0,8).forEach(it=>contents.push(row(it,it.consecutive?`（連住・第 ${it.fromDay} 天起）`:"",badge(pollFor(it)))));
-  if(catSugg.length){if(catItems.length)contents.push({type:"separator",margin:"lg"});
-   contents.push({type:"text",text:"💡 群友建議（依讚數排序）",size:"xs",color:"#D8572A",weight:"bold",margin:"md"});
-   catSugg.slice(0,8).forEach(sg=>{contents.push(row(sg,`（${sg.createdByName||"群友"}提供）👍 ${sg.likeCount}`,badge(pollSg(sg))));
-    if(sg.managerNote.trim())contents.push({type:"text",text:flexTxt(sg.managerNote,"",80),size:"xs",color:"#555555",wrap:true,margin:"xs"})})}
-  bubbles.push({type:"bubble",size:"mega",body:{type:"box",layout:"vertical",spacing:"sm",contents},footer:footer(key,label)});
- }
+ // v243：原本第二頁後分類卡不要，第二頁改個人建議點列表（空狀態提示可附 IG/FB/YT）
+ const linkLabel=(u)=>/instagram\.com/i.test(u)?"IG":/facebook\.com|fb\.com|fb\.watch/i.test(u)?"FB":
+  /youtube\.com|youtu\.be/i.test(u)?"YT":/threads\.(com|net)/i.test(u)?"🧵脆":
+  /maps\.app\.goo\.gl|google\.[^/]+\/maps|maps\.google\.|maps\.apple\.com/i.test(u)?"地圖":"連結";
+ const sgContents=[
+  {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",background:{type:"linearGradient",angle:"45deg",startColor:"#0A7E56",endColor:"#06C755"},contents:[
+   {type:"box",layout:"horizontal",contents:[{type:"text",text:"個人建議點",weight:"bold",size:"xl",color:"#FFFFFF",flex:1},
+    {type:"text",text:"2/2",size:"xs",color:"#FFFFFF",flex:0,align:"end"}]},
+   {type:"text",text:`第 ${day} 天${dateOnly?"・"+dateOnly:""}`,size:"sm",color:"#FFFFFF",wrap:true},
+   {type:"text",text:"大家推薦的地點／餐廳／風景",size:"xs",color:"#FFFFFF",wrap:true}]},
+  {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",contents: suggestions.length?[
+   ...suggestions.slice(0,10).flatMap(sg=>[
+    {type:"box",layout:"horizontal",spacing:"sm",margin:"md",contents:[
+     {type:"box",layout:"vertical",flex:1,contents:[
+      {type:"text",text:`★ ${flexTxt(sg.name,"（未命名）",50)}（${flexTxt(sg.createdByName,"群友",20)}）${sg.likeCount?" 👍 "+sg.likeCount:""}`,size:"sm",weight:"bold",wrap:true},
+      ...(sg.managerNote.trim()?[{type:"text",text:flexTxt(sg.managerNote,"",80),size:"xs",color:"#555555",wrap:true,margin:"xs"}]:[])]},
+     ...(badge(pollSg(sg))?[badge(pollSg(sg))]:[])]},
+    ...((sg.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).length?[{type:"box",layout:"horizontal",spacing:"md",margin:"xs",contents:
+      (sg.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).slice(0,5).map(u=>({type:"text",text:linkLabel(u),size:"xs",color:"#0A7E56",weight:"bold",flex:0,
+       action:{type:"uri",label:linkLabel(u),uri:u}}))}]:[])]),
+   ...(suggestions.length>10?[{type:"text",text:`…還有 ${suggestions.length-10} 個建議，點下方新增/查看`,size:"xs",color:"#888888",margin:"md"}]:[])]
+  :[{type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",borderColor:"#D1D5DB",borderWidth:"1px",cornerRadius:"md",contents:[
+     {type:"text",text:"還沒有人建議",size:"md",weight:"bold",align:"center",wrap:true},
+     {type:"text",text:"新增個人建議的地點／餐廳／風景名稱\n並可附 IG／FB／YT 的連結",size:"sm",color:"#6B7280",align:"center",wrap:true}]}]}];
+ bubbles.push({type:"bubble",size:"mega",body:{type:"box",layout:"vertical",paddingAll:"none",contents:sgContents},
+  footer:{type:"box",layout:"vertical",contents:[{type:"button",style:"primary",color:"#06C755",height:"sm",
+   action:{type:"uri",label:"＋ 新增個人建議",uri:liffUrl(env,`page=day&id=${encodeURIComponent(act.id)}&day=${day}&suggest=1`)}}]}});
  const carousel={type:"carousel",contents:bubbles.slice(0,10)};
  while(JSON.stringify(carousel).length>45000&&shownCount>10){shownCount-=5;carousel.contents[0]=first()}
  return carousel;
@@ -2810,7 +2822,7 @@ function commandQuickReply(cmds) {
     "/查星空": "🔭 查星空", "/日出": "🌅 日出", "/日落": "🌇 日落",
     "/打包檢查清單": "🎒 打包清單" };
   return { items: cmds.map((c) => ({ type: "action",
-    action: { type: "message", label: labels[c] || c, text: c } })) };
+    action: { type: "message", label: (c && c.label) || labels[c] || c, text: (c && c.text) || c } })) };
 }
 // 打包清單回覆下方排除自己（v242：天氣組 quick reply 不顯示當前指令）
 const PACKING_QUICK_REPLY = commandQuickReply(
@@ -2985,7 +2997,7 @@ const COMMAND_GENERAL = [
   ["/匿名照片", "匿名照片牆（/匿名板同義）"],
   ["/小飛機", "照片備份說明與查看"],
   ["/我的活動", "我參加/候補/分享/看過的活動"],
-  ["/行程", "未結束活動原文卡（日期近到遠）；/行程 2026/6 看該月、/行程11 看單一、/行程 第2天 看綁定活動單日行程"],
+  ["/行程", "未結束活動原文卡（日期近到遠）；/行程 2026/6 看該月、/行程11 看單一、/行程11 2 看第2天單日行程（含個人建議點）、/行程 第2天 看綁定活動單日行程"],
   ["/指令", "本說明"],
 ];
 const COMMAND_GROUP_ONLY = [
@@ -3215,6 +3227,18 @@ const QUERY_COMMANDS = ["/天氣","/潮汐","/拍星空","/日出","/日落","/�
 // v242：quick reply 排除當前指令（如 /天氣 下方不顯示天氣）；/行程<編號> 無排除、全顯示
 function queryQuickReply(exclude) {
   return commandQuickReply(QUERY_COMMANDS.filter((c) => c !== exclude));
+}
+// v243：/行程<編號> Flex 下方 quick reply 附第1天行程/第2天…（多日活動才有，
+// 送出 /行程11 2 單日卡）＋天氣組；LINE quick reply 上限 13 顆，天數最多列 7 天
+function tripQuickReply(act) {
+  const total = activityDayCount(act);
+  const num = (s(act && act.id).match(/(\d+)$/) || [])[1];
+  const days = (total > 1 && num)
+    ? Array.from({ length: Math.min(total, 7) }, (_, i) => ({
+        label: i === 0 ? "🗓️ 第1天行程" : `第${i + 1}天`,
+        text: `/行程${Number(num)} ${i + 1}` }))
+    : [];
+  return commandQuickReply([...days, ...QUERY_COMMANDS]);
 }
 // 拍星空處理中/結果卡 quick reply：/查星空 取回留底結果，同樣排除當前指令
 function galaxyQuickReply(exclude) {
@@ -4981,11 +5005,29 @@ async function handleLineWebhook(request, env, ctx) {
       // /行程 第2天、/當日行程＝保留舊單日卡（綁定群組）。到處可用，不依賴綁定（暫定）。
       const monthCmd = cmd.match(/^\/行程\s*(\d{4})\/(\d{1,2})$/);
       const tripCmd = cmd.match(/^\/行程\s*(\d{1,4})$/);
+      // v243：/行程11 2＝行程11 第 2 天單日行程（也可 /行程11 第2天）
+      const tripDayCmd = cmd.match(/^\/行程\s*(\d{1,4})\s+(\d{1,2})$/) ||
+        cmd.match(/^\/行程\s*(\d{1,4})\s*第\s*(\d{1,2})\s*天$/);
       const dayCmd = cmd.match(/^\/(?:行程|當日行程)(?:\s*第\s*(\d{1,2})\s*天)?$/);
-      if (monthCmd || tripCmd || dayCmd) {
+      if (monthCmd || tripCmd || tripDayCmd || dayCmd) {
         let boundAct = null;
         try {
           await ensureActivityOriginalColumn(env).catch(() => {});
+          if (tripDayCmd) {
+            const num = String(Number(tripDayCmd[1])), day = Number(tripDayCmd[2]);
+            const act = await getActivityRow(env, "trip" + num.padStart(3, "0")).catch(() => null);
+            if (!act) {
+              await replyLine(env, ev.replyToken, [{ type: "text",
+                text: `找不到行程${num}。輸入「/行程」看所有未結束活動。` }]);
+            } else if (!day || day > Math.max(1, activityDayCount(act))) {
+              await replyLine(env, ev.replyToken, [{ type: "text", text: `無第${day}天行程` }]);
+            } else {
+              await replyFlexOrText(env, ev.replyToken, `${tripNumberLabel(act)} 第 ${day} 天行程`,
+                await buildDayFlexCarousel(env, act, day),
+                `第 ${day} 天行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(act.id)}&day=${day}`)}`,
+                tripQuickReply(act));
+            }
+          } else if (true) {
           const explicitDay = dayCmd && (cmd.startsWith("/當日行程") || dayCmd[1]);
           if (explicitDay) {
             boundAct = await effectiveBoundActivity(env, ev);
@@ -4999,7 +5041,8 @@ async function handleLineWebhook(request, env, ctx) {
               } else {
                 await replyFlexOrText(env, ev.replyToken, `第 ${day} 天行程`,
                   await buildDayFlexCarousel(env, boundAct, day),
-                  `第 ${day} 天行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}&day=${day}`)}`);
+                  `第 ${day} 天行程\n${liffUrl(env, `page=day&id=${encodeURIComponent(boundAct.id)}&day=${day}`)}`,
+                  tripQuickReply(boundAct));
               }
             }
           } else if (tripCmd) {
@@ -5012,7 +5055,7 @@ async function handleLineWebhook(request, env, ctx) {
               await replyFlexOrText(env, ev.replyToken, `${tripNumberLabel(act)} ${s(act.title)}`.slice(0, 100),
                 originalFlexCarousel(env, [act]),
                 `${tripNumberLabel(act)} ${s(act.title)}\n${liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`)}`,
-                queryQuickReply());
+                tripQuickReply(act));
             }
           } else {
             let acts, title, emptyText;
@@ -5053,6 +5096,7 @@ async function handleLineWebhook(request, env, ctx) {
                     `${tripNumberLabel(a)} ${s(a.title)}\n${liffUrl(env, `page=detail&id=${encodeURIComponent(a.id)}`)}`).join("\n") }]);
               }
             }
+          }
           }
         } catch (e) {
           console.error("day command failed", String(e && e.message || e));
