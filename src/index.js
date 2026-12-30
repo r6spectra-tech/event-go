@@ -1406,7 +1406,7 @@ async function buildDayFlexCarousel(env,act,day){
    ...(it.memo?[{type:"text",text:flexTxt(it.memo,"",60),size:"xs",color:"#888888",wrap:true,margin:"xs"}]:[])]},
   ...(it.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).map(u=>({type:"text",text:linkIcon(u),size:"xs",color:"#2F7A72",weight:"bold",flex:0,margin:"sm",
    action:{type:"uri",label:linkIcon(u),uri:u}})),...(b?[b]:[])]});
- // v243/v244：第二頁個人建議點列表；有人建議才加第二頁，沒人只有第一頁＋新增按鈕與說明，連結與名稱同排
+ // v243/v244/v245：第二頁個人建議點列表；有人建議才加第二頁，沒人只有第一頁＋新增按鈕與說明，連結與名稱同排、👍讚數置最右
  const linkLabel=(u)=>/instagram\.com/i.test(u)?"IG":/facebook\.com|fb\.com|fb\.watch/i.test(u)?"FB":
   /youtube\.com|youtu\.be/i.test(u)?"YT":/threads\.(com|net)/i.test(u)?"🧵脆":
   /maps\.app\.goo\.gl|google\.[^/]+\/maps|maps\.google\.|maps\.apple\.com/i.test(u)?"地圖":"連結";
@@ -1418,13 +1418,15 @@ async function buildDayFlexCarousel(env,act,day){
    {type:"text",text:"大家推薦的地點／餐廳／風景",size:"xs",color:"#FFFFFF",wrap:true}]},
   {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",contents: suggestions.length?[
    ...suggestions.slice(0,10).map(sg=>(
-    {type:"box",layout:"horizontal",spacing:"sm",margin:"md",contents:[
+    {type:"box",layout:"horizontal",spacing:"sm",margin:"md",alignItems:"center",contents:[
      {type:"box",layout:"vertical",flex:1,contents:[
-      {type:"text",text:`★ ${flexTxt(sg.name,"（未命名）",50)}（${flexTxt(sg.createdByName,"群友",20)}）${sg.likeCount?" 👍 "+sg.likeCount:""}`,size:"sm",weight:"bold",wrap:true},
+      {type:"text",text:`★ ${flexTxt(sg.name,"（未命名）",50)}（${flexTxt(sg.createdByName,"群友",20)}）`,size:"sm",weight:"bold",wrap:true},
       ...(sg.managerNote.trim()?[{type:"text",text:flexTxt(sg.managerNote,"",80),size:"xs",color:"#555555",wrap:true,margin:"xs"}]:[])]},
      ...(sg.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).slice(0,5).map(u=>({type:"text",text:linkLabel(u),size:"xs",color:"#0A7E56",weight:"bold",flex:0,margin:"sm",
        action:{type:"uri",label:linkLabel(u),uri:u}})),
-     ...(badge(pollSg(sg))?[badge(pollSg(sg))]:[]) ]})),
+     ...(badge(pollSg(sg))?[badge(pollSg(sg))]:[]),
+     // v245：比讚手＋讚數置該排最右（連結之後），0 讚也顯示
+     {type:"text",text:`👍 ${sg.likeCount||0}`,size:"sm",flex:0,margin:"sm",align:"end",wrap:false}]})),
    ...(suggestions.length>10?[{type:"text",text:`…還有 ${suggestions.length-10} 個建議，點下方新增/查看`,size:"xs",color:"#888888",margin:"md"}]:[])]
   :[{type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",borderColor:"#D1D5DB",borderWidth:"1px",cornerRadius:"md",contents:[
      {type:"text",text:"還沒有人建議",size:"md",weight:"bold",align:"center",wrap:true},
