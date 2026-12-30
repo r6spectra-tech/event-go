@@ -2997,6 +2997,202 @@ async function packingChecksFor(env, activityId, userId) {
   return { checked: (results || []).filter((r) => Number(r.checked) === 1).map((r) => r.item_id),
     updatedAt: (results || []).reduce((m, r) => s(r.updated_at) > m ? s(r.updated_at) : m, "") };
 }
+// ---------- 星座周報（v251，/星座 指令不公開、不列入 /指令）----------
+// 每週由管理者在 LIFF 貼上整篇週報文字匯入（POST /api/zodiac/weekly），
+// 系統解析總覽/排行/12 星座存 D1 zodiac_weekly；沒匯入過先用內建本週種子。
+// 各人選擇的星座存 D1 zodiac_prefs（userId）＋LIFF 本機暫存，下次開啟預設該星座。
+const ZODIAC_SIGNS = [
+  ["aries","牡羊座","♈","3/21–4/19"],["taurus","金牛座","♉","4/20–5/20"],
+  ["gemini","雙子座","♊","5/21–6/21"],["cancer","巨蟹座","♋","6/22–7/22"],
+  ["leo","獅子座","♌","7/23–8/22"],["virgo","處女座","♍","8/23–9/22"],
+  ["libra","天秤座","♎","9/23–10/23"],["scorpio","天蠍座","♏","10/24–11/22"],
+  ["sagittarius","射手座","♐","11/23–12/21"],["capricorn","魔羯座","♑","12/22–1/19"],
+  ["aquarius","水瓶座","♒","1/20–2/18"],["pisces","雙魚座","♓","2/19–3/20"],
+].map(([id,name,emoji,dates]) => ({ id, name, emoji, dates }));
+const ZODIAC_SEED_TEXT = `【瑪法達星座運勢】 12.30~01.05
+狂飆之年　歲歲平安
+
+送別馬年舊歲、迎接羊年新春。以三大吉兆與三大警訊來勢洶洶的本週，歲星、金星、水星、太陽與土星赫然在列的衝擊，有震撼、有救贖。歲末年初超級好運與危險星兆交織，一波接著一波，是一段既焦慮又寄予希望的「魔羯月」。魔羯座星象氛圍的發憤圖強與梅花精神，將為新年度的第一週帶來堅韌與向上的力量。
+
+六大星象事件有：
+
+1. 12月30日：「太陽╱火星三合」（決策果斷）；「太陽╱土星角衝」（壓力測試）；「水星╱土星角衝」（交通障礙）
+
+2. 12月31日：「太陽╱水星合相」（設定目標）；「水星╱火星三合」（高效交流）* 跨年到1月2日
+
+3. 01月03日：「金星╱歲星角衝」（低估風險）
+
+本週星兆兩大主軸是；「歲星負效應」與「土星負效應」的共伴隱憂；與大吉兆「太陽╱水星合相」（日水合）的即時救援。象徵意義上，這是一段危機與黑天鵝叢生，卻也自有解套契機的狂飆時節。記得繫好安全帶，搭上這班雲霄飛車之旅！
+
+值得一提的是，2027年1月1日在數字靈數上的特殊意義。就年分數字而言，2027年是個年分數字為11（2 + 0 + 2 + 7）的非常年。元旦日在日曆上的呈現為： 1╱1╱11，象徵意義上，被視為是個新世紀的入口，預告未來一年註定不平凡、也不平靜的全新展望。
+
+財經方面，本週進入新春假期，由於元旦休市，市場流動性降低。開春後在「魔羯月」的審慎理財氛圍與歲星的負效應雙重壓力下，市場風險偏好降低。新春開盤，美國FED將端出新年度的利率政策，利率調整幅度與方向勢將影響走勢。向來樂觀可期的「元月效應」恐不如往年。投資人宜保守因應。
+
+就個別星座而言，「魔羯月」橫跨新舊兩年的本週，星象吉兆與警訊平分秋色。得意榜諸星再度大洗牌。當運王由雙子座接棒。接連兩波幸運星兆助攻，歲末年初愛情、家庭、工作與財富同步看好，身價漲停，瘋狂與理性共存。
+
+運勢亞軍是獅子座。擁有命星與水星合相超級祝福的他們，還有戰星的強大火力支持，假前就埋下幸運伏筆，只待新春返工大展身手；運勢季軍則為處女座。命星接連和太陽、火星呈大吉合相，又正逢愛情與財富開花結果的旺季，年節心情滿足。
+
+本週要小心運勢稍嫌逆風的是魔羯、天秤與金牛座。
+
+星座排行
+
+雙子座：鶴立雞群、眾星拱月、名不虛傳（亮點最多）
+
+獅子座：名不虛傳、一本萬利、以小搏大（回報最大）
+
+處女座：財神上門、供不應求、不虛此行（財運最佳）
+
+牡羊座：蒸蒸日上、高手如雲、相得益彰（事業最順）
+
+愛情運：★★★★☆ 金錢運：★★★☆ 事業運：★★★☆（★★★★★為滿分）
+
+牡羊座♈
+互通有無，彼此成就。命星先後與太陽、水星呈吉兆的這段日子，跨年開春工作、情感同喜，幸福進階。不只情感共鳴度高、事業貴人運與順遂度變強，還將有若干簽約結盟等合作邀約上門。爭議有解，共識達成。是確定長期夥伴關係、彼此相得益彰的開年事業第一利多。跨年慶祝利定情、約會或簽約等事。開銷增。愛情是一種知心共鳴。
+
+金牛座♉
+收假收心，回歸現實。命星與歲星角衝的這段期間，在歲末年初的幸福來去中，心情有些複雜。跨年慶祝儘管儀式感不重，有家人、好友相伴不寂寞。新春假期將充分享受居家平順與天倫之樂，溫馨感拉滿。只是年後回到工作崗位得馬上面對紮紮實實的硬仗，若干情緒有待消化。小心寂寞恐懼症。購買力增，物超所值。愛情是一種眷戀不捨。
+
+雙子座♊
+滿手好牌，運用自如。命星在歲末開年接連與歲、火兩星呈大吉兆的這段日子，生涯與情感火力滿格，強勢作為一路從年底延燒到年初。是開年之初即擁有好戰體質的強者。懂得善用籌碼強勢壓制，必要時也能釋出善意、策略妥協。有鐵拳出手、擦亮招牌、取得上風或競合成功等機遇，年後更將以年度事業「合作月」開季，開創一頁榮景。事業開高走高、軟硬兼施，享有高度主導，卻也不讓妥協毫無空間。假後返工將主持重大合作計畫，沒有暖身期。投資運看旺，財富感增。愛情是一種幸福飽和。
+
+巨蟹座♋
+順心如意，樂在當下。卸下壓力身心放鬆的這段日子，藉著假期之便把工作放一邊，好好享受居家生活的小確幸是最大樂事。刻意降低跨年節目的無效社交，把時間留給自己與至親，三五好友小聚談心，簡單而滿足。親子與夥伴關係大有增進。假後返工立即進入狀況，照表操課、不做薪水小偷。財旺，有驚喜大紅包。愛情是小橋流水。
+
+獅子座♌
+新春奏凱，通路大開。命星接連與火、水兩星呈大吉相的這段日子，憑藉超強行動力與人際串聯力，歲末年初之際可望藉著社交人脈網引見，一舉打通任督二脈，直闖事業禁區與全新版圖。新春假期好友相約同樂，志同道合、物以類聚，公事私事一併解決。開年復工則是立馬火力全開、發動攻勢，將以心血力作、高分貝決定或重量級計畫高調現身。舞台已搭、萬事俱備，登台亮相時機到了。跨年節目精彩、應接不暇。年後上工即傳喜訊。紅包收送滿意，投資理財大有斬獲。愛情是一杯超濃咖啡。
+
+處女座♍
+吉兆成雙，開春迎喜。歲末年初即以命星與日、火兩星的雙吉兆接踵而來的這段日子，福星高照，連番大好消息在年底到新春傾囊而出。懂得借勢造勢，更懂得當機立斷接住機會。不僅延續耶誕假期以來的超強氣勢，也讓新年假期顯得喜氣洋洋、高潮迭起。紅包年禮進帳多，帶財運雖強，年節開銷也不小。收支相抵。愛情是不隨季節遷徙的留鳥。
+
+天秤座♎
+天降大任，義無反顧。命星與歲星角衝的這段期間，歲末年初有著無法卸下的責任與包袱。是榮幸也是承擔。作為開年第一個月亮入駐的星座，從年底到開年一路跑在眾人之前，象徵意義十足。預告著全新年度所有成敗功過都得概括承擔的運勢布局。假後上工立馬進入多軌並行模式，戰線拉長、觸及面廣。財運平平。愛情是一種雲淡風輕。
+
+天蠍座♏
+審時度勢，收放自如。有靜有動、逍遙自在的這段日子，歲末年初處於壓力真空，無事一身輕，最能品味假期悠閒。不少人將藉美食療癒、宗教儀式、好友跨年或山林之旅洗心。假期不急著排滿節目，選擇整理心情、為來年生涯預作規劃。年後開工很快進入衝刺模式，業務開發、專業品質樣樣到位。年後恐有大額開銷。愛情是朦朧中的美麗。
+
+射手座♐
+勤耕不輟，安之若素。命星與金星角衝的這段期間，作為人生勝利組常客，這回少了平日經常視為理所當然的僥倖，歲末年初得靠血肉之軀、確確實實感受現實重量。好在良師益友不少，平日累積功德也尚可，個人實力與工作態度都足以應付。年後返工，事業競爭力不只領先同儕，也打開另一扇大門。財運不如預期。愛情是一種幸福覺醒。
+
+魔羯座♑
+厚德載物，不負眾望。命星相繼與日、水兩星角衝的這段期間，恐遇幾起尷尬，越理越亂、忙成一個寂寞。儘管如此，自律感使然，能在眾人狂歡之際維持理智清醒，認真為來年規劃目標與計畫，新年新願實現率強。跨年假期有家族團聚、好友餐敘或休憩安排，高朋滿座、與友同歡。投資理財動機雖強，機運不如預期。愛情是一個承諾的重量。
+
+水瓶座♒
+新春新象，志在千里。驛馬星動的這段期間，奔波遠行、拜會互訪或出國度假等活動里程數大增，越動越旺。不少人可能因此在旅途、社交、考場、餐敘或假期邂逅有用人脈與商機，為日後生涯晉升留下伏筆。年初事業順遂、對未來充滿鬥志，很適合設定職涯高標，勇敢追夢。實現率不低。不可劃地自限。財運看好。愛情是一種無重力飛翔。
+
+雙魚座♓
+嚴格自律，有志必成。能堪重任、鞠躬盡瘁的這段期間，歲末年初正值個人事業轉型與情感深化的關鍵期。工作、情感默默同步進化，短短一個假期，再回來有可能出現令人驚喜的華麗變化。跨年期間不少人有望在節慶的催化下互許終身。年後上工發揮即戰力，引進生力軍、開拓新版圖或贏得好口碑。正偏財皆旺。愛情是擁有彼此即是一切。`;
+function parseZodiacWeekly(raw) {
+  const text = s(raw).replace(/\r\n?/g, "\n").trim();
+  const lines = text.split("\n").map((x) => x.trim());
+  const nonEmpty = lines.filter(Boolean);
+  const title = nonEmpty[0] || "星座周報";
+  const period = (title.match(/\d{1,2}[./]\d{1,2}\s*[~～-]\s*\d{1,2}[./]\d{1,2}/) || [""])[0];
+  const headline = nonEmpty[1] && !ZODIAC_SIGNS.some((z) => nonEmpty[1].startsWith(z.name))
+    ? nonEmpty[1] : "";
+  const rankIdx = lines.findIndex((x) => x === "星座排行" || x.startsWith("星座排行"));
+  const signHead = (line) => ZODIAC_SIGNS.find((z) =>
+    line === z.name || line === z.name + z.emoji || line.startsWith(z.name + z.emoji));
+  const firstSignIdx = lines.findIndex((x) => signHead(x) && x.length <= 8);
+  const overviewEnd = rankIdx >= 0 ? rankIdx : (firstSignIdx >= 0 ? firstSignIdx : lines.length);
+  const overview = lines.slice(headline ? 2 : 1, overviewEnd).join("\n")
+    .split(/\n{2,}/).map((x) => x.replace(/\n/g, "").trim()).filter(Boolean);
+  const cautionPara = overview.find((p) => p.includes("逆風") || p.includes("要小心")) || "";
+  const ranking = [];
+  let stars = "";
+  if (rankIdx >= 0) {
+    for (const line of lines.slice(rankIdx + 1, firstSignIdx >= 0 ? firstSignIdx : lines.length)) {
+      if (!line) continue;
+      if (line.includes("愛情運") && line.includes("★")) { stars = line; continue; }
+      const m = line.match(/^(.{2,4}座)[：:]\s*(.+)$/);
+      if (m) {
+        const note = (m[2].match(/（([^）]+)）\s*$/) || [])[1] || "";
+        ranking.push({ sign: m[1], text: m[2].replace(/（[^）]+）\s*$/, "").trim(), note });
+      }
+    }
+  }
+  const signs = ZODIAC_SIGNS.map((z) => ({ ...z, tagline: "", body: "" }));
+  let cur = null;
+  for (const line of lines) {
+    const head = line.length <= 8 ? signHead(line) : null;
+    if (head) { cur = signs.find((z) => z.id === head.id); continue; }
+    if (cur && line) cur.body += (cur.body ? "\n" : "") + line;
+  }
+  for (const z of signs) {
+    const first = z.body.split("。")[0] || "";
+    if (first && first.length <= 30) z.tagline = first;
+  }
+  return { title, period, headline, overview, caution: cautionPara, ranking, stars, signs };
+}
+async function ensureZodiacTables(env) {
+  await env.DB.batch([
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS zodiac_weekly (
+      id INTEGER PRIMARY KEY, raw_text TEXT NOT NULL, parsed_json TEXT NOT NULL,
+      updated_by TEXT, updated_at TEXT NOT NULL)`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS zodiac_prefs (
+      user_id TEXT PRIMARY KEY, sign_id TEXT NOT NULL, updated_at TEXT NOT NULL)`),
+  ]);
+}
+async function zodiacWeekly(env) {
+  await ensureZodiacTables(env);
+  const row = await env.DB.prepare(
+    "SELECT parsed_json,updated_at FROM zodiac_weekly WHERE id=1").first().catch(() => null);
+  if (row && row.parsed_json) {
+    try { return { ...JSON.parse(row.parsed_json), updatedAt: row.updated_at }; } catch {}
+  }
+  const parsed = parseZodiacWeekly(ZODIAC_SEED_TEXT);
+  await env.DB.prepare(`INSERT OR IGNORE INTO zodiac_weekly
+    (id,raw_text,parsed_json,updated_by,updated_at) VALUES (1,?,?,?,?)`)
+    .bind(ZODIAC_SEED_TEXT, JSON.stringify(parsed), "seed", nowIso()).run().catch(() => {});
+  return { ...parsed, updatedAt: "" };
+}
+function zodiacLiffUrl(env) {
+  const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+  return `https://liff.line.me/${liffId}/zodiac.html`;
+}
+function zodiacFlex(env, weekly) {
+  const txt = (text, o) => Object.assign({ type: "text", text, wrap: true }, o || {});
+  const medals = ["🥇","🥈","🥉","⭐"];
+  const body = [
+    txt("🏆 本週星座排行", { weight: "bold", size: "md", color: "#4C1D95" }),
+    ...(weekly.ranking || []).map((r, i) => ({
+      type: "box", layout: "horizontal", spacing: "sm", margin: "sm",
+      contents: [
+        txt(medals[i] || "⭐", { size: "md", flex: 0 }),
+        { type: "box", layout: "vertical", flex: 1, contents: [
+          txt(`${r.sign}${r.note ? "（" + r.note + "）" : ""}`,
+            { weight: "bold", size: "sm", color: "#111827" }),
+          txt(r.text, { size: "xs", color: "#6B7280" }),
+        ] },
+      ],
+    })),
+  ];
+  if (weekly.caution) body.push(
+    { type: "separator", margin: "md" },
+    txt("⚠️ " + weekly.caution, { size: "sm", color: "#92400E", margin: "md" }));
+  if (weekly.stars) body.push(txt(weekly.stars, { size: "xs", color: "#6B7280", margin: "sm" }));
+  return { type: "bubble", size: "mega",
+    header: { type: "box", layout: "vertical", backgroundColor: "#2E1065",
+      paddingAll: "16px", contents: [
+        txt("🔮 星座周報" + (weekly.period ? "　" + weekly.period : ""),
+          { size: "xs", weight: "bold", color: "#C4B5FD" }),
+        txt(weekly.headline || weekly.title, { size: "lg", weight: "bold",
+          color: "#FFFFFF", margin: "xs" }),
+        txt(weekly.title, { size: "xxs", color: "#DDD6FE", margin: "xs" }),
+      ] },
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: body },
+    footer: { type: "box", layout: "vertical", spacing: "sm", contents: [
+      { type: "button", style: "primary", color: "#6D28D9", height: "sm",
+        action: { type: "uri", label: "看我的星座運勢", uri: zodiacLiffUrl(env) } },
+      txt("點開選你的星座，下次開啟會記住；也可分享給群組／好友",
+        { size: "xxs", color: "#6B7280", align: "center" }),
+    ] } };
+}
+function zodiacText(env, weekly) {
+  return `🔮 星座周報 ${weekly.period}\n${weekly.headline}\n` +
+    (weekly.ranking || []).map((r, i) => `${i + 1}. ${r.sign}：${r.text}${r.note ? "（" + r.note + "）" : ""}`).join("\n") +
+    (weekly.caution ? `\n⚠️ ${weekly.caution}` : "") +
+    `\n看我的星座運勢：${zodiacLiffUrl(env)}`;
+}
 const COMMAND_GENERAL = [
   ["阿清旅遊", "進行中活動；加編號看單一活動（阿清旅遊11）；加年月看該月活動（阿清旅遊 2026/2）"],
   ["/報到", "上車報到"],
@@ -5504,6 +5700,21 @@ async function handleLineWebhook(request, env, ctx) {
       }
       // /打包檢查清單（v236，/檢查清單 /確認清單 同義，可加活動編號）：
       // 綁定群組用該活動；一對一用指定編號/測試活動/最近進行中活動。
+      // /星座（v251，不公開、不列入 /指令；/星座周報 同義）：回本週排行 Flex，
+      // 點開 LIFF 選星座（記住選擇），群組/一對一都可用、不需綁定活動。
+      if (cmd === "/星座" || cmd === "/星座周報") {
+        try {
+          const weekly = await zodiacWeekly(env);
+          await replyFlexOrText(env, ev.replyToken,
+            ("星座周報 " + weekly.period).slice(0, 100),
+            zodiacFlex(env, weekly), zodiacText(env, weekly));
+        } catch (e) {
+          console.error("zodiac command failed", String(e && e.message || e));
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: "🔮 星座周報讀取失敗，請稍後再輸入 /星座。" }]);
+        }
+        continue;
+      }
       const packingCmd = cmd.match(/^\/(?:打包檢查清單|檢查清單|確認清單)\s*(\d{1,4})?$/);
       if (packingCmd) {
         try {
@@ -8312,6 +8523,48 @@ export default {
       const seg = path.split("/").filter(Boolean); // ["api", ...]
       const id = seg[1] === "activities" && seg[2] ? decodeURIComponent(seg[2]) : null;
       if (id && seg[3] === "bbq-teams") return await handleBbq(request, env, id, seg, method, body);
+      // 星座周報 LIFF（v251）：GET 取本週週報＋我的星座＋分享 Flex；
+      // POST /sign 記住選擇（userId）；POST /weekly 管理者貼整篇匯入新一週。
+      if (seg[1] === "zodiac" && (seg.length === 2 || seg.length === 3)) {
+        const user = await authenticate(request, env);
+        await ensureZodiacTables(env);
+        if (seg.length === 3 && seg[2] === "sign" && method === "POST") {
+          const sign = ZODIAC_SIGNS.find((z) => z.id === s(body && body.sign));
+          if (!sign) throw new ApiError(400, "星座不正確");
+          await env.DB.prepare(`INSERT INTO zodiac_prefs (user_id,sign_id,updated_at)
+            VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+            sign_id=excluded.sign_id,updated_at=excluded.updated_at`)
+            .bind(user.userId, sign.id, nowIso()).run();
+          return json({ ok: true, mySign: sign.id });
+        }
+        if (seg.length === 3 && seg[2] === "weekly" && method === "POST") {
+          if (!await isManagerUser(env, user.userId).catch(() => false))
+            throw new ApiError(403, "匯入星座周報僅管理者可用");
+          const raw = s(body && body.text).trim();
+          const parsed = parseZodiacWeekly(raw);
+          const found = parsed.signs.filter((z) => z.body).length;
+          if (raw.length < 200 || found < 10)
+            throw new ApiError(400, `解析不到完整週報（找到 ${found}/12 個星座），請貼整篇原文`);
+          await env.DB.prepare(`INSERT INTO zodiac_weekly
+            (id,raw_text,parsed_json,updated_by,updated_at) VALUES (1,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET raw_text=excluded.raw_text,
+            parsed_json=excluded.parsed_json,updated_by=excluded.updated_by,
+            updated_at=excluded.updated_at`)
+            .bind(raw, JSON.stringify(parsed), user.userId, nowIso()).run();
+          return json({ ok: true, weekly: parsed, found });
+        }
+        if (seg.length === 2 && method === "GET") {
+          const weekly = await zodiacWeekly(env);
+          const pref = await env.DB.prepare(
+            "SELECT sign_id FROM zodiac_prefs WHERE user_id=?")
+            .bind(user.userId).first().catch(() => null);
+          return json({ weekly, mySign: pref ? pref.sign_id : "",
+            isManager: await isManagerUser(env, user.userId).catch(() => false),
+            shareAltText: ("星座周報 " + weekly.period).slice(0, 100),
+            shareFlex: zodiacFlex(env, weekly) });
+        }
+        throw new ApiError(404, "找不到這個端點");
+      }
       // 打包清單 LIFF 各人勾選（v236）：身分以 LINE ID token 為準，
       // 進度依 activity+userId 存 D1，互不影響；item_id 只接受系統產生清單內項目。
       if (id && seg[3] === "packing" && seg.length === 4 && (method === "GET" || method === "POST")) {

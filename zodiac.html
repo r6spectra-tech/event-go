@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>星座周報</title>
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<style>
+*{box-sizing:border-box}body{font-family:-apple-system,"PingFang TC","Noto Sans TC",sans-serif;background:#0F0A24;color:#F5F3FF;margin:0;padding:14px 14px 104px}
+.top{display:flex;align-items:center;gap:10px;margin:2px 2px 14px}.orb{width:42px;height:42px;border-radius:50%;border:1px solid #6D28D9;background:#1E1545;display:grid;place-items:center;font-size:20px}
+.top h1{font-size:1.08rem;margin:0}.top .sub{color:#A78BFA;font-size:.8rem;margin-top:2px}
+.hero{background:linear-gradient(135deg,#2E1065,#4C1D95);border:1px solid #6D28D9;border-radius:22px;padding:18px;margin-bottom:14px}
+.badge{display:inline-block;background:rgba(255,255,255,.14);color:#DDD6FE;border-radius:999px;padding:4px 12px;font-weight:700;font-size:.85rem}
+.hero h2{font-size:1.5rem;line-height:1.35;margin:12px 0 6px}.hero .src{color:#C4B5FD;font-size:.85rem}
+.card{background:#1A1238;border:1px solid #32235E;border-radius:20px;padding:18px;margin-bottom:14px}
+.card h3{margin:0 0 12px;font-size:1.05rem;color:#DDD6FE}
+.card p{line-height:1.75;color:#EDE9FE;margin:0 0 12px}.card p:last-child{margin-bottom:0}
+.rank{display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid #2A1D52}.rank:last-child{border-bottom:0}
+.rank .medal{font-size:1.25rem;flex:none}.rank b{color:#FDE68A}.rank .note{color:#A78BFA;font-size:.82rem}
+.rank .txt{color:#CBD5E1;font-size:.92rem;margin-top:2px;line-height:1.5}
+.caution{background:#2A1D0D;border:1px solid #92400E;color:#FDE68A;border-radius:16px;padding:14px 16px;line-height:1.65;margin-bottom:14px}
+.stars{color:#A78BFA;text-align:center;font-size:.9rem;margin:4px 0 14px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.cell{background:#1A1238;border:1px solid #32235E;border-radius:16px;padding:14px 4px;text-align:center;color:#EDE9FE;cursor:pointer}
+.cell .e{font-size:1.5rem}.cell .n{font-weight:800;margin-top:4px;font-size:.95rem}.cell .d{color:#8B7BC7;font-size:.72rem;margin-top:2px}
+.cell.on{background:#6D28D9;border-color:#A78BFA}.cell.on .d{color:#DDD6FE}
+/* 置頂橫排：捲過星座列表後只剩這一排固定上方，選中的置中、可左右拉選 */
+.bar{position:sticky;top:0;z-index:6;display:flex;gap:8px;overflow-x:auto;padding:12px 2px;scrollbar-width:none;background:#0F0A24;margin:0 -14px;padding-left:14px;padding-right:14px}
+.bar::-webkit-scrollbar{display:none}
+.chip{flex:none;border:1px solid #32235E;background:#1A1238;color:#EDE9FE;border-radius:999px;padding:9px 14px;font-size:.95rem;font-weight:700;cursor:pointer}
+.chip.on{background:#FBBF24;color:#111827;border-color:#FBBF24}
+.detail{scroll-margin-top:76px}
+.detail .head{display:flex;align-items:center;gap:12px;margin-bottom:10px}
+.detail .big{font-size:2.4rem}.detail h2{margin:0;font-size:1.5rem}
+.detail .dates{color:#A78BFA;font-size:.85rem;margin-top:2px}
+.tagline{display:inline-block;background:#3A2E0D;color:#FCD34D;border:1px solid #8A6D1F;border-radius:999px;padding:5px 14px;font-weight:800;margin-bottom:12px}
+.saved{color:#A78BFA;font-size:.82rem;text-align:center;margin:2px 0 12px}
+.msg{background:#1A1238;border:1px solid #32235E;border-radius:16px;padding:16px;line-height:1.6}.err{color:#FCA5A5}
+textarea{width:100%;min-height:130px;background:#0F0A24;color:#EDE9FE;border:1px solid #32235E;border-radius:14px;padding:12px;font-size:.95rem}
+.footer{position:fixed;left:0;right:0;bottom:0;background:rgba(15,10,36,.97);border-top:1px solid #32235E;padding:12px 14px calc(12px + env(safe-area-inset-bottom))}
+.footer button{width:100%;border:0;border-radius:16px;padding:16px;font-size:1.05rem;font-weight:900;background:#6D28D9;color:#fff}
+.footer button:disabled{opacity:.5}
+.importBtn{width:100%;border:0;border-radius:14px;padding:14px;font-size:1rem;font-weight:900;background:#06C755;color:#fff;margin-top:10px}
+</style>
+</head>
+<body>
+<div class="top"><div class="orb">🔮</div><div><h1>星座周報</h1><div class="sub">● 選你的星座，下次開啟會記住</div></div></div>
+<div id="app"><div class="msg">載入星座周報中…</div></div>
+<div class="footer"><button id="share" disabled>分享星座周報給群組／好友</button></div>
+<script>
+const LIFF_ID="2008568136-hwE2jXK5";
+const app=document.getElementById("app");
+const CACHE_KEY="zodiac-cache",SIGN_KEY="zodiac-my-sign";
+let token="",data=null,selected=localStorage.getItem(SIGN_KEY)||"";
+const esc=s=>String(s||"").replace(/[&<>\"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function api(path,method,body){
+  const r=await fetch(path,{method:method||"GET",
+    headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},
+    body:body?JSON.stringify(body):undefined});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(d.error||("失敗 "+r.status));
+  return d;
+}
+function signs(){return data.weekly.signs||[]}
+function current(){return signs().find(z=>z.id===selected)||signs()[0]}
+function render(){
+  const w=data.weekly,cur=current();selected=cur.id;
+  const medals=["🥇","🥈","🥉","⭐"];
+  app.innerHTML=`
+  <section class="hero"><span class="badge">🔮 星座周報 ${esc(w.period)}</span>
+    <h2>${esc(w.headline||w.title)}</h2><div class="src">${esc(w.title)}</div></section>
+  <section class="card"><h3>🏆 本週星座排行</h3>
+    ${(w.ranking||[]).map((r,i)=>`<div class="rank"><div class="medal">${medals[i]||"⭐"}</div>
+      <div><b>${esc(r.sign)}</b>${r.note?` <span class="note">（${esc(r.note)}）</span>`:""}
+      <div class="txt">${esc(r.text)}</div></div></div>`).join("")}</section>
+  ${w.caution?`<div class="caution">⚠️ ${esc(w.caution)}</div>`:""}
+  ${w.stars?`<div class="stars">${esc(w.stars)}</div>`:""}
+  <section class="card"><h3>🌌 本週總覽</h3>
+    ${(w.overview||[]).map(p=>`<p>${esc(p)}</p>`).join("")}</section>
+  <section class="card"><h3>✨ 選你的星座</h3><div class="grid">
+    ${signs().map(z=>`<button class="cell ${z.id===selected?"on":""}" data-sign="${z.id}">
+      <div class="e">${z.emoji}</div><div class="n">${esc(z.name)}</div>
+      <div class="d">${esc(z.dates)}</div></button>`).join("")}</div></section>
+  <div class="bar" id="bar">${signs().map(z=>
+    `<button class="chip ${z.id===selected?"on":""}" data-sign="${z.id}">${z.emoji} ${esc(z.name)}</button>`).join("")}</div>
+  <section class="card detail" id="detail">
+    <div class="head"><div class="big">${cur.emoji}</div>
+      <div><h2>${esc(cur.name)}</h2><div class="dates">${esc(cur.dates)}・${esc(w.period)}</div></div></div>
+    ${cur.tagline?`<div class="tagline">${esc(cur.tagline)}</div>`:""}
+    ${String(cur.body||"").split("\n").filter(Boolean).map(p=>`<p>${esc(p)}</p>`).join("")}
+  </section>
+  <div class="saved">✓ 已記住「${esc(cur.name)}」，下次開啟預設顯示這個星座</div>
+  ${data.isManager?`<section class="card"><h3>🛠️ 管理者：匯入新一週周報</h3>
+    <p>把整篇週報文字貼上來（總覽＋排行＋12 星座），送出後取代目前這週。</p>
+    <textarea id="importText" placeholder="貼上整篇星座周報…"></textarea>
+    <button class="importBtn" id="importBtn">匯入這週周報</button></section>`:""}`;
+  app.querySelectorAll("[data-sign]").forEach(b=>b.onclick=()=>select(b.dataset.sign,true));
+  const imp=document.getElementById("importBtn");
+  if(imp)imp.onclick=importWeekly;
+  document.getElementById("share").disabled=false;
+  centerChip(false);
+}
+function centerChip(smooth){
+  const chip=app.querySelector(".chip.on");
+  if(chip)chip.scrollIntoView({behavior:smooth?"smooth":"auto",inline:"center",block:"nearest"});
+}
+function select(id,scroll){
+  if(!signs().some(z=>z.id===id))return;
+  selected=id;
+  try{localStorage.setItem(SIGN_KEY,id)}catch(e){}
+  render();centerChip(true);
+  if(scroll){const d=document.getElementById("detail");
+    if(d)d.scrollIntoView({behavior:"smooth",block:"start"});}
+  // 記到 D1（換手機/清暫存也記得）；失敗不擋閱讀，本機已先記
+  if(token)api("/api/zodiac/sign","POST",{sign:id}).catch(()=>{});
+}
+async function importWeekly(){
+  const text=document.getElementById("importText").value.trim();
+  if(!text){alert("請先貼上整篇週報");return}
+  const btn=document.getElementById("importBtn");btn.disabled=true;btn.textContent="匯入中…";
+  try{
+    const d=await api("/api/zodiac/weekly","POST",{text});
+    data.weekly=d.weekly;
+    const fresh=await api("/api/zodiac");
+    data=fresh;cache();render();
+    alert("已匯入新一週周報（"+d.found+"/12 個星座）");
+    window.scrollTo({top:0,behavior:"smooth"});
+  }catch(e){alert("匯入失敗："+e.message);btn.disabled=false;btn.textContent="匯入這週周報"}
+}
+function cache(){try{localStorage.setItem(CACHE_KEY,JSON.stringify(data))}catch(e){}}
+document.getElementById("share").onclick=async()=>{
+  try{
+    if(!data||!data.shareFlex){data=await api("/api/zodiac");cache();render()}
+    if(liff.isApiAvailable&&liff.isApiAvailable("shareTargetPicker")){
+      const r=await liff.shareTargetPicker([{type:"flex",
+        altText:data.shareAltText||"星座周報",contents:data.shareFlex}]);
+      if(r)alert("已分享星座周報");
+    }else{
+      await navigator.clipboard.writeText(`https://liff.line.me/${LIFF_ID}/zodiac.html`);
+      alert("此環境不支援 LINE 分享，已複製周報連結");
+    }
+  }catch(e){if(e&&e.name!=="AbortError")alert("分享失敗："+(e.message||e))}
+};
+(async()=>{
+  try{
+    try{const c=JSON.parse(localStorage.getItem(CACHE_KEY)||"null");
+      if(c&&c.weekly){data=c;render()}}catch(e){} // 本機暫存先畫
+    await liff.init({liffId:LIFF_ID});
+    if(!liff.isLoggedIn()){liff.login({redirectUri:location.href});return}
+    token=liff.getIDToken()||"";
+    if(!token)throw new Error("LINE 登入失敗，請重新開啟");
+    const fresh=await api("/api/zodiac");
+    data=fresh;
+    if(fresh.mySign)selected=fresh.mySign; // D1 記住的優先，其次本機
+    try{localStorage.setItem(SIGN_KEY,selected)}catch(e){}
+    cache();render();
+  }catch(e){
+    if(!data)app.innerHTML=`<div class="msg err">❌ ${esc(e.message||e)}</div>`;
+  }
+})();
+</script>
+</body>
+</html>
