@@ -3210,9 +3210,9 @@ function queryTimeFooterText(at, cached, permanent) {
 }
 // /天氣 /潮汐 /拍星空：每活動每指令 4 小時冷卻，冷卻內回留底結果
 const QUERY_COOLDOWN_MS = 4 * 3600000;
-const QUERY_QUICK_REPLY = commandQuickReply(["/天氣","/潮汐","/拍星空","/日出","/日落"]);
+const QUERY_QUICK_REPLY = commandQuickReply(["/天氣","/潮汐","/拍星空","/日出","/日落","/打包檢查清單"]);
 // 拍星空處理中/結果卡 quick reply：/查星空 取回留底結果
-const GALAXY_QUICK_REPLY = commandQuickReply(["/查星空","/天氣","/潮汐","/拍星空","/日出","/日落"]);
+const GALAXY_QUICK_REPLY = commandQuickReply(["/查星空","/天氣","/潮汐","/拍星空","/日出","/日落","/打包檢查清單"]);
 async function queryCacheGet(env, actId, cmd, opts) {
   try {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS query_result_cache
@@ -5265,7 +5265,7 @@ async function handleLineWebhook(request, env, ctx) {
                 // （天氣存 D1 後接著預查潮汐+星空），查完天氣再打 /查星空 取結果
                 await replyLine(env, ev.replyToken, [{ type: "text",
                   text: "🌌 請先查天氣，再查星空。\n已在背景幫你查詢天氣（並預查潮汐與星空），請按下方「/天氣」看天氣，約 1 分鐘後再按「/查星空」取星空評估。",
-                  quickReply: commandQuickReply(["/天氣","/查星空","/潮汐","/拍星空","/日出","/日落"]) }]);
+                  quickReply: commandQuickReply(["/天氣","/查星空","/潮汐","/拍星空","/日出","/日落","/打包檢查清單"]) }]);
                 backgroundPrefetch(ctx, env, act, null);
               } else {
                 const { existing } = await galaxyJobStart(env, act.id);
