@@ -12,7 +12,7 @@
 .top .pick{margin-left:auto;text-align:right}
 .top .pick label{display:block;color:#A78BFA;font-size:.72rem;margin-bottom:4px}
 .top select,.signBtn{background:#1E1545;color:#FDE68A;border:1px solid #6D28D9;border-radius:12px;padding:9px 10px;font-size:.95rem;font-weight:800;max-width:170px}.signBtn{cursor:pointer}
-.modal{position:fixed;inset:0;background:rgba(5,2,18,.72);z-index:50;display:flex;align-items:flex-end;justify-content:center}.modal[hidden]{display:none}.sheet{background:#171031;border:1px solid #6D28D9;border-radius:24px 24px 0 0;width:100%;max-width:560px;max-height:92vh;overflow:auto;padding:18px 18px calc(18px + env(safe-area-inset-bottom))}.sheetHead{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}.sheetHead h2{margin:0;font-size:1.2rem}.closeBtn{background:#1E1545;color:#DDD6FE;border:1px solid #6D28D9;border-radius:999px;width:38px;height:38px;font-size:1.05rem}.chartRow{display:flex;align-items:center;gap:10px;padding:10px 2px;border-bottom:1px solid #2A1D52}.chartRow .pn{flex:0 0 86px;color:#A78BFA;font-weight:800}.chartRow .ps{font-weight:900;color:#FDE68A}.chartRow .pd{color:#CBD5E1}.chartRow .pm{margin-left:auto;color:#8B7BC7;font-size:.78rem;text-align:right;max-width:42%}.editBtn{width:100%;border:0;border-radius:14px;padding:14px;font-size:1rem;font-weight:900;background:#6D28D9;color:#fff;margin-top:14px}.manualPick{margin:14px 0}.manualPick label{color:#A78BFA;font-size:.8rem;display:block}.manualPick select{width:100%;margin-top:5px;background:#0F0A24;color:#FDE68A;border:1px solid #6D28D9;border-radius:12px;padding:11px 10px;font-size:1rem}
+.modal{position:fixed;inset:0;background:rgba(5,2,18,.72);z-index:50;display:flex;align-items:flex-end;justify-content:center}.modal[hidden]{display:none}.sheet{background:#171031;border:1px solid #6D28D9;border-radius:24px 24px 0 0;width:100%;max-width:560px;max-height:92vh;overflow:auto;padding:18px 18px calc(18px + env(safe-area-inset-bottom))}.sheetHead{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}.sheetHead h2{margin:0;font-size:1.2rem}.closeBtn{background:#1E1545;color:#DDD6FE;border:1px solid #6D28D9;border-radius:999px;width:38px;height:38px;font-size:1.05rem}.chartRow{display:flex;align-items:center;gap:8px;padding:10px 2px;border-bottom:1px solid #2A1D52;line-height:1.35}.chartRow .pn{flex:0 0 92px;color:#A78BFA;font-weight:800;display:flex;align-items:center;gap:6px;white-space:nowrap}.chartRow .ps{font-weight:900;color:#FDE68A;display:flex;align-items:center;gap:5px;white-space:nowrap}.chartRow .pd{color:#CBD5E1;white-space:nowrap}.chartRow .pm{margin-left:auto;color:#8B7BC7;font-size:.78rem;text-align:right;max-width:38%}.svgIcon{width:22px;height:22px;flex:0 0 22px;display:block}.svgIcon text{font-family:"Segoe UI Symbol","Noto Sans Symbols 2","Apple Symbols",sans-serif}.copyBtn{width:100%;border:1px solid #6D28D9;border-radius:14px;padding:13px;font-size:.98rem;font-weight:900;background:#1E1545;color:#DDD6FE;margin-top:14px}.copyBtn:disabled{opacity:.45}.jsonBox{width:100%;min-height:150px;margin-top:10px;background:#0F0A24;color:#EDE9FE;border:1px solid #32235E;border-radius:14px;padding:12px;font-size:.82rem}.editBtn{width:100%;border:0;border-radius:14px;padding:14px;font-size:1rem;font-weight:900;background:#6D28D9;color:#fff;margin-top:14px}.manualPick{margin:14px 0}.manualPick label{color:#A78BFA;font-size:.8rem;display:block}.manualPick select{width:100%;margin-top:5px;background:#0F0A24;color:#FDE68A;border:1px solid #6D28D9;border-radius:12px;padding:11px 10px;font-size:1rem}
 .hero{background:linear-gradient(135deg,#2E1065,#4C1D95);border:1px solid #6D28D9;border-radius:22px;padding:18px;margin-bottom:14px}
 .badge{display:inline-block;background:rgba(255,255,255,.14);color:#DDD6FE;border-radius:999px;padding:4px 12px;font-weight:700;font-size:.85rem}
 .hero h2{font-size:1.5rem;line-height:1.35;margin:12px 0 6px}.hero .src{color:#C4B5FD;font-size:.85rem}
@@ -79,6 +79,8 @@ textarea{width:100%;min-height:130px;background:#0F0A24;color:#EDE9FE;border:1px
  <div class="sheet">
   <div class="sheetHead"><h2>✨ 我的星盤</h2><button class="closeBtn" id="closeChart" type="button" aria-label="關閉">✕</button></div>
   <div id="chartResult"></div>
+  <button class="copyBtn" id="copyChartJson" type="button">📋 複製星盤 JSON（丟給其他 AI 問）</button>
+  <textarea class="jsonBox" id="chartJsonBox" hidden readonly aria-label="星盤 JSON"></textarea>
   <button class="editBtn" id="editChart" type="button">✏️ 編輯</button>
   <div id="editPanel" hidden>
     <div class="manualPick"><label>自己選擇星座（不輸入出生年月日時用這個）
@@ -289,6 +291,15 @@ const PLANET_MEANING={
   "木星":"幸運、擴張與機會","土星":"責任、壓力與人生課題",
   "天王星":"突破、變化與獨特之處","海王星":"夢想、直覺與浪漫",
   "冥王星":"深層轉化與執著","天頂":"事業方向與社會形象"};
+// 星盤圖示一律用固定 22×22 SVG，避免 emoji/符號字型大小與行高不一致
+const PLANET_GLYPH={"太陽":"☉","月亮":"☽","上升":"↑","水星":"☿","金星":"♀","火星":"♂","木星":"♃","土星":"♄","天王星":"♅","海王星":"♆","冥王星":"♇","天頂":"MC"};
+const SIGN_GLYPH={aries:"♈",taurus:"♉",gemini:"♊",cancer:"♋",leo:"♌",virgo:"♍",libra:"♎",scorpio:"♏",sagittarius:"♐",capricorn:"♑",aquarius:"♒",pisces:"♓"};
+function svgIcon(glyph,label,color){
+  const size=String(glyph).length>1?11:17;
+  return `<svg class="svgIcon" viewBox="0 0 24 24" width="22" height="22" role="img" aria-label="${esc(label||glyph)}"><circle cx="12" cy="12" r="10.5" fill="rgba(109,40,217,.22)" stroke="rgba(167,139,250,.55)"/><text x="12" y="12.5" text-anchor="middle" dominant-baseline="central" font-size="${size}" fill="${color||"#DDD6FE"}">${esc(glyph)}</text></svg>`;
+}
+const planetIcon=name=>svgIcon(PLANET_GLYPH[name]||"✦",name,"#C4B5FD");
+const signIcon=(id,name)=>svgIcon(SIGN_GLYPH[id]||"✦",name,"#FDE68A");
 const rad=d=>d*Math.PI/180,deg=r=>r*180/Math.PI;
 const norm360=d=>((d%360)+360)%360;
 function signOf(lon){
@@ -444,6 +455,7 @@ function renderChartList(){
   const box=document.getElementById("chartResult");
   const birth=savedBirth();
   document.getElementById("clearChart").hidden=!birth;
+  document.getElementById("copyChartJson").disabled=!birth;
   if(!birth){
     const cur=data?mine():null;
     box.innerHTML=`<div class="chartNote">目前星座：<b style="color:#FDE68A">${cur?esc(cur.emoji+" "+cur.name):"尚未選擇"}</b><br>還沒有星盤資料。點下方「編輯」，可自己選擇星座，或輸入出生年月日算出太陽星座與星盤。</div>`;
@@ -451,14 +463,59 @@ function renderChartList(){
   }
   const chart=calcChart(birth);
   box.innerHTML=`<div>${chart.rows.map(r=>`
-    <div class="chartRow"><span class="pn">${r.icon} ${r.name}</span>
-      <span class="ps">${r.emoji} ${esc(r.signName)}</span>
+    <div class="chartRow"><span class="pn">${planetIcon(r.name)}<span>${r.name}</span></span>
+      <span class="ps">${signIcon(r.signId,r.signName)}<span>${esc(r.signName)}</span></span>
       <span class="pd">${r.degree}°${String(r.minute).padStart(2,"0")}′</span>
       <span class="pm">${esc(PLANET_MEANING[r.name]||"")}</span></div>`).join("")}</div>
     <div class="chartNote">${chart.hasTime
       ?"上升與天頂依出生時間、地點計算；出生時間差幾分鐘，上升度數會跟著變。"
       :"未填出生時間：以當天中午估算，月亮可能差幾度，也算不出上升與天頂；填了時間會更準。"}
       任一星落在星座 0° 或 29° 附近（交界）時，建議再用專業星盤軟體複核。</div>`;
+}
+function chartJsonText(){
+  const birth=savedBirth();
+  if(!birth)throw new Error("還沒有星盤資料，請先點「編輯」輸入出生年月日");
+  const chart=calcChart(birth);
+  const placements={};
+  const keys={"太陽":"sun","月亮":"moon","上升":"ascendant","水星":"mercury","金星":"venus","火星":"mars","木星":"jupiter","土星":"saturn","天王星":"uranus","海王星":"neptune","冥王星":"pluto","天頂":"midheaven"};
+  for(const r of chart.rows){
+    placements[keys[r.name]||r.name]={
+      name:r.name,sign:r.signName,signId:r.signId,
+      degree:r.degree,minute:r.minute,
+      longitude:Number(r.lon.toFixed(4)),
+      meaning:PLANET_MEANING[r.name]||""
+    };
+  }
+  return JSON.stringify({
+    type:"natal_chart",
+    birth:{date:birth.date,time:birth.time||null,place:birth.placeName||null,
+      latitude:birth.lat,longitude:birth.lon,timezone:`UTC${birth.tz>=0?"+":""}${birth.tz}`},
+    hasBirthTime:chart.hasTime,
+    placements,
+    note:chart.hasTime
+      ?"上升與天頂依出生時間、地點計算；任一星落在星座 0° 或 29° 附近時建議以專業星盤軟體複核。"
+      :"未填出生時間，以當天中午估算，月亮可能差幾度，且無上升與天頂。",
+    source:"event-go 星座周報 LIFF 本機天文公式計算",
+    generatedAt:new Date().toISOString()
+  },null,2);
+}
+async function copyChartJson(){
+  const btn=document.getElementById("copyChartJson");
+  const box=document.getElementById("chartJsonBox");
+  try{
+    const text=chartJsonText();
+    box.value=text;
+    try{
+      await navigator.clipboard.writeText(text);
+      box.hidden=true;
+      btn.textContent="✓ 已複製星盤 JSON";
+    }catch(e){
+      box.hidden=false;box.focus();box.select();
+      const ok=document.execCommand&&document.execCommand("copy");
+      btn.textContent=ok?"✓ 已複製星盤 JSON":"JSON 已顯示，請長按全選複製";
+    }
+    setTimeout(()=>{btn.textContent="📋 複製星盤 JSON（丟給其他 AI 問）"},2600);
+  }catch(e){alert(e.message||e)}
 }
 function applySign(id){
   selected=id;viewed=id;
@@ -493,6 +550,7 @@ function initBirthChart(){
     modal.hidden=false;
   };
   document.getElementById("closeChart").onclick=()=>{modal.hidden=true};
+  document.getElementById("copyChartJson").onclick=copyChartJson;
   modal.addEventListener("click",e=>{if(e.target===modal)modal.hidden=true});
   document.getElementById("editChart").onclick=()=>{
     const panel=document.getElementById("editPanel");
