@@ -11,7 +11,8 @@
 .top h1{font-size:1.08rem;margin:0}.top .sub{color:#A78BFA;font-size:.8rem;margin-top:2px}
 .top .pick{margin-left:auto;text-align:right}
 .top .pick label{display:block;color:#A78BFA;font-size:.72rem;margin-bottom:4px}
-.top select{background:#1E1545;color:#FDE68A;border:1px solid #6D28D9;border-radius:12px;padding:9px 10px;font-size:.95rem;font-weight:800;max-width:150px}
+.top select,.signBtn{background:#1E1545;color:#FDE68A;border:1px solid #6D28D9;border-radius:12px;padding:9px 10px;font-size:.95rem;font-weight:800;max-width:170px}.signBtn{cursor:pointer}
+.modal{position:fixed;inset:0;background:rgba(5,2,18,.72);z-index:50;display:flex;align-items:flex-end;justify-content:center}.modal[hidden]{display:none}.sheet{background:#171031;border:1px solid #6D28D9;border-radius:24px 24px 0 0;width:100%;max-width:560px;max-height:92vh;overflow:auto;padding:18px 18px calc(18px + env(safe-area-inset-bottom))}.sheetHead{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}.sheetHead h2{margin:0;font-size:1.2rem}.closeBtn{background:#1E1545;color:#DDD6FE;border:1px solid #6D28D9;border-radius:999px;width:38px;height:38px;font-size:1.05rem}.chartRow{display:flex;align-items:center;gap:10px;padding:10px 2px;border-bottom:1px solid #2A1D52}.chartRow .pn{flex:0 0 86px;color:#A78BFA;font-weight:800}.chartRow .ps{font-weight:900;color:#FDE68A}.chartRow .pd{color:#CBD5E1}.chartRow .pm{margin-left:auto;color:#8B7BC7;font-size:.78rem;text-align:right;max-width:42%}.editBtn{width:100%;border:0;border-radius:14px;padding:14px;font-size:1rem;font-weight:900;background:#6D28D9;color:#fff;margin-top:14px}.manualPick{margin:14px 0}.manualPick label{color:#A78BFA;font-size:.8rem;display:block}.manualPick select{width:100%;margin-top:5px;background:#0F0A24;color:#FDE68A;border:1px solid #6D28D9;border-radius:12px;padding:11px 10px;font-size:1rem}
 .hero{background:linear-gradient(135deg,#2E1065,#4C1D95);border:1px solid #6D28D9;border-radius:22px;padding:18px;margin-bottom:14px}
 .badge{display:inline-block;background:rgba(255,255,255,.14);color:#DDD6FE;border-radius:999px;padding:4px 12px;font-weight:700;font-size:.85rem}
 .hero h2{font-size:1.5rem;line-height:1.35;margin:12px 0 6px}.hero .src{color:#C4B5FD;font-size:.85rem}
@@ -70,25 +71,32 @@ textarea{width:100%;min-height:130px;background:#0F0A24;color:#EDE9FE;border:1px
 </head>
 <body>
 <div class="top"><div class="orb">🔮</div>
-  <div><h1>星座周報</h1><div class="sub">● 右上角選你的星座，會記住</div></div>
-  <div class="pick"><label for="mySign">你的星座</label>
-    <select id="mySign" disabled><option>載入中…</option></select></div>
+  <div><h1>星座周報</h1><div class="sub">● 點右上角看星盤，會記住</div></div>
+  <div class="pick"><label>你的星座</label>
+    <button class="signBtn" id="signBtn" type="button">✨ 載入中…</button></div>
 </div>
-<section class="card birth" id="birthCard">
-  <h3>✨ 我的出生星盤</h3>
-  <p class="hint">輸入出生年月日、時間與地點，計算太陽、月亮、上升、金星、火星等星座。資料只存在這支手機，不會上傳。</p>
-  <div class="birthGrid">
-    <label>出生日期<input type="date" id="birthDate" autocomplete="bday"></label>
-    <label>出生時間（可不填）<input type="time" id="birthTime"></label>
-    <label class="wide">出生地點<select id="birthPlace"></select></label>
-    <label id="latWrap" hidden>緯度<input type="number" id="birthLat" step="0.0001" inputmode="decimal" placeholder="25.0330"></label>
-    <label id="lonWrap" hidden>經度<input type="number" id="birthLon" step="0.0001" inputmode="decimal" placeholder="121.5654"></label>
-    <label id="tzWrap" hidden>時區 UTC+<input type="number" id="birthTz" step="0.25" min="-12" max="14" value="8"></label>
-  </div>
-  <div class="birthBtns"><button id="calcChart">計算我的星盤</button>
-    <button id="clearChart" class="ghost" hidden>清除</button></div>
+<div class="modal" id="chartModal" hidden role="dialog" aria-modal="true" aria-label="我的星盤">
+ <div class="sheet">
+  <div class="sheetHead"><h2>✨ 我的星盤</h2><button class="closeBtn" id="closeChart" type="button" aria-label="關閉">✕</button></div>
   <div id="chartResult"></div>
-</section>
+  <button class="editBtn" id="editChart" type="button">✏️ 編輯</button>
+  <div id="editPanel" hidden>
+    <div class="manualPick"><label>自己選擇星座（不輸入出生年月日時用這個）
+      <select id="manualSign"></select></label></div>
+    <p class="hint" style="color:#A78BFA;font-size:.82rem;line-height:1.55">或輸入出生年月日、時間與地點，由資料算出太陽星座與完整星盤。資料只存在這支手機，不會上傳。</p>
+    <div class="birthGrid">
+      <label>出生日期<input type="date" id="birthDate" autocomplete="bday"></label>
+      <label>出生時間（可不填）<input type="time" id="birthTime"></label>
+      <label class="wide">出生地點<select id="birthPlace"></select></label>
+      <label id="latWrap" hidden>緯度<input type="number" id="birthLat" step="0.0001" inputmode="decimal" placeholder="25.0330"></label>
+      <label id="lonWrap" hidden>經度<input type="number" id="birthLon" step="0.0001" inputmode="decimal" placeholder="121.5654"></label>
+      <label id="tzWrap" hidden>時區 UTC+<input type="number" id="birthTz" step="0.25" min="-12" max="14" value="8"></label>
+    </div>
+    <div class="birthBtns"><button id="calcChart" type="button">儲存</button>
+      <button id="clearChart" class="ghost" type="button" hidden>清除星盤</button></div>
+  </div>
+ </div>
+</div>
 <div id="app"><div class="msg">載入星座周報中…</div></div>
 <div class="footer"><button id="share" disabled>分享星座周報給群組／好友</button></div>
 <script>
@@ -127,9 +135,10 @@ function render(){
   const w=data.weekly,cur=mine();selected=cur.id;
   if(!signs().some(z=>z.id===viewed))viewed=selected;
   const medals=["🥇","🥈","🥉","⭐"];
-  const sel=document.getElementById("mySign");
-  sel.innerHTML=signs().map(z=>`<option value="${z.id}" ${z.id===selected?"selected":""}>${z.emoji} ${esc(z.name)}</option>`).join("");
-  sel.disabled=false;
+  document.getElementById("signBtn").textContent=cur.emoji+" "+cur.name+" ✨";
+  const manual=document.getElementById("manualSign");
+  manual.innerHTML=signs().map(z=>`<option value="${z.id}" ${z.id===selected?"selected":""}>${z.emoji} ${esc(z.name)}</option>`).join("");
+  renderChartList();
   const stars=starRows(w.stars);
   app.innerHTML=`
   <section class="hero"><span class="badge">🔮 星座周報 ${esc(w.period)}</span>
@@ -427,30 +436,35 @@ function birthFromForm(){
     throw new Error("出生地點經緯度或時區不正確");
   return {date,time,placeIdx,placeName:place[0],lat,lon,tz};
 }
-function renderChart(birth){
-  const chart=calcChart(birth);
-  const sun=chart.rows.find(r=>r.name==="太陽");
+function savedBirth(){
+  try{const b=JSON.parse(localStorage.getItem(BIRTH_KEY)||"null");
+    return b&&b.date?b:null}catch(e){return null}
+}
+function renderChartList(){
   const box=document.getElementById("chartResult");
-  box.innerHTML=`<div class="chart"><div class="chartGrid">${chart.rows.map(r=>`
-    <div class="planet"><div class="pn">${r.icon} ${r.name}</div>
-      <div class="ps">${r.emoji} ${esc(r.signName)}</div>
-      <div class="pd">${r.degree}°${String(r.minute).padStart(2,"0")}′</div>
-      <div class="pm">${esc(PLANET_MEANING[r.name]||"")}</div></div>`).join("")}</div>
+  const birth=savedBirth();
+  document.getElementById("clearChart").hidden=!birth;
+  if(!birth){
+    const cur=data?mine():null;
+    box.innerHTML=`<div class="chartNote">目前星座：<b style="color:#FDE68A">${cur?esc(cur.emoji+" "+cur.name):"尚未選擇"}</b><br>還沒有星盤資料。點下方「編輯」，可自己選擇星座，或輸入出生年月日算出太陽星座與星盤。</div>`;
+    return;
+  }
+  const chart=calcChart(birth);
+  box.innerHTML=`<div>${chart.rows.map(r=>`
+    <div class="chartRow"><span class="pn">${r.icon} ${r.name}</span>
+      <span class="ps">${r.emoji} ${esc(r.signName)}</span>
+      <span class="pd">${r.degree}°${String(r.minute).padStart(2,"0")}′</span>
+      <span class="pm">${esc(PLANET_MEANING[r.name]||"")}</span></div>`).join("")}</div>
     <div class="chartNote">${chart.hasTime
       ?"上升與天頂依出生時間、地點計算；出生時間差幾分鐘，上升度數會跟著變。"
       :"未填出生時間：以當天中午估算，月亮可能差幾度，也算不出上升與天頂；填了時間會更準。"}
-      任一星落在星座 0° 或 29° 附近（交界）時，建議再用專業星盤軟體複核。</div>
-    ${sun&&sun.signId!==selected?`<button class="setSun" id="setSunSign">把太陽星座「${esc(sun.signName)}」設為我的星座</button>`:""}
-  </div>`;
-  const setBtn=document.getElementById("setSunSign");
-  if(setBtn)setBtn.onclick=()=>{
-    selected=sun.signId;viewed=sun.signId;
-    try{localStorage.setItem(SIGN_KEY,sun.signId)}catch(e){}
-    if(data){render();scrollToSign(sun.signId,true)}
-    if(token)api("/api/zodiac/sign","POST",{sign:sun.signId}).catch(()=>{});
-    renderChart(birth);
-  };
-  document.getElementById("clearChart").hidden=false;
+      任一星落在星座 0° 或 29° 附近（交界）時，建議再用專業星盤軟體複核。</div>`;
+}
+function applySign(id){
+  selected=id;viewed=id;
+  try{localStorage.setItem(SIGN_KEY,id)}catch(e){}
+  if(data){render();scrollToSign(id,true)}
+  if(token)api("/api/zodiac/sign","POST",{sign:id}).catch(()=>{});
 }
 function fillBirthForm(birth){
   document.getElementById("birthDate").value=birth.date||"";
@@ -472,34 +486,48 @@ function initBirthChart(){
   const sel=document.getElementById("birthPlace");
   sel.innerHTML=BIRTH_PLACES.map((p,i)=>`<option value="${i}">${esc(p[0])}</option>`).join("");
   sel.onchange=toggleManualPlace;
+  const modal=document.getElementById("chartModal");
+  document.getElementById("signBtn").onclick=()=>{
+    renderChartList();
+    document.getElementById("editPanel").hidden=true;
+    modal.hidden=false;
+  };
+  document.getElementById("closeChart").onclick=()=>{modal.hidden=true};
+  modal.addEventListener("click",e=>{if(e.target===modal)modal.hidden=true});
+  document.getElementById("editChart").onclick=()=>{
+    const panel=document.getElementById("editPanel");
+    panel.hidden=!panel.hidden;
+    if(!panel.hidden){
+      const b=savedBirth();
+      if(b)fillBirthForm(b);
+      panel.scrollIntoView({behavior:"smooth",block:"start"});
+    }
+  };
   document.getElementById("calcChart").onclick=()=>{
     try{
-      const birth=birthFromForm();
-      try{localStorage.setItem(BIRTH_KEY,JSON.stringify(birth))}catch(e){}
-      renderChart(birth);
+      if(document.getElementById("birthDate").value){
+        const birth=birthFromForm();
+        try{localStorage.setItem(BIRTH_KEY,JSON.stringify(birth))}catch(e){}
+        const sun=calcChart(birth).rows.find(r=>r.name==="太陽");
+        applySign(sun.signId);
+      }else{
+        try{localStorage.removeItem(BIRTH_KEY)}catch(e){}
+        applySign(document.getElementById("manualSign").value);
+      }
+      renderChartList();
+      document.getElementById("editPanel").hidden=true;
     }catch(e){alert(e.message||e)}
   };
   document.getElementById("clearChart").onclick=()=>{
     try{localStorage.removeItem(BIRTH_KEY)}catch(e){}
     document.getElementById("birthDate").value="";
     document.getElementById("birthTime").value="";
-    document.getElementById("chartResult").innerHTML="";
-    document.getElementById("clearChart").hidden=true;
+    renderChartList();
   };
-  try{
-    const saved=JSON.parse(localStorage.getItem(BIRTH_KEY)||"null");
-    if(saved&&saved.date){fillBirthForm(saved);renderChart(saved)}
-  }catch(e){}
+  const b=savedBirth();
+  if(b)fillBirthForm(b);
 }
 
-document.getElementById("mySign").onchange=e=>{
-  const id=e.target.value;
-  if(!signs().some(z=>z.id===id))return;
-  selected=id;viewed=id;
-  try{localStorage.setItem(SIGN_KEY,id)}catch(err){}
-  render();scrollToSign(id,true);
-  if(token)api("/api/zodiac/sign","POST",{sign:id}).catch(()=>{});
-};
 async function reload(){
   data=await api(zodiacUrl());
   if(data.mySign)selected=data.mySign;
@@ -547,9 +575,12 @@ document.getElementById("share").onclick=async()=>{
     data=fresh;
     if(fresh.mySign)selected=fresh.mySign; // D1 記住的優先，其次本機
     viewed=selected;jumped=false;
+    const b=savedBirth();
+    if(b){const sun=calcChart(b).rows.find(r=>r.name==="太陽");
+      if(sun&&sun.signId!==selected){selected=sun.signId;viewed=sun.signId;
+        api("/api/zodiac/sign","POST",{sign:sun.signId}).catch(()=>{})}}
     try{localStorage.setItem(SIGN_KEY,selected)}catch(e){}
     cache();render();
-    try{const b=JSON.parse(localStorage.getItem(BIRTH_KEY)||"null");if(b&&b.date)renderChart(b)}catch(e){}
   }catch(e){
     if(!data)app.innerHTML=`<div class="msg err">❌ ${esc(e.message||e)}</div>`;
   }
