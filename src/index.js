@@ -4896,12 +4896,15 @@ async function handleLineWebhook(request, env, ctx) {
           .catch(() => {});
         continue;
       }
+      // v248：群組 postback 按讚不給取消（已按讚再點只回已按讚、不刪讚）；
+      // 一對一 Flex 給回應、給取消（toggle）。LIFF 不變。
       // v247：按讚回覆不計數、加第 n 天。
       // v246：個人建議點 Flex 👍 postback 按讚/取消，與 LIFF 同一張讚表、同一資格
-      // （僅已報名成功者，一人一次可取消）；reply 回一則確認（免費額度），不推播。
+      // （僅已報名成功者，一人一次）；reply 回一則確認（免費額度），不推播。
       if (ev.type === "postback" && s(ev.postback && ev.postback.data).startsWith("sglike:")) {
         const sid = Number(s(ev.postback.data).slice("sglike:".length));
         const uid = s(ev.source && ev.source.userId).trim();
+        const inGroup = ["group", "room"].includes(s(ev.source && ev.source.type));
         try {
           const row = Number.isInteger(sid) && sid > 0
             ? await env.DB.prepare("SELECT * FROM itinerary_suggestions WHERE id=? AND status='approved'").bind(sid).first()
@@ -4915,16 +4918,23 @@ async function handleLineWebhook(request, env, ctx) {
             const existing = await env.DB.prepare(
               "SELECT id FROM itinerary_suggestion_hearts WHERE suggestion_id=? AND user_id=?")
               .bind(sid, uid).first();
-            if (existing) {
-              await env.DB.prepare("DELETE FROM itinerary_suggestion_hearts WHERE id=?").bind(existing.id).run();
+            if (existing && inGroup) {
+              // 群組不給取消：讚保留，只回已按讚（reply 免費、不推播到一對一）
+              await replyLine(env, ev.replyToken, [{ type: "text",
+                text: `👍 你已按讚第 ${Number(row.day_number) || "?"} 天「${flexTxt(row.name, "（未命名）", 40)}」，群組不可取消；要取消請到官方帳號一對一打 /行程${Number(String(row.activity_id).replace(/\D/g, "")) || ""} ${Number(row.day_number) || ""} 再點 👍。` }])
+                .catch(() => {});
             } else {
-              await env.DB.prepare(
-                "INSERT OR IGNORE INTO itinerary_suggestion_hearts (suggestion_id,user_id,created_at) VALUES (?,?,?)")
-                .bind(sid, uid, nowIso()).run();
+              if (existing) {
+                await env.DB.prepare("DELETE FROM itinerary_suggestion_hearts WHERE id=?").bind(existing.id).run();
+              } else {
+                await env.DB.prepare(
+                  "INSERT OR IGNORE INTO itinerary_suggestion_hearts (suggestion_id,user_id,created_at) VALUES (?,?,?)")
+                  .bind(sid, uid, nowIso()).run();
+              }
+              await replyLine(env, ev.replyToken, [{ type: "text",
+                text: `${existing ? "已取消按讚" : "👍 已按讚"}第 ${Number(row.day_number) || "?"} 天「${flexTxt(row.name, "（未命名）", 40)}」` }])
+                .catch(() => {});
             }
-            await replyLine(env, ev.replyToken, [{ type: "text",
-              text: `${existing ? "已取消按讚" : "👍 已按讚"}第 ${Number(row.day_number) || "?"} 天「${flexTxt(row.name, "（未命名）", 40)}」` }])
-              .catch(() => {});
           }
         } catch (e) {
           console.error("suggestion like postback failed", String(e && e.message || e));
