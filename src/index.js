@@ -4896,6 +4896,7 @@ async function handleLineWebhook(request, env, ctx) {
           .catch(() => {});
         continue;
       }
+      // v247：按讚回覆不計數、加第 n 天。
       // v246：個人建議點 Flex 👍 postback 按讚/取消，與 LIFF 同一張讚表、同一資格
       // （僅已報名成功者，一人一次可取消）；reply 回一則確認（免費額度），不推播。
       if (ev.type === "postback" && s(ev.postback && ev.postback.data).startsWith("sglike:")) {
@@ -4921,10 +4922,8 @@ async function handleLineWebhook(request, env, ctx) {
                 "INSERT OR IGNORE INTO itinerary_suggestion_hearts (suggestion_id,user_id,created_at) VALUES (?,?,?)")
                 .bind(sid, uid, nowIso()).run();
             }
-            const cnt = await env.DB.prepare(
-              "SELECT COUNT(*) AS n FROM itinerary_suggestion_hearts WHERE suggestion_id=?").bind(sid).first();
             await replyLine(env, ev.replyToken, [{ type: "text",
-              text: `${existing ? "已取消按讚" : "👍 已按讚"}「${flexTxt(row.name, "（未命名）", 40)}」・共 ${Number(cnt.n) || 0} 讚` }])
+              text: `${existing ? "已取消按讚" : "👍 已按讚"}第 ${Number(row.day_number) || "?"} 天「${flexTxt(row.name, "（未命名）", 40)}」` }])
               .catch(() => {});
           }
         } catch (e) {
