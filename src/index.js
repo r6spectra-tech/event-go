@@ -2802,6 +2802,173 @@ async function sendMyLodging(env, act, userId, opts) {
   await replyFlexOrText(env, opts.replyToken, alt, contents, lodgingMyText(act, found));
   return { ok: true };
 }
+// /打包檢查清單（v236，/檢查清單 /確認清單 同義）：依活動天數、行程關鍵字、
+// 住宿名單與天氣產生三頁 Flex；LIFF 互動清單各人勾選存 D1（activity+userId）。
+const PACKING_QUICK_REPLY = { items: ["/打包檢查清單","/天氣","/潮汐","/拍星空","/日出","/日落"].map((c) => ({
+  type: "action", action: { type: "message", label: c, text: c } })) };
+function packingActivityText(act) {
+  return [act.title, act.area, act.date_text, act.itinerary, act.original_text,
+    act.notes, act.itinerary_days].map(s).join("\n");
+}
+function packingClothesNote(rows, sets) {
+  const valid = (rows || []).filter((r) => r && r.w);
+  if (!valid.length) return `${sets} 套依出發前天氣調整，薄長袖與保暖層各備。`;
+  // 出發日多為晚間移動，換洗衣物以其後完整天數為主；不足套數取較冷/較濕日子提醒
+  const use = valid.length > sets ? valid.slice(valid.length - sets) : valid;
+  return use.map((r) => {
+    const feel = r.w.feelMin == null ? r.w.tmin : r.w.feelMin;
+    const wear = feel <= 12 ? "發熱衣＋厚長袖" : feel <= 17 ? "長袖＋保暖層"
+      : feel <= 21 ? "薄長袖" : "短袖＋薄外套";
+    return `${dateLabelZh(r.date)} ${r.place} ${r.w.tmin}～${r.w.tmax}°C：${wear}`;
+  }).join("；");
+}
+async function packingChecklistData(env, act, opts = {}) {
+  const days = Math.min(10, Math.max(1, activityDayCount(act) || 1));
+  const sets = Math.max(1, days - 1);
+  const text = packingActivityText(act);
+  const concert = /跨年|演唱會|晚會|音樂祭|音樂節/.test(text);
+  const beach = /海邊|沙灘|海灘|踏浪|杉原灣|七星潭|三仙台/.test(text);
+  const trail = /步道|登山|健行|山/.test(text);
+  let nights = [];
+  try { nights = await lodgingData(env, act.id); } catch {}
+  const hasLodging = nights.length > 0 || days > 1 || /飯店|酒店|民宿|旅館|住宿|入住/.test(text);
+  let weather = opts.weather || null;
+  if (!weather && opts.fetchWeather) {
+    const cached = await queryCacheGet(env, act.id, "/天氣").catch(() => null);
+    weather = cached && cached.data && Array.isArray(cached.data.rows) ? cached.data
+      : await activityWeather(act, { taipei: true }).catch(() => null);
+    if (weather && weather.error) weather = null;
+  }
+  const rows = weather && Array.isArray(weather.rows) ? weather.rows : [];
+  const valid = rows.filter((r) => r.w);
+  const tmin = valid.length ? Math.min(...valid.map((r) => r.w.tmin)) : null;
+  const feelMin = valid.length ? Math.min(...valid.map((r) =>
+    r.w.feelMin == null ? r.w.tmin : r.w.feelMin)) : null;
+  const rainMax = valid.length ? Math.max(...valid.map((r) => r.w.rain || 0)) : null;
+  const gustMax = valid.length ? Math.max(...valid.map((r) => r.w.gust || 0)) : null;
+  const uvMax = valid.length ? Math.max(...valid.map((r) => r.w.uv || 0)) : null;
+  const item = (id, title, note, extra = {}) => ({ id, title, note: note || "", ...extra });
+  const clothing = [
+    item("outer", feelMin != null && feelMin <= 15 ? "防風保暖外套" : "防風外套",
+      [concert ? "跨年戶外久站" : "早晚與車上溫差", gustMax >= 30 ? `陣風約 ${gustMax} km/h` : "",
+       "洋蔥式穿法"].filter(Boolean).join("，")),
+    item("warm-layer", "發熱衣 / 保暖衣物",
+      feelMin == null ? "怕冷或夜間戶外活動必備" : `全程體感最低約 ${feelMin}°C，冷天內搭`),
+    item("change-clothes", `換洗衣物 ${sets} 套`, packingClothesNote(rows, sets)),
+    item("underwear-socks", `貼身衣物 ${sets + 1} 套 / 襪子 ${sets + 1}～${sets + 2} 雙`,
+      rainMax >= 30 || beach ? "多帶 1 雙襪子以防下雨或海邊弄濕" : "多備一套放隨身行李"),
+    item("shoes", trail ? "運動鞋 / 健行鞋" : "好走的鞋子",
+      trail ? "行程步行或步道較多" : "長時間走路與上下車較舒適"),
+  ];
+  if (hasLodging || beach) clothing.push(item("slippers", "輕便拖鞋 / 涼鞋",
+    [hasLodging ? "飯店內穿" : "", beach ? "沙灘踏浪" : ""].filter(Boolean).join("、")));
+  clothing.push(item("hat-scarf", uvMax >= 6 ? "帽子 / 太陽眼鏡" : "帽子 / 圍巾",
+    uvMax >= 6 ? `UV 最高約 ${uvMax}，白天遮陽` : "白天遮陽、晚上防風"));
+  if (concert || rainMax == null || rainMax >= 30) clothing.push(item("raincoat",
+    concert ? "輕便雨衣（演唱會優先）" : "輕便雨衣 / 折疊傘",
+    concert ? "人多時比雨傘不擋視線、較不影響其他人" : `降雨機率最高 ${rainMax}%，放隨身包`));
+  if (concert) clothing.push(item("folding-chair", "折疊椅（自備）",
+    "跨年演唱會久站可坐，選輕便好收納款並留意會場規定"));
+  if (feelMin == null || feelMin <= 18) clothing.push(item("warm-pack",
+    "暖暖包數片・保溫瓶 / 乾糧", "補水裝溫熱水，夜間活動墊胃"));
+  const toiletries = [];
+  if (hasLodging) toiletries.push(item("earplugs", "耳塞（同住推薦）",
+    "防止床伴打呼，同房好眠", { highlight: true, badge: "同住推薦" }));
+  if (hasLodging) toiletries.push(item("toothbrush",
+    "牙刷 / 牙膏 / 刮鬍刀 / 梳子",
+    "政府環保旅宿政策，飯店不主動提供一次性牙刷牙膏等備品，請自備"));
+  toiletries.push(
+    item("skincare", "洗面乳 / 保濕乳液 / 護唇膏", "戶外與海風偏乾，注意保濕"),
+    item("sunscreen", "防曬乳 / 太陽眼鏡",
+      uvMax == null ? "白天戶外活動備用" : `UV 最高約 ${uvMax}，記得補擦`),
+    item("towel", "小毛巾 / 濕紙巾", beach ? "沙灘踩沙、逛夜市清潔用" : "用餐與戶外清潔用"),
+    item("medicine", "常備藥 / 暈車藥 / OK繃", "個人藥品放隨身，不要只放行李箱"),
+    item("bags", "塑膠袋 / 髒衣袋・折疊購物袋", "收納濕襪、髒衣與伴手禮"));
+  const docs = [
+    item("id-card", "身分證 / 健保卡", hasLodging ? "入住飯店與緊急就醫備用" : "緊急就醫備用"),
+    item("cash", "現金（多換百元鈔與零錢）", "夜市、小吃與無法刷卡店家用"),
+    item("cards", "悠遊卡 / 一卡通 / 信用卡", ""),
+    item("day-bag", "隨身斜背包", concert ? "跨年人多方便保管貴重物品" : "證件與貴重物品隨身"),
+    item("charger", "手機充電器 / 多孔充電線", hasLodging ? "同房插座有限非常實用" : "出門前確認線材"),
+    item("powerbank", "行動電源（充飽電）", concert ? "跨年拍照錄影不斷電" : "拍照導航不斷電"),
+    item("earphones", "耳機", days > 1 ? "長途車程休息用" : "車程休息用"),
+  ];
+  if (days > 1) docs.push(item("neck-pillow", "頸枕 / 眼罩（選配）", "長途車上更好睡"));
+  return {
+    activityId: act.id, title: s(act.title) || act.id, tripLabel: tripNumberLabel(act),
+    area: s(act.area), dateText: s(act.date_text) || s(act.event_date).slice(0, 10),
+    days, sets, hasLodging, concert,
+    categories: [
+      { id: "clothing", step: "STEP 1/3", title: concert ? "衣物與跨年必備" : "衣物與戶外必備",
+        subtitle: [s(act.date_text), s(act.title)].filter(Boolean).join(" ") || "依行程與天氣準備",
+        color: "#06C755", items: clothing },
+      { id: "toiletries", step: "STEP 2/3", title: "盥洗與個人小物",
+        subtitle: hasLodging ? "環保旅宿自備・同房好眠必備" : "個人小物別漏帶",
+        color: "#0A7E56", items: toiletries },
+      { id: "docs", step: "STEP 3/3", title: "證件財物與 3C",
+        subtitle: concert ? "跨年不斷電・長途車程舒適" : "重要物品放隨身",
+        color: "#1F3A5F", items: docs },
+    ],
+  };
+}
+function packingLiffUrl(env, act) {
+  const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
+  return `https://liff.line.me/${liffId}/packing.html?activityId=${encodeURIComponent(act.id)}`;
+}
+function packingFlexCarousel(env, act, data) {
+  const uri = packingLiffUrl(env, act);
+  return { type: "carousel", contents: data.categories.map((cat, idx) => ({
+    type: "bubble", size: "mega",
+    header: { type: "box", layout: "vertical", backgroundColor: cat.color,
+      paddingAll: "16px", contents: [
+        { type: "text", text: cat.step, size: "xxs", weight: "bold", color: "#FFFFFF" },
+        { type: "text", text: cat.title, size: "lg", weight: "bold", color: "#FFFFFF",
+          margin: "xs", wrap: true },
+        { type: "text", text: cat.subtitle, size: "xxs", color: "#E5E7EB",
+          margin: "xs", wrap: true },
+      ] },
+    body: { type: "box", layout: "vertical", spacing: "sm", contents: cat.items.map((it) => ({
+      type: "box", layout: "horizontal", spacing: "sm",
+      ...(it.highlight ? { backgroundColor: "#FEF9C3", cornerRadius: "8px", paddingAll: "8px" } : {}),
+      contents: [
+        { type: "text", text: it.highlight ? "★" : "•", size: "sm",
+          color: it.highlight ? "#CA8A04" : cat.color, flex: 0 },
+        { type: "box", layout: "vertical", flex: 1, contents: [
+          { type: "text", text: it.badge ? `${it.title}（${it.badge}）` : it.title,
+            size: "sm", weight: "bold", color: "#111827", wrap: true },
+          ...(it.note ? [{ type: "text", text: it.note, size: "xxs",
+            color: it.highlight ? "#78350F" : "#6B7280", wrap: true }] : []),
+        ] },
+      ] })) },
+    footer: { type: "box", layout: "vertical", contents: [
+      { type: "button", style: "primary", color: "#06C755", height: "sm",
+        action: { type: "uri", label: idx === 2 ? "開啟完整 LIFF 清單" : "開啟互動打包清單", uri } },
+      ...(idx === 2 ? [{ type: "text",
+        text: `${data.tripLabel}｜${data.title}${data.dateText ? "｜" + data.dateText : ""}`,
+        size: "xxs", color: "#6B7280", align: "center", margin: "sm", wrap: true }] : []),
+    ] },
+  })) };
+}
+function packingText(act, data, env) {
+  return `🎒 ${data.tripLabel} 打包檢查清單｜${data.title}\n` +
+    data.categories.map((cat) => `${cat.step} ${cat.title}\n` +
+      cat.items.map((it) => `• ${it.title}${it.note ? "：" + it.note : ""}`).join("\n")).join("\n\n") +
+    `\n\n互動勾選（各人進度分開存）：${packingLiffUrl(env, act)}`;
+}
+async function ensurePackingChecksTable(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS packing_checks (
+    activity_id TEXT NOT NULL, user_id TEXT NOT NULL, item_id TEXT NOT NULL,
+    checked INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+    PRIMARY KEY(activity_id,user_id,item_id))`).run();
+}
+async function packingChecksFor(env, activityId, userId) {
+  await ensurePackingChecksTable(env);
+  const { results } = await env.DB.prepare(
+    "SELECT item_id,checked,updated_at FROM packing_checks WHERE activity_id=? AND user_id=?")
+    .bind(activityId, userId).all();
+  return { checked: (results || []).filter((r) => Number(r.checked) === 1).map((r) => r.item_id),
+    updatedAt: (results || []).reduce((m, r) => s(r.updated_at) > m ? s(r.updated_at) : m, "") };
+}
 const COMMAND_GENERAL = [
   ["阿清旅遊", "進行中活動；加編號看單一活動（阿清旅遊11）；加年月看該月活動（阿清旅遊 2026/2）"],
   ["/報到", "上車報到"],
@@ -2825,6 +2992,7 @@ const COMMAND_GROUP_ONLY = [
   ["/日出", "綁定活動逐日日出時間＋最適合觀看地點建議（/看日出 同義）"],
   ["/日落", "綁定活動逐日日落時間＋最適合觀看地點建議（/看夕陽 同義）"],
   ["/住宿", "查看自己每晚跟誰睡（群組不可用，請到官方帳號一對一打 /住宿11，編號換活動）"],
+  ["/打包檢查清單", "依行程天氣/住宿/跨年活動產生打包清單，LIFF 各人勾選（/檢查清單 /確認清單 同義）"],
 ];
 const COMMAND_LIST = [...COMMAND_GENERAL, ...COMMAND_GROUP_ONLY];
 function commandListText() {
@@ -4790,7 +4958,7 @@ async function handleLineWebhook(request, env, ctx) {
               const numLabel = (s(act.id).match(/(\d+)$/) || [])[1];
               await replyLine(env, ev.replyToken, [{ type: "text", text:
                 `🧪 測試模式已開啟（1 小時，${new Date(expiresAt).toLocaleTimeString("zh-TW", { timeZone: "Asia/Taipei", hour: "2-digit", minute: "2-digit", hour12: false })} 到期）\n測試活動：${numLabel ? "行程" + Number(numLabel) + " " : ""}${s(act.title) || act.id}\n` +
-                "現在到一對一聊天室也能用群組專用指令：/調查、/點歌、/分組、/繳費、/天氣、/潮汐、/拍星空、/日出、/日落（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
+                "現在到一對一聊天室也能用群組專用指令：/調查、/點歌、/分組、/繳費、/天氣、/潮汐、/拍星空、/日出、/日落、/打包檢查清單（/小飛機、/活動相簿、/匿名照片、/報到 也會以此活動回覆）。\n" +
                 "切換活動：/測試編號（如 /測試19）；關閉：/測試關閉" }]);
             }
           } catch (e) {
@@ -5119,6 +5287,37 @@ async function handleLineWebhook(request, env, ctx) {
             text: (e instanceof ApiError ? "🌌 " + e.message
               : (cmd === "/潮汐" || cmd === "/海象") ? "🌊 潮汐查詢失敗，請稍後再輸入 /潮汐。"
               : "🌌 拍星空評估失敗，請稍後再輸入 /拍星空。") }]);
+        }
+        continue;
+      }
+      // /打包檢查清單（v236，/檢查清單 /確認清單 同義，可加活動編號）：
+      // 綁定群組用該活動；一對一用指定編號/測試活動/最近進行中活動。
+      const packingCmd = cmd.match(/^\/(?:打包檢查清單|檢查清單|確認清單)\s*(\d{1,4})?$/);
+      if (packingCmd) {
+        try {
+          const gid = ev.source && (ev.source.groupId || ev.source.roomId);
+          let act = null;
+          if (packingCmd[1]) act = await getActivityRow(env,
+            "trip" + String(Number(packingCmd[1])).padStart(3, "0")).catch(() => null);
+          if (!act) act = await effectiveBoundActivity(env, ev);
+          if (!act && !gid) act = (await ongoingActivities(env, 1))[0] || null;
+          if (!act) {
+            if (gid) await replyUnboundGroup(env, ev.replyToken, "/打包檢查清單");
+            else await replyLine(env, ev.replyToken, [{ type: "text",
+              text: "🎒 目前沒有進行中的活動可產生打包檢查清單。" }]);
+          } else {
+            await ensureActivityOriginalColumn(env).catch(() => {});
+            act = (await getActivityRow(env, act.id).catch(() => null)) || act;
+            const data = await packingChecklistData(env, act, { fetchWeather: true });
+            await replyFlexOrText(env, ev.replyToken,
+              `${tripNumberLabel(act)} 打包檢查清單`.slice(0, 100),
+              packingFlexCarousel(env, act, data), packingText(act, data, env),
+              PACKING_QUICK_REPLY);
+          }
+        } catch (e) {
+          console.error("packing command failed", String(e && e.message || e));
+          await replyLine(env, ev.replyToken, [{ type: "text",
+            text: "🎒 打包檢查清單產生失敗，請稍後再輸入 /打包檢查清單。" }]);
         }
         continue;
       }
@@ -7901,6 +8100,33 @@ export default {
       const seg = path.split("/").filter(Boolean); // ["api", ...]
       const id = seg[1] === "activities" && seg[2] ? decodeURIComponent(seg[2]) : null;
       if (id && seg[3] === "bbq-teams") return await handleBbq(request, env, id, seg, method, body);
+      // 打包清單 LIFF 各人勾選（v236）：身分以 LINE ID token 為準，
+      // 進度依 activity+userId 存 D1，互不影響；item_id 只接受系統產生清單內項目。
+      if (id && seg[3] === "packing" && seg.length === 4 && (method === "GET" || method === "POST")) {
+        const user = await authenticate(request, env);
+        const act = await getActivityRow(env, id);
+        if (!act) throw new ApiError(404, "找不到這個活動");
+        await ensureActivityOriginalColumn(env).catch(() => {});
+        const data = await packingChecklistData(env, act, { fetchWeather: method === "GET" });
+        const validIds = new Set(data.categories.flatMap((c) => c.items.map((i) => i.id)));
+        if (method === "POST") {
+          await ensurePackingChecksTable(env);
+          const updates = Array.isArray(body && body.checked)
+            ? [...validIds].map((itemId) => ({ itemId, checked: body.checked.includes(itemId) }))
+            : [{ itemId: s(body && body.itemId), checked: !!(body && body.checked) }];
+          if (!updates.length || updates.some((u) => !validIds.has(u.itemId)))
+            throw new ApiError(400, "清單項目不正確，請重新整理後再勾選");
+          const at = nowIso();
+          await env.DB.batch(updates.map((u) => env.DB.prepare(
+            `INSERT INTO packing_checks (activity_id,user_id,item_id,checked,updated_at)
+             VALUES (?,?,?,?,?) ON CONFLICT(activity_id,user_id,item_id) DO UPDATE SET
+             checked=excluded.checked,updated_at=excluded.updated_at`)
+            .bind(id, user.userId, u.itemId, u.checked ? 1 : 0, at)));
+        }
+        const mine = await packingChecksFor(env, id, user.userId);
+        return json({ ...data, checked: mine.checked.filter((x) => validIds.has(x)),
+          updatedAt: mine.updatedAt, displayName: user.displayName || "" });
+      }
       // 住宿名單匯入/讀取（v222，v224 改管理者或綁定群組成員，同調查發起權限）：POST 整批取代
       // body {nights:[{dateLabel,hotel,rooms:[{type,members:["姓名（備註）"]}]}]}
       // v232 住宿自選綁定：查不到時 LIFF 頁選自己是名單上誰
