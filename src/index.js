@@ -2864,7 +2864,7 @@ async function packingChecklistData(env, act, opts = {}) {
   if (!weather && opts.fetchWeather) {
     const cached = await queryCacheGet(env, act.id, "/天氣").catch(() => null);
     weather = cached && cached.data && Array.isArray(cached.data.rows) ? cached.data
-      : await activityWeather(act, { taipei: true }).catch(() => null);
+      : await activityWeather(env, act, { taipei: true }).catch(() => null);
     if (weather && weather.error) weather = null;
   }
   const rows = weather && Array.isArray(weather.rows) ? weather.rows : [];
@@ -3192,30 +3192,116 @@ async function dailyWeatherAt(geo, date) {
       uv: num((dly.uv_index_max || [])[0], 1) };
   } catch { return null; }
 }
-async function activityWeather(act, opts) {
+// v249：/天氣改中央氣象署開放資料（Secret CWA_API_KEY，Chuan 已設）：
+// F-D0047-091 臺灣各縣市未來 1 週（逐 12 小時）預報，一次抓全縣市逐日彙總；
+// 無 key／氣象署失敗／日期超出 1 週範圍的逐日 fallback Open-Meteo。
+const CWA_COUNTY = {"台北":"臺北市","新北":"新北市","基隆":"基隆市","桃園":"桃園市","新竹":"新竹市",
+  "苗栗":"苗栗縣","台中":"臺中市","彰化":"彰化縣","南投":"南投縣","雲林":"雲林縣","嘉義":"嘉義市",
+  "台南":"臺南市","高雄":"高雄市","屏東":"屏東縣","宜蘭":"宜蘭縣","花蓮":"花蓮縣","台東":"臺東縣",
+  "澎湖":"澎湖縣","金門":"金門縣","馬祖":"連江縣","連江":"連江縣",
+  "板橋":"新北市","淡水":"新北市","九份":"新北市","金山":"新北市","礁溪":"宜蘭縣","羅東":"宜蘭縣",
+  "埔里":"南投縣","日月潭":"南投縣","清境":"南投縣","合歡山":"南投縣","阿里山":"嘉義縣",
+  "墾丁":"屏東縣","太魯閣":"花蓮縣","三仙台":"臺東縣","知本":"臺東縣","鹿野":"臺東縣",
+  "池上":"臺東縣","關山":"臺東縣","成功":"臺東縣","長濱":"臺東縣","玉里":"花蓮縣",
+  "瑞穗":"花蓮縣","豐濱":"花蓮縣"};
+function cwaWxCode(wx) {
+  const x = s(wx);
+  if (/雷/.test(x)) return 95;
+  if (/雪/.test(x)) return 71;
+  if (/霧/.test(x)) return 45;
+  if (/大雨|豪雨/.test(x)) return 65;
+  if (/陣雨/.test(x)) return 80;
+  if (/毛毛雨|小雨/.test(x)) return 51;
+  if (/雨/.test(x)) return 61;
+  if (/晴時多雲|晴.*多雲/.test(x)) return 1;
+  if (/多雲時晴|多雲.*晴/.test(x)) return 2;
+  if (/陰|多雲/.test(x)) return 3;
+  if (/晴/.test(x)) return 0;
+  return 3;
+}
+// 抓氣象署一週預報並彙總成 {縣市: {日期: w}}；失敗回 null（fallback Open-Meteo）
+async function cwaWeekWeather(env) {
+  const key = s(env && env.CWA_API_KEY).trim();
+  if (!key) return null;
+  try {
+    const resp = await fetch("https://opendata.cwa.gov.tw/api/v1/rest/datastore/F-D0047-091?Authorization=" +
+      encodeURIComponent(key) + "&format=JSON", { signal: AbortSignal.timeout(8000) });
+    if (!resp.ok) { console.error("cwa weather http", resp.status); return null; }
+    const j = await resp.json();
+    const locs = (((j.records || {}).Locations || [])[0] || {}).Location || [];
+    if (!locs.length) return null;
+    const num = (v) => { const n = parseFloat(String(v == null ? "" : v).replace(/[^0-9.\-]/g, "")); return isNaN(n) ? null : n; };
+    const out = {};
+    for (const loc of locs) {
+      const byDate = {};
+      for (const el of loc.WeatherElement || []) {
+        const name = s(el.ElementName);
+        for (const slot of el.Time || []) {
+          const start = s(slot.StartTime || slot.DataTime), end = s(slot.EndTime || slot.StartTime || slot.DataTime);
+          if (!start) continue;
+          const valObj = (slot.ElementValue || [])[0] || {};
+          const val = Object.values(valObj)[0];
+          // 時段跨到的每個日期都計入（12 小時時段最多跨 2 天）
+          let d = start.slice(0, 10);
+          const last = end.slice(0, 10);
+          for (let guard = 0; guard < 3; guard++) {
+            const w = byDate[d] || (byDate[d] = { code: null, wxText: "", tmax: null, tmin: null,
+              feelMax: null, feelMin: null, rain: null, precip: null, wind: null, gust: null, uv: null });
+            const n = num(val);
+            if (/天氣現象/.test(name)) { if (s(val) && (!w.wxText || start.slice(11, 13) === "06")) { w.wxText = s(val); w.code = cwaWxCode(val); } }
+            else if (/最高體感溫度/.test(name) && n != null) w.feelMax = Math.max(w.feelMax == null ? -99 : w.feelMax, Math.round(n));
+            else if (/最低體感溫度/.test(name) && n != null) w.feelMin = Math.min(w.feelMin == null ? 99 : w.feelMin, Math.round(n));
+            else if (/最高溫度/.test(name) && n != null) w.tmax = Math.max(w.tmax == null ? -99 : w.tmax, Math.round(n));
+            else if (/最低溫度/.test(name) && n != null) w.tmin = Math.min(w.tmin == null ? 99 : w.tmin, Math.round(n));
+            else if (/降雨機率/.test(name) && n != null) w.rain = Math.max(w.rain == null ? 0 : w.rain, Math.round(n));
+            else if (/風速/.test(name) && n != null) { const kmh = Math.round(n * 3.6); w.wind = Math.max(w.wind || 0, kmh); w.gust = w.wind; }
+            else if (/紫外線/.test(name) && n != null) w.uv = Math.max(w.uv || 0, n);
+            if (d >= last) break;
+            d = new Date(Date.parse(d) + 86400000).toISOString().slice(0, 10);
+          }
+        }
+      }
+      // 只留有溫度資料的日期
+      for (const d of Object.keys(byDate)) if (byDate[d].tmax == null || byDate[d].tmin == null) delete byDate[d];
+      if (Object.keys(byDate).length) out[s(loc.LocationName)] = byDate;
+    }
+    return Object.keys(out).length ? out : null;
+  } catch (e) { console.error("cwa weather failed", String(e && e.message || e)); return null; }
+}
+async function activityWeather(env, act, opts) {
   const start = s(act.event_date).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) return { error: "此活動尚未設定日期，無法查天氣。" };
   const days = Math.min(10, Math.max(1, activityDayCount(act) || 1));
   const today = todayTaipei();
   const horizon = new Date(Date.parse(today) + 15 * 86400000).toISOString().slice(0, 10);
   if (start > horizon) return { error: `活動 ${start} 還太遠，天氣預報約出發前 15 天才開放，出發前再打 /天氣。` };
-  // 逐日平行查詢（v209）：串行 4 天外部 API 拖慢 webhook，LINE 逾時斷線會取消處理導致無回覆
+  const cwa = await cwaWeekWeather(env);
+  let usedCwa = false, usedOm = false;
+  const dayWeather = async (place, date) => {
+    const county = CWA_COUNTY[s(place).replace(/[市縣]$/, "")];
+    const w = cwa && county && cwa[county] && cwa[county][date];
+    if (w) { usedCwa = true; return w; }
+    if (date > horizon) return null;
+    const geo = place ? await geocodePlace(place) : null;
+    const om = geo ? await dailyWeatherAt(geo, date) : null;
+    if (om) usedOm = true;
+    return om;
+  };
+  // 逐日平行查詢（v209）：串行外部 API 拖慢 webhook，LINE 逾時斷線會取消處理導致無回覆
   const rows = await Promise.all(Array.from({ length: days }, async (_, i) => {
     const date = new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10);
     const place = dayPlaceName(act, i);
-    const geo = place ? await geocodePlace(place) : null;
-    const w = geo && date <= horizon ? await dailyWeatherAt(geo, date) : null;
+    const w = await dayWeather(place, date);
     return { date, place: place || s(act.area), w };
   }));
   // 回程台北天氣（最後一天）：衣物建議頁評估下車溫差
   let taipei = null;
   if (opts && opts.taipei && rows.length) {
     const last = rows[rows.length - 1];
-    const w = last.date <= horizon
-      ? await dailyWeatherAt({ lat: TW_COORDS["台北"][0], lon: TW_COORDS["台北"][1] }, last.date) : null;
-    taipei = { date: last.date, place: "台北", w };
+    taipei = { date: last.date, place: "台北", w: await dayWeather("台北", last.date) };
   }
-  return { rows, taipei };
+  const source = usedCwa && usedOm ? "中央氣象署＋Open-Meteo" : usedCwa ? "中央氣象署" : "Open-Meteo";
+  return { rows, taipei, source };
 }
 function queryTimeTaipei(at, cached, permanent) {
   const parts = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei",
@@ -3334,7 +3420,7 @@ function weatherFlexBubble(env, act, rows, meta, pageLabel) {
       ...rows.map((r, i) => {
         const d = new Date(Date.parse(r.date) + 8 * 3600000);
         const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}（${wk[d.getUTCDay()]}）`;
-        const cond = r.w ? (WMO_ZH[r.w.code] || ["🌡️", "—"]) : null;
+        const cond = r.w ? [(WMO_ZH[r.w.code] || ["🌡️"])[0], r.w.wxText || (WMO_ZH[r.w.code] || ["🌡️", "—"])[1]] : null;
         return { type: "box", layout: "horizontal", backgroundColor: "#F6F1E7",
           cornerRadius: "12px", paddingAll: "12px", margin: "sm", contents: [
           { type: "box", layout: "vertical", flex: 5, contents: [
@@ -3354,7 +3440,7 @@ function weatherFlexBubble(env, act, rows, meta, pageLabel) {
           ] },
         ] };
       }),
-      { type: "text", text: "資料：Open-Meteo・查詢當下預報，出發前再確認一次。",
+      { type: "text", text: `資料：${meta && meta.source || "Open-Meteo"}・查詢當下預報，出發前再確認一次。`,
         size: "xs", color: "#94A3B8", margin: "md", wrap: true },
     ] },
   ];
@@ -3372,7 +3458,7 @@ function weatherText(act, rows) {
     const d = new Date(Date.parse(r.date) + 8 * 3600000);
     const label = `${d.getUTCMonth() + 1}/${d.getUTCDate()}（${wk[d.getUTCDay()]}）${r.place}`;
     if (!r.w) return `${label}：預報未開放`;
-    const cond = WMO_ZH[r.w.code] || ["🌡️", "—"];
+    const cond = [(WMO_ZH[r.w.code] || ["🌡️"])[0], r.w.wxText || (WMO_ZH[r.w.code] || ["🌡️", "—"])[1]];
     return `${label}：${cond[0]} ${cond[1]} ${r.w.tmin}～${r.w.tmax}°C 降雨 ${r.w.rain == null ? "—" : r.w.rain + "%"}`;
   }).join("\n");
 }
@@ -3405,7 +3491,7 @@ function weatherAdviceSections(result) {
   const back = [];
   if (taipei && taipei.w) {
     const tw = taipei.w;
-    const cond = WMO_ZH[tw.code] || ["🌡️", "—"];
+    const cond = [(WMO_ZH[tw.code] || ["🌡️"])[0], tw.wxText || (WMO_ZH[tw.code] || ["🌡️", "—"])[1]];
     back.push(`${dateLabelZh(taipei.date)} 回程台北：${cond[0]} ${cond[1]} ${tw.tmin}～${tw.tmax}°C，降雨 ${tw.rain == null ? "—" : tw.rain + "%"}。`);
     const last = rows[rows.length - 1];
     const diff = tw.tmin - last.w.tmin;
@@ -3432,7 +3518,7 @@ function weatherHighlightSections(result) {
 }
 function weatherFlexCarousel(env, act, result, meta) {
   const bubbles = [
-    weatherFlexBubble(env, act, result.rows, meta, "1/2"),
+    weatherFlexBubble(env, act, result.rows, { ...meta, source: result.source }, "1/2"),
     queryPageBubble(env, act, meta, { title: `🧥 ${tripNumberLabel(act)} 衣物建議`, pageLabel: "2/2",
       subtitle: "依活動期間預報＋回程台北＋逐日重點",
       sections: [...weatherAdviceSections(result), ...weatherHighlightSections(result)] }),
@@ -3728,7 +3814,7 @@ async function galaxyPrompt(env, act) {
   const itinerary = (raw || dayTexts.map((x, i) => `第${i + 1}天：${x}`).join("\n") ||
     s(act.itinerary) || s(act.title)).slice(0, 6000);
   let weatherData = "";
-  const w = await activityWeather(act).catch(() => null);
+  const w = await activityWeather(env, act).catch(() => null);
   if (w && w.rows) {
     const lines = await Promise.all(w.rows.map(async (r) => {
       const cond = r.w ? (WMO_ZH[r.w.code] || ["", "—"])[1] : "預報未開放";
@@ -4306,7 +4392,7 @@ async function prefetchQueries(env, act, skip) {
   const jobs = [];
   if (skip !== "/天氣") jobs.push((async () => {
     if (await queryCacheGet(env, act.id, "/天氣")) return;
-    const r = await activityWeather(act, { taipei: true });
+    const r = await activityWeather(env, act, { taipei: true });
     if (r && !r.error && !Array.isArray(r)) await queryCachePut(env, act.id, "/天氣", r);
   })().catch((e) => console.error("prefetch weather failed", String(e && e.message || e))));
   if (skip !== "/潮汐") jobs.push((async () => {
@@ -5233,8 +5319,9 @@ async function handleLineWebhook(request, env, ctx) {
             // 一對一能查到綁定活動＝/測試 模式，不受 4 小時冷卻限制、每次重查
             const bypassCooldown = !(ev.source && (ev.source.groupId || ev.source.roomId));
             let meta = bypassCooldown ? null : await queryCacheGet(env, act.id, "/天氣");
+            if (meta && meta.data && !meta.data.source) meta = null; // v249 舊 Open-Meteo 留底失效重查氣象署
             if (meta && Array.isArray(meta.data)) meta = null; // 舊版留底無台北/衣物資料，重查一次
-            let result = meta ? meta.data : await activityWeather(act, { taipei: true });
+            let result = meta ? meta.data : await activityWeather(env, act, { taipei: true });
             if (result.error) {
               await replyLine(env, ev.replyToken, [{ type: "text", text: "🌦️ " + result.error, quickReply: queryQuickReply("/天氣") }]);
             } else {
