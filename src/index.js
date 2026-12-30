@@ -2812,8 +2812,9 @@ function commandQuickReply(cmds) {
   return { items: cmds.map((c) => ({ type: "action",
     action: { type: "message", label: labels[c] || c, text: c } })) };
 }
+// 打包清單回覆下方排除自己（v242：天氣組 quick reply 不顯示當前指令）
 const PACKING_QUICK_REPLY = commandQuickReply(
-  ["/打包檢查清單","/天氣","/潮汐","/拍星空","/日出","/日落"]);
+  ["/天氣","/潮汐","/拍星空","/日出","/日落"]);
 function packingActivityText(act) {
   return [act.title, act.area, act.date_text, act.itinerary, act.original_text,
     act.notes, act.itinerary_days].map(s).join("\n");
@@ -3210,9 +3211,15 @@ function queryTimeFooterText(at, cached, permanent) {
 }
 // /天氣 /潮汐 /拍星空：每活動每指令 4 小時冷卻，冷卻內回留底結果
 const QUERY_COOLDOWN_MS = 4 * 3600000;
-const QUERY_QUICK_REPLY = commandQuickReply(["/天氣","/潮汐","/拍星空","/日出","/日落","/打包檢查清單"]);
-// 拍星空處理中/結果卡 quick reply：/查星空 取回留底結果
-const GALAXY_QUICK_REPLY = commandQuickReply(["/查星空","/天氣","/潮汐","/拍星空","/日出","/日落","/打包檢查清單"]);
+const QUERY_COMMANDS = ["/天氣","/潮汐","/拍星空","/日出","/日落","/打包檢查清單"];
+// v242：quick reply 排除當前指令（如 /天氣 下方不顯示天氣）；/行程<編號> 無排除、全顯示
+function queryQuickReply(exclude) {
+  return commandQuickReply(QUERY_COMMANDS.filter((c) => c !== exclude));
+}
+// 拍星空處理中/結果卡 quick reply：/查星空 取回留底結果，同樣排除當前指令
+function galaxyQuickReply(exclude) {
+  return commandQuickReply(["/查星空", ...QUERY_COMMANDS].filter((c) => c !== exclude));
+}
 async function queryCacheGet(env, actId, cmd, opts) {
   try {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS query_result_cache
@@ -5005,7 +5012,7 @@ async function handleLineWebhook(request, env, ctx) {
               await replyFlexOrText(env, ev.replyToken, `${tripNumberLabel(act)} ${s(act.title)}`.slice(0, 100),
                 originalFlexCarousel(env, [act]),
                 `${tripNumberLabel(act)} ${s(act.title)}\n${liffUrl(env, `page=detail&id=${encodeURIComponent(act.id)}`)}`,
-                QUERY_QUICK_REPLY);
+                queryQuickReply());
             }
           } else {
             let acts, title, emptyText;
@@ -5132,14 +5139,14 @@ async function handleLineWebhook(request, env, ctx) {
             if (meta && Array.isArray(meta.data)) meta = null; // 舊版留底無台北/衣物資料，重查一次
             let result = meta ? meta.data : await activityWeather(act, { taipei: true });
             if (result.error) {
-              await replyLine(env, ev.replyToken, [{ type: "text", text: "🌦️ " + result.error, quickReply: QUERY_QUICK_REPLY }]);
+              await replyLine(env, ev.replyToken, [{ type: "text", text: "🌦️ " + result.error, quickReply: queryQuickReply("/天氣") }]);
             } else {
               if (!meta) meta = { at: await queryCachePut(env, act.id, "/天氣", result), cached: false };
               await replyFlexOrText(env, ev.replyToken,
                 `${tripNumberLabel(act)} 天氣`.slice(0, 100),
                 weatherFlexCarousel(env, act, result, meta),
                 weatherText(act, result.rows) + "\n" + weatherAdviceText(result) + "\n" + queryTimeTaipei(meta.at, meta.cached),
-                QUERY_QUICK_REPLY);
+                queryQuickReply("/天氣"));
               // 背景預查潮汐+星空存 D1，之後點 quick reply 秒回留底
               backgroundPrefetch(ctx, env, act, "/天氣");
             }
@@ -5167,14 +5174,14 @@ async function handleLineWebhook(request, env, ctx) {
             let result = ensured.result;
             if (result.error) {
               await replyLine(env, ev.replyToken, [{ type: "text",
-                text: (cmdNorm === "/日出" ? "🌅 " : "🌇 ") + result.error, quickReply: QUERY_QUICK_REPLY }]);
+                text: (cmdNorm === "/日出" ? "🌅 " : "🌇 ") + result.error, quickReply: queryQuickReply(cmdNorm) }]);
             } else {
               if (!meta) meta = { at: new Date().toISOString(), cached: false, permanent: false };
               await replyFlexOrText(env, ev.replyToken,
                 `${tripNumberLabel(act)} ${cmdNorm.slice(1)}`.slice(0, 100),
                 sunFlexCarousel(env, act, result, meta, cmdNorm),
                 sunText(act, result, cmdNorm) + "\n" + queryTimeTaipei(meta.at, meta.cached, meta.permanent),
-                QUERY_QUICK_REPLY);
+                queryQuickReply(cmdNorm));
               backgroundPrefetch(ctx, env, act, cmdNorm);
             }
           }
@@ -5202,14 +5209,14 @@ async function handleLineWebhook(request, env, ctx) {
               if (meta && Array.isArray(meta.data)) meta = null; // 舊版留底無海象資料，重查一次
               let result = meta ? meta.data : await activityTide(act);
               if (result.error) {
-                await replyLine(env, ev.replyToken, [{ type: "text", text: "🌊 " + result.error, quickReply: QUERY_QUICK_REPLY }]);
+                await replyLine(env, ev.replyToken, [{ type: "text", text: "🌊 " + result.error, quickReply: queryQuickReply("/潮汐") }]);
               } else {
                 if (!meta) meta = { at: await queryCachePut(env, act.id, "/潮汐", result), cached: false };
                 await replyFlexOrText(env, ev.replyToken,
                   `${tripNumberLabel(act)} 潮汐・海象`.slice(0, 100),
                   tideFlexCarousel(env, act, result, meta),
                   tideText(act, result.rows) + "\n" + seaText(result) + "\n" + queryTimeTaipei(meta.at, meta.cached),
-                  QUERY_QUICK_REPLY);
+                  queryQuickReply("/潮汐"));
                 backgroundPrefetch(ctx, env, act, "/潮汐");
               }
             } else if (cmd === "/查星空") {
@@ -5232,19 +5239,19 @@ async function handleLineWebhook(request, env, ctx) {
                     galaxyResultText(result).slice(0, 4000) + "\n" +
                     astroSections(result.astro).map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n") +
                     "\n" + queryTimeTaipei(result.at, result.cached),
-                  GALAXY_QUICK_REPLY);
+                  galaxyQuickReply("/查星空"));
               } else if (job && (job.status === "pending" || job.status === "running")) {
                 await replyLine(env, ev.replyToken, [{ type: "text",
                   text: "🌌 拍星空評估還在處理中，請稍等約 1 分鐘再按下方「/查星空」取結果。",
-                  quickReply: GALAXY_QUICK_REPLY }]);
+                  quickReply: galaxyQuickReply() }]);
               } else if (job && job.status === "error") {
                 await replyLine(env, ev.replyToken, [{ type: "text",
                   text: "🌌 " + (job.error || "拍星空評估失敗") + "\n請再打 /拍星空 重新查詢。",
-                  quickReply: GALAXY_QUICK_REPLY }]);
+                  quickReply: galaxyQuickReply("/查星空") }]);
               } else {
                 await replyLine(env, ev.replyToken, [{ type: "text",
                   text: "🌌 目前沒有拍星空評估結果，請先打 /拍星空 查詢。",
-                  quickReply: GALAXY_QUICK_REPLY }]);
+                  quickReply: galaxyQuickReply("/查星空") }]);
               }
             } else {
               // 冷卻內（綁定群組）直接回留底 Flex；需重查時先文字回處理中，
@@ -5259,13 +5266,13 @@ async function handleLineWebhook(request, env, ctx) {
                     astroSections(cached.astro).map((sec) => sec.heading + "\n" + sec.lines.join("\n")).join("\n") + "\n" +
                     galaxyResultText(cached).slice(0, 4000) +
                     "\n" + queryTimeTaipei(cached.at, true),
-                  GALAXY_QUICK_REPLY);
+                  galaxyQuickReply("/拍星空"));
               } else if (!(await queryCacheGet(env, act.id, "/天氣"))) {
                 // 第一次打星空無天氣留底：先請查天氣，背景已丟查天氣流程
                 // （天氣存 D1 後接著預查潮汐+星空），查完天氣再打 /查星空 取結果
                 await replyLine(env, ev.replyToken, [{ type: "text",
                   text: "🌌 請先查天氣，再查星空。\n已在背景幫你查詢天氣（並預查潮汐與星空），請按下方「/天氣」看天氣，約 1 分鐘後再按「/查星空」取星空評估。",
-                  quickReply: commandQuickReply(["/天氣","/查星空","/潮汐","/拍星空","/日出","/日落","/打包檢查清單"]) }]);
+                  quickReply: commandQuickReply(["/天氣","/查星空","/潮汐","/日出","/日落","/打包檢查清單"]) }]);
                 backgroundPrefetch(ctx, env, act, null);
               } else {
                 const { existing } = await galaxyJobStart(env, act.id);
@@ -5273,7 +5280,7 @@ async function handleLineWebhook(request, env, ctx) {
                   text: existing
                     ? "🌌 拍星空評估正在處理中，不用重複查詢。約 1 分鐘後按下方「/查星空」取結果。"
                     : "🌌 正在處理你的查詢（AI 評估約需數十秒），完成後按下方「/查星空」取結果。",
-                  quickReply: GALAXY_QUICK_REPLY }]);
+                  quickReply: galaxyQuickReply("/拍星空") }]);
                 // 回覆已送出，同一背景工作接著算；若被取消，cron 會接手 pending 工作
                 await runGalaxyJob(env, act.id)
                   .catch((e) => console.error("galaxy job failed", String(e && e.message || e)));
