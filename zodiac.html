@@ -52,6 +52,18 @@ textarea{width:100%;min-height:130px;background:#0F0A24;color:#EDE9FE;border:1px
 .histRow .info .d{color:#8B7BC7;font-size:.78rem;margin-top:2px}
 .histRow button{flex:none;border:1px solid #6D28D9;background:#1E1545;color:#DDD6FE;border-radius:10px;padding:8px 10px;font-weight:800;font-size:.85rem}
 .histRow .activeTag{flex:none;background:#06C755;color:#fff;border-radius:999px;padding:5px 10px;font-weight:900;font-size:.78rem}
+.birth{padding:16px}.birth h3{margin-bottom:6px}.birth .hint{color:#A78BFA;font-size:.82rem;line-height:1.55;margin:0 0 12px}
+.birthGrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.birthGrid label{color:#A78BFA;font-size:.78rem;display:block}
+.birthGrid input,.birthGrid select{width:100%;margin-top:5px;background:#0F0A24;color:#FDE68A;border:1px solid #6D28D9;border-radius:12px;padding:11px 10px;font-size:1rem}
+.birthGrid .wide{grid-column:1/-1}.birthBtns{display:flex;gap:10px;margin-top:12px}
+.birthBtns button{flex:1;border:0;border-radius:14px;padding:13px;font-size:1rem;font-weight:900;background:#6D28D9;color:#fff}
+.birthBtns button.ghost{flex:0 0 92px;background:#1E1545;border:1px solid #6D28D9;color:#DDD6FE}
+.chart{margin-top:14px}.chartGrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.planet{background:#120B2E;border:1px solid #32235E;border-radius:16px;padding:12px;min-width:0}
+.planet .pn{color:#A78BFA;font-size:.82rem;font-weight:800}.planet .ps{font-size:1.08rem;font-weight:900;color:#FDE68A;margin:5px 0 3px}
+.planet .pd{color:#EDE9FE;font-size:.9rem}.planet .pm{color:#A78BFA;font-size:.8rem;line-height:1.5;margin-top:6px}
+.chartNote{color:#A78BFA;font-size:.82rem;line-height:1.6;margin-top:12px}
+.setSun{width:100%;margin-top:12px;border:1px solid #FBBF24;background:#3A2E0D;color:#FCD34D;border-radius:14px;padding:12px;font-weight:900}
 .viewRow{display:flex;gap:8px;padding:8px 0;border-bottom:1px solid #2A1D52;color:#CBD5E1;font-size:.9rem}
 .viewRow:last-child{border-bottom:0}.viewRow .t{margin-left:auto;color:#8B7BC7;font-size:.8rem;flex:none}
 </style>
@@ -62,12 +74,27 @@ textarea{width:100%;min-height:130px;background:#0F0A24;color:#EDE9FE;border:1px
   <div class="pick"><label for="mySign">你的星座</label>
     <select id="mySign" disabled><option>載入中…</option></select></div>
 </div>
+<section class="card birth" id="birthCard">
+  <h3>✨ 我的出生星盤</h3>
+  <p class="hint">輸入出生年月日、時間與地點，計算太陽、月亮、上升、金星、火星等星座。資料只存在這支手機，不會上傳。</p>
+  <div class="birthGrid">
+    <label>出生日期<input type="date" id="birthDate" autocomplete="bday"></label>
+    <label>出生時間（可不填）<input type="time" id="birthTime"></label>
+    <label class="wide">出生地點<select id="birthPlace"></select></label>
+    <label id="latWrap" hidden>緯度<input type="number" id="birthLat" step="0.0001" inputmode="decimal" placeholder="25.0330"></label>
+    <label id="lonWrap" hidden>經度<input type="number" id="birthLon" step="0.0001" inputmode="decimal" placeholder="121.5654"></label>
+    <label id="tzWrap" hidden>時區 UTC+<input type="number" id="birthTz" step="0.25" min="-12" max="14" value="8"></label>
+  </div>
+  <div class="birthBtns"><button id="calcChart">計算我的星盤</button>
+    <button id="clearChart" class="ghost" hidden>清除</button></div>
+  <div id="chartResult"></div>
+</section>
 <div id="app"><div class="msg">載入星座周報中…</div></div>
 <div class="footer"><button id="share" disabled>分享星座周報給群組／好友</button></div>
 <script>
 const LIFF_ID="2008568136-hwE2jXK5";
 const app=document.getElementById("app");
-const CACHE_KEY="zodiac-cache",SIGN_KEY="zodiac-my-sign";
+const CACHE_KEY="zodiac-cache",SIGN_KEY="zodiac-my-sign",BIRTH_KEY="zodiac-birth-chart";
 let token="",data=null,selected=localStorage.getItem(SIGN_KEY)||"",viewed="",jumped=false,contextType="";
 // LIFF context 類型（utou 一對一/group 群組/room/none）：拿不到群組名稱，只記類型進觀看記錄
 const zodiacUrl=extra=>"/api/zodiac?context="+encodeURIComponent(contextType||"none")+(extra?"&"+extra:"");
@@ -215,6 +242,256 @@ function bindDeck(){
     },120);
   };
 }
+
+// ---- 出生星盤（v254）：本機天文公式計算，出生資料只存 localStorage、不上傳 ----
+// 行星位置用 NASA/JPL 近似軌道根數（Keplerian elements），月亮用低精度級數；
+// 精度約角分至小於 1 度，足以判讀星座（落在星座交界 1 度內請以專業星盤軟體複核）。
+const BIRTH_PLACES=[
+  ["台北",25.0330,121.5654,8],["新北（板橋）",25.0143,121.4672,8],
+  ["桃園",24.9936,121.3010,8],["新竹",24.8039,120.9647,8],
+  ["苗栗",24.5602,120.8214,8],["台中",24.1371,120.6869,8],
+  ["彰化",24.0518,120.5161,8],["南投",23.9160,120.6839,8],
+  ["雲林（斗六）",23.7092,120.4313,8],["嘉義",23.4801,120.4491,8],
+  ["台南",22.9999,120.2269,8],["高雄",22.6203,120.3120,8],
+  ["屏東",22.5519,120.5488,8],["宜蘭",24.7021,121.7378,8],
+  ["花蓮",23.9872,121.6016,8],["台東",22.7583,121.1444,8],
+  ["基隆",25.1276,121.7392,8],["澎湖（馬公）",23.5711,119.5793,8],
+  ["金門",24.4321,118.3171,8],["馬祖（南竿）",26.1605,119.9517,8],
+  ["香港",22.3193,114.1694,8],["澳門",22.1987,113.5439,8],
+  ["上海",31.2304,121.4737,8],["北京",39.9042,116.4074,8],
+  ["東京",35.6762,139.6503,9],["首爾",37.5665,126.9780,9],
+  ["新加坡",1.3521,103.8198,8],["曼谷",13.7563,100.5018,7],
+  ["吉隆坡",3.1390,101.6869,8],["洛杉磯",34.0522,-118.2437,-8],
+  ["舊金山",37.7749,-122.4194,-8],["紐約",40.7128,-74.0060,-5],
+  ["溫哥華",49.2827,-123.1207,-8],["多倫多",43.6532,-79.3832,-5],
+  ["倫敦",51.5074,-0.1278,0],["雪梨",-33.8688,151.2093,10],
+  ["其他（手動輸入經緯度）",null,null,8]
+];
+const SIGN_ORDER=["aries","taurus","gemini","cancer","leo","virgo","libra",
+  "scorpio","sagittarius","capricorn","aquarius","pisces"];
+const SIGN_FALLBACK={aries:["牡羊座","♈"],taurus:["金牛座","♉"],gemini:["雙子座","♊"],
+  cancer:["巨蟹座","♋"],leo:["獅子座","♌"],virgo:["處女座","♍"],libra:["天秤座","♎"],
+  scorpio:["天蠍座","♏"],sagittarius:["射手座","♐"],capricorn:["魔羯座","♑"],
+  aquarius:["水瓶座","♒"],pisces:["雙魚座","♓"]};
+const PLANET_MEANING={
+  "太陽":"核心自我與人生方向","月亮":"情緒、安全感與內在需求",
+  "上升":"外在形象與給人的第一印象","水星":"思考、學習與溝通方式",
+  "金星":"愛情、喜好與價值觀","火星":"行動力、慾望與脾氣",
+  "木星":"幸運、擴張與機會","土星":"責任、壓力與人生課題",
+  "天王星":"突破、變化與獨特之處","海王星":"夢想、直覺與浪漫",
+  "冥王星":"深層轉化與執著","天頂":"事業方向與社會形象"};
+const rad=d=>d*Math.PI/180,deg=r=>r*180/Math.PI;
+const norm360=d=>((d%360)+360)%360;
+function signOf(lon){
+  const id=SIGN_ORDER[Math.floor(norm360(lon)/30)%12];
+  const inSign=norm360(lon)%30;
+  const fromData=data&&signs().find(z=>z.id===id);
+  return {id,name:fromData?fromData.name:SIGN_FALLBACK[id][0],
+    emoji:fromData?fromData.emoji:SIGN_FALLBACK[id][1],
+    degree:Math.floor(inSign),minute:Math.floor((inSign%1)*60),lon:norm360(lon)};
+}
+function julianDay(date){return date.getTime()/86400000+2440587.5}
+function sunLongitude(jd){
+  const T=(jd-2451545)/36525;
+  const L0=norm360(280.46646+T*(36000.76983+0.0003032*T));
+  const M=357.52911+T*(35999.05029-0.0001537*T);
+  const C=(1.914602-T*(0.004817+0.000014*T))*Math.sin(rad(M))
+    +(0.019993-0.000101*T)*Math.sin(rad(2*M))+0.000289*Math.sin(rad(3*M));
+  const omega=125.04-1934.136*T;
+  return norm360(L0+C-0.00569-0.00478*Math.sin(rad(omega)));
+}
+function moonLongitude(jd){
+  const T=(jd-2451545)/36525;
+  const Lp=norm360(218.3164477+481267.88123421*T);
+  const D=norm360(297.8501921+445267.1114034*T);
+  const M=norm360(357.5291092+35999.0502909*T);
+  const Mp=norm360(134.9633964+477198.8675055*T);
+  const F=norm360(93.2720950+483202.0175233*T);
+  const terms=[[0,0,1,0,6288774],[2,0,-1,0,1274027],[2,0,0,0,658314],
+    [0,0,2,0,213618],[0,1,0,0,-185116],[0,0,0,2,-114332],
+    [2,0,-2,0,58793],[2,-1,-1,0,57066],[2,0,1,0,53322],
+    [2,-1,0,0,45758],[0,1,-1,0,-40923],[1,0,0,0,-34720],
+    [0,1,1,0,-30383],[2,0,0,-2,15327],[0,0,1,2,-12528],
+    [0,0,1,-2,10980],[4,0,-1,0,10675],[0,0,3,0,10034],
+    [4,0,-2,0,8548],[2,1,-1,0,-7888],[2,1,0,0,-6766],
+    [1,0,-1,0,-5163],[1,1,0,0,4987],[2,-1,1,0,4036],
+    [2,0,2,0,3994],[4,0,0,0,3861],[2,0,-3,0,3665],
+    [0,1,-2,0,-2689],[2,0,-1,2,-2602],[2,-1,-2,0,2390],
+    [1,0,1,0,-2348],[2,-2,0,0,2236],[0,1,2,0,-2120],
+    [0,2,0,0,-2069],[2,-2,-1,0,2048],[2,0,1,-2,-1773],
+    [2,0,0,2,-1495],[0,1,-1,-2,1490],[4,-1,-1,0,-1410],
+    [0,2,1,0,-1344],[2,-1,2,0,-1336]];
+  const E=1-0.002516*T-0.0000074*T*T;
+  let sum=0;
+  for(const [d,m,mp,f,coef] of terms)
+    sum+=coef*Math.pow(E,Math.abs(m))*Math.sin(rad(d*D+m*M+mp*Mp+f*F));
+  return norm360(Lp+sum/1000000);
+}
+// JPL 近似軌道根數（J2000）與每世紀變化率：a(AU) e I(deg) L(deg) ϖ(deg) Ω(deg)
+const PLANET_ELEMENTS={
+  "水星":[0.38709927,0.20563593,7.00497902,252.25032350,77.45779628,48.33076593,
+    0.00000037,0.00001906,-0.00594749,149472.67411175,0.16047689,-0.12534081],
+  "金星":[0.72333566,0.00677672,3.39467605,181.97909950,131.60246718,76.67984255,
+    0.00000390,-0.00004107,-0.00078890,58517.81538729,0.00268329,-0.27769418],
+  "地球":[1.00000261,0.01671123,-0.00001531,100.46457166,102.93768193,0,
+    0.00000562,-0.00004392,-0.01294668,35999.37244981,0.32327364,0],
+  "火星":[1.52371034,0.09339410,1.84969142,-4.55343205,-23.94362959,49.55953891,
+    0.00001847,0.00007882,-0.00813131,19140.30268499,0.44441088,-0.29257343],
+  "木星":[5.20288700,0.04838624,1.30439695,34.39644051,14.72847983,100.47390909,
+    -0.00011607,-0.00013253,-0.00183714,3034.74612775,0.21252668,0.20469106],
+  "土星":[9.53667594,0.05386179,2.48599187,49.95424423,92.59887831,113.66242448,
+    -0.00125060,-0.00050991,0.00193609,1222.49362201,-0.41897216,-0.28867794],
+  "天王星":[19.18916464,0.04725744,0.77263783,313.23810451,170.95427630,74.01692503,
+    -0.00196176,-0.00004397,-0.00242939,428.48202785,0.40805281,0.04240589],
+  "海王星":[30.06992276,0.00859048,1.77004347,-55.12002969,44.96476227,131.78422574,
+    0.00026291,0.00005105,0.00035372,218.45945325,-0.32241464,-0.00508664],
+  "冥王星":[39.48211675,0.24882730,17.14001206,238.92903833,224.06891629,110.30393684,
+    -0.00031596,0.00005170,0.00004818,145.20780515,-0.04062942,-0.01183482]};
+function planetHelio(name,jd){
+  const e=PLANET_ELEMENTS[name],T=(jd-2451545)/36525;
+  const a=e[0]+e[6]*T,ec=e[1]+e[7]*T,I=rad(e[2]+e[8]*T);
+  const L=norm360(e[3]+e[9]*T),wbar=e[4]+e[10]*T,node=e[5]+e[11]*T;
+  const w=rad(wbar-node),M=rad(norm360(L-wbar));
+  let E=M+ec*Math.sin(M);
+  for(let i=0;i<8;i++)E=E-(E-ec*Math.sin(E)-M)/(1-ec*Math.cos(E));
+  const xp=a*(Math.cos(E)-ec),yp=a*Math.sqrt(1-ec*ec)*Math.sin(E);
+  const v=Math.atan2(yp,xp),r=Math.hypot(xp,yp);
+  const u=v+w,cosO=Math.cos(rad(node)),sinO=Math.sin(rad(node)),cosI=Math.cos(I);
+  return [r*(cosO*Math.cos(u)-sinO*Math.sin(u)*cosI),
+          r*(sinO*Math.cos(u)+cosO*Math.sin(u)*cosI),
+          r*Math.sin(u)*Math.sin(I)];
+}
+function planetLongitude(name,jd,earth){
+  const p=planetHelio(name,jd);
+  return norm360(deg(Math.atan2(p[1]-earth[1],p[0]-earth[0])));
+}
+function ascendantMc(jd,lat,lon){
+  const T=(jd-2451545)/36525;
+  let gmst=280.46061837+360.98564736629*(jd-2451545)
+    +0.000387933*T*T-T*T*T/38710000;
+  const lst=norm360(gmst+lon);
+  const eps=rad(23.4392911-0.0000004*(jd-2451545));
+  const ramc=rad(lst);
+  const mc=norm360(deg(Math.atan2(Math.tan(ramc),Math.cos(eps)))+
+    (Math.cos(ramc)<0?180:0));
+  const asc=norm360(deg(Math.atan2(Math.cos(ramc),
+    -(Math.sin(ramc)*Math.cos(eps)+Math.tan(rad(lat))*Math.sin(eps)))));
+  return {asc,mc};
+}
+function calcChart(birth){
+  const [y,mo,d]=birth.date.split("-").map(Number);
+  const hasTime=!!birth.time;
+  const [hh,mm]=hasTime?birth.time.split(":").map(Number):[12,0];
+  const utc=new Date(Date.UTC(y,mo-1,d,hh,mm)-birth.tz*3600000);
+  const jd=julianDay(utc),earth=planetHelio("地球",jd);
+  const rows=[["☀️","太陽",sunLongitude(jd)],["🌙","月亮",moonLongitude(jd)]];
+  if(hasTime){
+    const {asc,mc}=ascendantMc(jd,birth.lat,birth.lon);
+    rows.push(["⬆️","上升",asc]);
+    rows.push(["☿️","水星",planetLongitude("水星",jd,earth)],
+      ["♀️","金星",planetLongitude("金星",jd,earth)],
+      ["♂️","火星",planetLongitude("火星",jd,earth)],
+      ["♃","木星",planetLongitude("木星",jd,earth)],
+      ["♄","土星",planetLongitude("土星",jd,earth)],
+      ["♅","天王星",planetLongitude("天王星",jd,earth)],
+      ["♆","海王星",planetLongitude("海王星",jd,earth)],
+      ["♇","冥王星",planetLongitude("冥王星",jd,earth)],
+      ["🎯","天頂",mc]);
+  }else{
+    rows.push(["☿️","水星",planetLongitude("水星",jd,earth)],
+      ["♀️","金星",planetLongitude("金星",jd,earth)],
+      ["♂️","火星",planetLongitude("火星",jd,earth)],
+      ["♃","木星",planetLongitude("木星",jd,earth)],
+      ["♄","土星",planetLongitude("土星",jd,earth)],
+      ["♅","天王星",planetLongitude("天王星",jd,earth)],
+      ["♆","海王星",planetLongitude("海王星",jd,earth)],
+      ["♇","冥王星",planetLongitude("冥王星",jd,earth)]);
+  }
+  return {hasTime,rows:rows.map(([icon,name,lon])=>{const sg=signOf(lon);return {icon,name,signId:sg.id,signName:sg.name,emoji:sg.emoji,degree:sg.degree,minute:sg.minute,lon:sg.lon}})};
+}
+function birthFromForm(){
+  const date=document.getElementById("birthDate").value;
+  const time=document.getElementById("birthTime").value;
+  const placeIdx=Number(document.getElementById("birthPlace").value);
+  const place=BIRTH_PLACES[placeIdx];
+  let lat=place[1],lon=place[2],tz=place[3];
+  if(lat===null){
+    lat=Number(document.getElementById("birthLat").value);
+    lon=Number(document.getElementById("birthLon").value);
+    tz=Number(document.getElementById("birthTz").value);
+  }
+  if(!date)throw new Error("請先填出生日期");
+  const year=Number(date.slice(0,4));
+  if(!(year>=1900&&year<=2100))throw new Error("出生年份請填 1900～2100");
+  if(!(lat>=-90&&lat<=90)||!(lon>=-180&&lon<=180)||!(tz>=-12&&tz<=14))
+    throw new Error("出生地點經緯度或時區不正確");
+  return {date,time,placeIdx,placeName:place[0],lat,lon,tz};
+}
+function renderChart(birth){
+  const chart=calcChart(birth);
+  const sun=chart.rows.find(r=>r.name==="太陽");
+  const box=document.getElementById("chartResult");
+  box.innerHTML=`<div class="chart"><div class="chartGrid">${chart.rows.map(r=>`
+    <div class="planet"><div class="pn">${r.icon} ${r.name}</div>
+      <div class="ps">${r.emoji} ${esc(r.signName)}</div>
+      <div class="pd">${r.degree}°${String(r.minute).padStart(2,"0")}′</div>
+      <div class="pm">${esc(PLANET_MEANING[r.name]||"")}</div></div>`).join("")}</div>
+    <div class="chartNote">${chart.hasTime
+      ?"上升與天頂依出生時間、地點計算；出生時間差幾分鐘，上升度數會跟著變。"
+      :"未填出生時間：以當天中午估算，月亮可能差幾度，也算不出上升與天頂；填了時間會更準。"}
+      任一星落在星座 0° 或 29° 附近（交界）時，建議再用專業星盤軟體複核。</div>
+    ${sun&&sun.signId!==selected?`<button class="setSun" id="setSunSign">把太陽星座「${esc(sun.signName)}」設為我的星座</button>`:""}
+  </div>`;
+  const setBtn=document.getElementById("setSunSign");
+  if(setBtn)setBtn.onclick=()=>{
+    selected=sun.signId;viewed=sun.signId;
+    try{localStorage.setItem(SIGN_KEY,sun.signId)}catch(e){}
+    if(data){render();scrollToSign(sun.signId,true)}
+    if(token)api("/api/zodiac/sign","POST",{sign:sun.signId}).catch(()=>{});
+    renderChart(birth);
+  };
+  document.getElementById("clearChart").hidden=false;
+}
+function fillBirthForm(birth){
+  document.getElementById("birthDate").value=birth.date||"";
+  document.getElementById("birthTime").value=birth.time||"";
+  document.getElementById("birthPlace").value=String(birth.placeIdx||0);
+  toggleManualPlace();
+  if(BIRTH_PLACES[birth.placeIdx||0][1]===null){
+    document.getElementById("birthLat").value=birth.lat;
+    document.getElementById("birthLon").value=birth.lon;
+    document.getElementById("birthTz").value=birth.tz;
+  }
+}
+function toggleManualPlace(){
+  const manual=BIRTH_PLACES[Number(document.getElementById("birthPlace").value)][1]===null;
+  for(const id of ["latWrap","lonWrap","tzWrap"])
+    document.getElementById(id).hidden=!manual;
+}
+function initBirthChart(){
+  const sel=document.getElementById("birthPlace");
+  sel.innerHTML=BIRTH_PLACES.map((p,i)=>`<option value="${i}">${esc(p[0])}</option>`).join("");
+  sel.onchange=toggleManualPlace;
+  document.getElementById("calcChart").onclick=()=>{
+    try{
+      const birth=birthFromForm();
+      try{localStorage.setItem(BIRTH_KEY,JSON.stringify(birth))}catch(e){}
+      renderChart(birth);
+    }catch(e){alert(e.message||e)}
+  };
+  document.getElementById("clearChart").onclick=()=>{
+    try{localStorage.removeItem(BIRTH_KEY)}catch(e){}
+    document.getElementById("birthDate").value="";
+    document.getElementById("birthTime").value="";
+    document.getElementById("chartResult").innerHTML="";
+    document.getElementById("clearChart").hidden=true;
+  };
+  try{
+    const saved=JSON.parse(localStorage.getItem(BIRTH_KEY)||"null");
+    if(saved&&saved.date){fillBirthForm(saved);renderChart(saved)}
+  }catch(e){}
+}
+
 document.getElementById("mySign").onchange=e=>{
   const id=e.target.value;
   if(!signs().some(z=>z.id===id))return;
@@ -257,6 +534,7 @@ document.getElementById("share").onclick=async()=>{
   }catch(e){if(e&&e.name!=="AbortError")alert("分享失敗："+(e.message||e))}
 };
 (async()=>{
+  initBirthChart();
   try{
     try{const c=JSON.parse(localStorage.getItem(CACHE_KEY)||"null");
       if(c&&c.weekly){data=c;render()}}catch(e){} // 本機暫存先畫
@@ -271,6 +549,7 @@ document.getElementById("share").onclick=async()=>{
     viewed=selected;jumped=false;
     try{localStorage.setItem(SIGN_KEY,selected)}catch(e){}
     cache();render();
+    try{const b=JSON.parse(localStorage.getItem(BIRTH_KEY)||"null");if(b&&b.date)renderChart(b)}catch(e){}
   }catch(e){
     if(!data)app.innerHTML=`<div class="msg err">❌ ${esc(e.message||e)}</div>`;
   }

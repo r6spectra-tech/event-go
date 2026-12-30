@@ -3005,6 +3005,8 @@ async function packingChecksFor(env, activityId, userId) {
 // v253：觀看記錄加記 LIFF context 類型（utou 一對一/group 群組/room 多人聊天室/
 // none 外部開啟，LIFF 拿不到群組名稱與 groupId，只能記類型）。
 // 各人選擇的星座存 D1 zodiac_prefs（userId）＋LIFF 本機暫存，下次開啟預設該星座。
+// v254：LIFF 出生星盤（出生年月日/時間/地點算太陽月亮上升金星火星等）純前端本機計算，
+// 出生資料只存手機 localStorage、不上傳，後端不需改。
 const ZODIAC_SIGNS = [
   ["aries","牡羊座","♈","3/21–4/19"],["taurus","金牛座","♉","4/20–5/20"],
   ["gemini","雙子座","♊","5/21–6/21"],["cancer","巨蟹座","♋","6/22–7/22"],
