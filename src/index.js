@@ -3000,6 +3000,8 @@ async function packingChecksFor(env, activityId, userId) {
 // ---------- 星座周報（v251，/星座 指令不公開、不列入 /指令）----------
 // 每週由管理者在 LIFF 貼上整篇週報文字匯入（POST /api/zodiac/weekly），
 // 系統解析總覽/排行/12 星座存 D1 zodiac_weekly；沒匯入過先用內建本週種子。
+// v252：匯入新週舊資料保留（多列，is_active 標目前給大家看的那週，管理者可切換/更新所選週）；
+// 觀看記錄存 zodiac_views，LIFF 底部顯示。
 // 各人選擇的星座存 D1 zodiac_prefs（userId）＋LIFF 本機暫存，下次開啟預設該星座。
 const ZODIAC_SIGNS = [
   ["aries","牡羊座","♈","3/21–4/19"],["taurus","金牛座","♉","4/20–5/20"],
@@ -3130,20 +3132,47 @@ async function ensureZodiacTables(env) {
       updated_by TEXT, updated_at TEXT NOT NULL)`),
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS zodiac_prefs (
       user_id TEXT PRIMARY KEY, sign_id TEXT NOT NULL, updated_at TEXT NOT NULL)`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS zodiac_views (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, display_name TEXT,
+      weekly_id INTEGER, period TEXT, sign_id TEXT, viewed_at TEXT NOT NULL)`),
   ]);
+  // v252 舊表補 is_active（已存在會失敗，忽略）
+  await env.DB.prepare("ALTER TABLE zodiac_weekly ADD COLUMN is_active INTEGER DEFAULT 0")
+    .run().catch(() => {});
 }
-async function zodiacWeekly(env) {
+async function zodiacWeekly(env, weeklyId) {
   await ensureZodiacTables(env);
-  const row = await env.DB.prepare(
-    "SELECT parsed_json,updated_at FROM zodiac_weekly WHERE id=1").first().catch(() => null);
+  let row = null;
+  if (weeklyId) {
+    row = await env.DB.prepare(
+      "SELECT id,parsed_json,updated_at,is_active FROM zodiac_weekly WHERE id=?")
+      .bind(weeklyId).first().catch(() => null);
+  }
+  if (!row) {
+    row = await env.DB.prepare(
+      `SELECT id,parsed_json,updated_at,is_active FROM zodiac_weekly
+       ORDER BY COALESCE(is_active,0) DESC,id DESC LIMIT 1`).first().catch(() => null);
+  }
   if (row && row.parsed_json) {
-    try { return { ...JSON.parse(row.parsed_json), updatedAt: row.updated_at }; } catch {}
+    try { return { ...JSON.parse(row.parsed_json), weeklyId: row.id,
+      isActive: Number(row.is_active) === 1, updatedAt: row.updated_at }; } catch {}
   }
   const parsed = parseZodiacWeekly(ZODIAC_SEED_TEXT);
-  await env.DB.prepare(`INSERT OR IGNORE INTO zodiac_weekly
-    (id,raw_text,parsed_json,updated_by,updated_at) VALUES (1,?,?,?,?)`)
-    .bind(ZODIAC_SEED_TEXT, JSON.stringify(parsed), "seed", nowIso()).run().catch(() => {});
-  return { ...parsed, updatedAt: "" };
+  const ins = await env.DB.prepare(`INSERT INTO zodiac_weekly
+    (raw_text,parsed_json,updated_by,updated_at,is_active) VALUES (?,?,?,?,1)`)
+    .bind(ZODIAC_SEED_TEXT, JSON.stringify(parsed), "seed", nowIso()).run().catch(() => null);
+  return { ...parsed, weeklyId: ins && ins.meta ? ins.meta.last_row_id : 0,
+    isActive: true, updatedAt: "" };
+}
+function zodiacStarRows(stars) {
+  // 愛情運/金錢運/事業運 各自一排（v252）
+  const text = s(stars);
+  const rows = [];
+  for (const label of ["愛情運", "金錢運", "事業運"]) {
+    const m = text.match(new RegExp(label + "[:：]\\s*([★☆]+)"));
+    if (m) rows.push(`${label}：${m[1]}`);
+  }
+  return rows.length ? rows : (text ? [text] : []);
 }
 function zodiacLiffUrl(env) {
   const liffId = env.LIFF_ID || LIFF_ID_FALLBACK;
@@ -3169,7 +3198,8 @@ function zodiacFlex(env, weekly) {
   if (weekly.caution) body.push(
     { type: "separator", margin: "md" },
     txt("⚠️ " + weekly.caution, { size: "sm", color: "#92400E", margin: "md" }));
-  if (weekly.stars) body.push(txt(weekly.stars, { size: "xs", color: "#6B7280", margin: "sm" }));
+  for (const row of zodiacStarRows(weekly.stars))
+    body.push(txt(row, { size: "sm", color: "#6B7280", margin: "xs" }));
   return { type: "bubble", size: "mega",
     header: { type: "box", layout: "vertical", backgroundColor: "#2E1065",
       paddingAll: "16px", contents: [
@@ -8523,11 +8553,15 @@ export default {
       const seg = path.split("/").filter(Boolean); // ["api", ...]
       const id = seg[1] === "activities" && seg[2] ? decodeURIComponent(seg[2]) : null;
       if (id && seg[3] === "bbq-teams") return await handleBbq(request, env, id, seg, method, body);
-      // 星座周報 LIFF（v251）：GET 取本週週報＋我的星座＋分享 Flex；
-      // POST /sign 記住選擇（userId）；POST /weekly 管理者貼整篇匯入新一週。
-      if (seg[1] === "zodiac" && (seg.length === 2 || seg.length === 3)) {
+      // 星座周報 LIFF（v251/v252）：GET 取目前週報（可 ?weeklyId= 看保留的舊週）
+      // ＋我的星座＋分享 Flex＋觀看記錄（管理者另附歷週清單）；
+      // POST /sign 記住選擇；POST /weekly 管理者匯入新週（舊週保留）或更新所選週；
+      // POST /weekly/active 管理者選擇目前給大家看哪一週。
+      if (seg[1] === "zodiac" && (seg.length === 2 || seg.length === 3 ||
+          (seg.length === 4 && seg[2] === "weekly" && seg[3] === "active"))) {
         const user = await authenticate(request, env);
         await ensureZodiacTables(env);
+        const manager = await isManagerUser(env, user.userId).catch(() => false);
         if (seg.length === 3 && seg[2] === "sign" && method === "POST") {
           const sign = ZODIAC_SIGNS.find((z) => z.id === s(body && body.sign));
           if (!sign) throw new ApiError(400, "星座不正確");
@@ -8537,29 +8571,85 @@ export default {
             .bind(user.userId, sign.id, nowIso()).run();
           return json({ ok: true, mySign: sign.id });
         }
+        if (seg.length === 4 && method === "POST") {
+          if (!manager) throw new ApiError(403, "選擇顯示週報僅管理者可用");
+          const targetId = Number(body && body.id) || 0;
+          const exists = await env.DB.prepare("SELECT id FROM zodiac_weekly WHERE id=?")
+            .bind(targetId).first().catch(() => null);
+          if (!exists) throw new ApiError(404, "找不到這一週周報");
+          await env.DB.batch([
+            env.DB.prepare("UPDATE zodiac_weekly SET is_active=0"),
+            env.DB.prepare("UPDATE zodiac_weekly SET is_active=1 WHERE id=?").bind(targetId),
+          ]);
+          return json({ ok: true, activeId: targetId });
+        }
         if (seg.length === 3 && seg[2] === "weekly" && method === "POST") {
-          if (!await isManagerUser(env, user.userId).catch(() => false))
-            throw new ApiError(403, "匯入星座周報僅管理者可用");
+          if (!manager) throw new ApiError(403, "匯入星座周報僅管理者可用");
           const raw = s(body && body.text).trim();
           const parsed = parseZodiacWeekly(raw);
           const found = parsed.signs.filter((z) => z.body).length;
           if (raw.length < 200 || found < 10)
             throw new ApiError(400, `解析不到完整週報（找到 ${found}/12 個星座），請貼整篇原文`);
-          await env.DB.prepare(`INSERT INTO zodiac_weekly
-            (id,raw_text,parsed_json,updated_by,updated_at) VALUES (1,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET raw_text=excluded.raw_text,
-            parsed_json=excluded.parsed_json,updated_by=excluded.updated_by,
-            updated_at=excluded.updated_at`)
+          const updateId = Number(body && body.updateId) || 0;
+          if (updateId) {
+            const exists = await env.DB.prepare("SELECT id FROM zodiac_weekly WHERE id=?")
+              .bind(updateId).first().catch(() => null);
+            if (!exists) throw new ApiError(404, "找不到要更新的那一週周報");
+            await env.DB.prepare(`UPDATE zodiac_weekly SET raw_text=?,parsed_json=?,
+              updated_by=?,updated_at=? WHERE id=?`)
+              .bind(raw, JSON.stringify(parsed), user.userId, nowIso(), updateId).run();
+            return json({ ok: true, weekly: { ...parsed, weeklyId: updateId }, found, updated: true });
+          }
+          // 匯入新一週：舊週保留，新週成為目前顯示
+          await env.DB.prepare("UPDATE zodiac_weekly SET is_active=0").run().catch(() => {});
+          const ins = await env.DB.prepare(`INSERT INTO zodiac_weekly
+            (raw_text,parsed_json,updated_by,updated_at,is_active) VALUES (?,?,?,?,1)`)
             .bind(raw, JSON.stringify(parsed), user.userId, nowIso()).run();
-          return json({ ok: true, weekly: parsed, found });
+          return json({ ok: true,
+            weekly: { ...parsed, weeklyId: ins.meta ? ins.meta.last_row_id : 0, isActive: true },
+            found });
         }
         if (seg.length === 2 && method === "GET") {
-          const weekly = await zodiacWeekly(env);
+          const wantId = Number(url.searchParams.get("weeklyId")) || 0;
+          const weekly = await zodiacWeekly(env, wantId || undefined);
           const pref = await env.DB.prepare(
             "SELECT sign_id FROM zodiac_prefs WHERE user_id=?")
             .bind(user.userId).first().catch(() => null);
+          // 觀看記錄：同人同週 10 分鐘內只記一筆，避免重整灌水
+          const lastView = await env.DB.prepare(
+            `SELECT viewed_at FROM zodiac_views WHERE user_id=? AND weekly_id=?
+             ORDER BY id DESC LIMIT 1`).bind(user.userId, weekly.weeklyId || 0)
+            .first().catch(() => null);
+          if (!lastView || Date.now() - Date.parse(lastView.viewed_at) > 10 * 60 * 1000) {
+            await env.DB.prepare(`INSERT INTO zodiac_views
+              (user_id,display_name,weekly_id,period,sign_id,viewed_at) VALUES (?,?,?,?,?,?)`)
+              .bind(user.userId, user.displayName || "", weekly.weeklyId || 0,
+                weekly.period || "", pref ? pref.sign_id : "", nowIso()).run().catch(() => {});
+          }
+          const viewRows = manager
+            ? await env.DB.prepare(`SELECT display_name,period,sign_id,viewed_at
+                FROM zodiac_views ORDER BY id DESC LIMIT 30`).all().catch(() => ({ results: [] }))
+            : await env.DB.prepare(`SELECT display_name,period,sign_id,viewed_at
+                FROM zodiac_views WHERE user_id=? ORDER BY id DESC LIMIT 20`)
+                .bind(user.userId).all().catch(() => ({ results: [] }));
+          const views = (viewRows.results || []).map((r) => ({
+            name: r.display_name || "", period: r.period || "",
+            sign: (ZODIAC_SIGNS.find((z) => z.id === r.sign_id) || {}).name || "",
+            viewedAt: formatTaipei(r.viewed_at) }));
+          let history = [];
+          if (manager) {
+            const rows = await env.DB.prepare(`SELECT id,raw_text,parsed_json,is_active,updated_at
+              FROM zodiac_weekly ORDER BY id DESC LIMIT 30`).all().catch(() => ({ results: [] }));
+            history = (rows.results || []).map((r) => {
+              let parsed = {};
+              try { parsed = JSON.parse(r.parsed_json); } catch {}
+              return { id: r.id, period: parsed.period || "", headline: parsed.headline || "",
+                isActive: Number(r.is_active) === 1, updatedAt: formatTaipei(r.updated_at),
+                rawText: r.raw_text || "" };
+            });
+          }
           return json({ weekly, mySign: pref ? pref.sign_id : "",
-            isManager: await isManagerUser(env, user.userId).catch(() => false),
+            isManager: manager, views, history,
             shareAltText: ("星座周報 " + weekly.period).slice(0, 100),
             shareFlex: zodiacFlex(env, weekly) });
         }
