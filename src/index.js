@@ -1381,7 +1381,7 @@ async function buildDayFlexCarousel(env,act,day){
   return{type:"bubble",size:"mega",body:{type:"box",layout:"vertical",paddingAll:"none",contents:[
    {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",background:{type:"linearGradient",angle:"45deg",startColor:accent,endColor:end},contents:[
     {type:"box",layout:"horizontal",contents:[{type:"text",text:`第 ${day} 天行程`,weight:"bold",size:"xl",color:"#FFFFFF",wrap:true,flex:1},
-     {type:"text",text:"1/2",size:"xs",color:"#FFFFFF",flex:0,align:"end"}]},
+     {type:"text",text:suggestions.length?"1/2":"1/1",size:"xs",color:"#FFFFFF",flex:0,align:"end"}]},
     {type:"text",text:flexTxt(act.title,"旅行活動",80),size:"sm",color:"#FFFFFF",wrap:true},
     ...(dateOnly?[{type:"text",text:`🗓️ ${dateOnly}`,size:"xs",color:"#FFFFFF"}]:[])]},
    {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",contents:[
@@ -1394,14 +1394,19 @@ async function buildDayFlexCarousel(env,act,day){
      ...(badge(pollFor(it))?[badge(pollFor(it))]:[])]}))
      :[{type:"text",text:"這天還沒有行程內容",size:"sm",color:"#888888"}]),
     ...(items.length>shown.length?[{type:"text",text:`…還有 ${items.length-shown.length} 項，點開查看`,size:"xs",color:"#888888",margin:"md"}]:[])]}
-  ]},footer:footer(null,"")}};
+  ]},footer:suggestions.length?footer(null,""):{type:"box",layout:"vertical",spacing:"sm",contents:[
+  {type:"button",style:"primary",color:accent,height:"sm",action:{type:"uri",label:"查看當日行程",
+   uri:liffUrl(env,`page=day&id=${encodeURIComponent(act.id)}&day=${day}`)}},
+  {type:"button",style:"primary",color:"#06C755",height:"sm",action:{type:"uri",label:"＋ 新增個人建議",
+   uri:liffUrl(env,`page=day&id=${encodeURIComponent(act.id)}&day=${day}&suggest=1`)}},
+  {type:"text",text:"把個人社群上看到跟行程有關的地點／風景／餐廳新增上來",size:"xs",color:"#6B7280",align:"center",wrap:true}]}}};
  const bubbles=[first()];
  const row=(it,extra,b)=>({type:"box",layout:"horizontal",spacing:"sm",margin:"md",contents:[
   {type:"box",layout:"vertical",flex:1,contents:[{type:"text",text:flexTxt(it.name,"（未命名）",60)+(extra||""),size:"sm",wrap:true},
    ...(it.memo?[{type:"text",text:flexTxt(it.memo,"",60),size:"xs",color:"#888888",wrap:true,margin:"xs"}]:[])]},
   ...(it.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).map(u=>({type:"text",text:linkIcon(u),size:"xs",color:"#2F7A72",weight:"bold",flex:0,margin:"sm",
    action:{type:"uri",label:linkIcon(u),uri:u}})),...(b?[b]:[])]});
- // v243：原本第二頁後分類卡不要，第二頁改個人建議點列表（空狀態提示可附 IG/FB/YT）
+ // v243/v244：第二頁個人建議點列表；有人建議才加第二頁，沒人只有第一頁＋新增按鈕與說明，連結與名稱同排
  const linkLabel=(u)=>/instagram\.com/i.test(u)?"IG":/facebook\.com|fb\.com|fb\.watch/i.test(u)?"FB":
   /youtube\.com|youtu\.be/i.test(u)?"YT":/threads\.(com|net)/i.test(u)?"🧵脆":
   /maps\.app\.goo\.gl|google\.[^/]+\/maps|maps\.google\.|maps\.apple\.com/i.test(u)?"地圖":"連結";
@@ -1412,20 +1417,19 @@ async function buildDayFlexCarousel(env,act,day){
    {type:"text",text:`第 ${day} 天${dateOnly?"・"+dateOnly:""}`,size:"sm",color:"#FFFFFF",wrap:true},
    {type:"text",text:"大家推薦的地點／餐廳／風景",size:"xs",color:"#FFFFFF",wrap:true}]},
   {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",contents: suggestions.length?[
-   ...suggestions.slice(0,10).flatMap(sg=>[
+   ...suggestions.slice(0,10).map(sg=>(
     {type:"box",layout:"horizontal",spacing:"sm",margin:"md",contents:[
      {type:"box",layout:"vertical",flex:1,contents:[
       {type:"text",text:`★ ${flexTxt(sg.name,"（未命名）",50)}（${flexTxt(sg.createdByName,"群友",20)}）${sg.likeCount?" 👍 "+sg.likeCount:""}`,size:"sm",weight:"bold",wrap:true},
       ...(sg.managerNote.trim()?[{type:"text",text:flexTxt(sg.managerNote,"",80),size:"xs",color:"#555555",wrap:true,margin:"xs"}]:[])]},
-     ...(badge(pollSg(sg))?[badge(pollSg(sg))]:[])]},
-    ...((sg.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).length?[{type:"box",layout:"horizontal",spacing:"md",margin:"xs",contents:
-      (sg.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).slice(0,5).map(u=>({type:"text",text:linkLabel(u),size:"xs",color:"#0A7E56",weight:"bold",flex:0,
-       action:{type:"uri",label:linkLabel(u),uri:u}}))}]:[])]),
+     ...(sg.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).slice(0,5).map(u=>({type:"text",text:linkLabel(u),size:"xs",color:"#0A7E56",weight:"bold",flex:0,margin:"sm",
+       action:{type:"uri",label:linkLabel(u),uri:u}})),
+     ...(badge(pollSg(sg))?[badge(pollSg(sg))]:[]) ]})),
    ...(suggestions.length>10?[{type:"text",text:`…還有 ${suggestions.length-10} 個建議，點下方新增/查看`,size:"xs",color:"#888888",margin:"md"}]:[])]
   :[{type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",borderColor:"#D1D5DB",borderWidth:"1px",cornerRadius:"md",contents:[
      {type:"text",text:"還沒有人建議",size:"md",weight:"bold",align:"center",wrap:true},
      {type:"text",text:"新增個人建議的地點／餐廳／風景名稱\n並可附 IG／FB／YT 的連結",size:"sm",color:"#6B7280",align:"center",wrap:true}]}]}];
- bubbles.push({type:"bubble",size:"mega",body:{type:"box",layout:"vertical",paddingAll:"none",contents:sgContents},
+ if(suggestions.length)bubbles.push({type:"bubble",size:"mega",body:{type:"box",layout:"vertical",paddingAll:"none",contents:sgContents},
   footer:{type:"box",layout:"vertical",contents:[{type:"button",style:"primary",color:"#06C755",height:"sm",
    action:{type:"uri",label:"＋ 新增個人建議",uri:liffUrl(env,`page=day&id=${encodeURIComponent(act.id)}&day=${day}&suggest=1`)}}]}});
  const carousel={type:"carousel",contents:bubbles.slice(0,10)};
