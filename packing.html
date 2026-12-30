@@ -14,7 +14,7 @@
 .pct{position:absolute;right:18px;top:14px;text-align:right;color:#FBBF24;font-size:2rem;font-weight:900;line-height:1}.pct small{display:block;color:#94A3B8;font-size:.75rem;font-weight:600;margin-top:4px}
 .hero h2{font-size:1.45rem;line-height:1.35;margin:14px 70px 12px 0}.meta{background:#1B2538;border:1px solid #2B3850;border-radius:14px;padding:12px 14px;color:#E2E8F0}
 .progressText{display:flex;justify-content:space-between;color:#CBD5E1;margin:16px 0 8px}.bar{height:9px;background:#263248;border-radius:999px;overflow:hidden}.bar i{display:block;height:100%;width:0;background:#FBBF24;border-radius:999px;transition:width .25s}
-.tabs{display:flex;gap:9px;overflow-x:auto;padding:2px 0 12px;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}
+.tabs{display:flex;gap:9px;overflow-x:auto;padding:10px 0 12px;scrollbar-width:none;position:sticky;top:0;z-index:5;background:#0B1220}.tabs::-webkit-scrollbar{display:none}
 .tab{flex:none;border:1px solid #334155;background:#141D2E;color:#E2E8F0;border-radius:999px;padding:10px 14px;font-size:.95rem;font-weight:700}.tab.on{background:#FBBF24;color:#111827;border-color:#FBBF24}
 .tab b{background:rgba(15,23,42,.18);border-radius:999px;padding:1px 7px;margin-left:5px}.tab:not(.on) b{background:#263248;color:#CBD5E1}
 .item{display:flex;gap:14px;align-items:flex-start;background:#141D2E;border:1px solid #263248;border-radius:18px;padding:16px;margin-bottom:12px;cursor:pointer}
@@ -38,7 +38,7 @@
 const LIFF_ID="2008568136-hwE2jXK5";
 const activityId=new URLSearchParams(location.search).get("activityId")||"";
 const app=document.getElementById("app"),countEl=document.getElementById("count");
-let token="",data=null,checked=new Set(),savedChecked=new Set(),filter="all",saving=false,owner="";
+let token="",data=null,checked=new Set(),savedChecked=new Set(),filter=null,saving=false,owner="";
 const CACHE_KEY="packing-cache:"+activityId;
 const sameSet=(a,b)=>a.size===b.size&&[...a].every(x=>b.has(x));
 const isDirty=()=>!sameSet(checked,savedChecked);
@@ -62,6 +62,8 @@ function render(){
   const items=allItems(),done=items.filter(i=>checked.has(i.id)).length;
   const pct=items.length?Math.round(done/items.length*100):0;
   countEl.textContent=`${done}/${items.length}`;
+  if(!filter||(filter!=="all"&&!data.categories.some(c=>c.id===filter)))
+    filter=data.categories[0]?data.categories[0].id:"all"; // 預設衣物與跨年必備
   const shown=filter==="all"?items:items.filter(i=>i.cat.id===filter);
   app.innerHTML=`
   <section class="hero"><span class="badge">${esc(data.tripLabel||"活動")}</span>
@@ -71,8 +73,7 @@ function render(){
     <div class="progressText"><span>✓ 已完成 ${done} / ${items.length} 項</span><span>還剩 ${items.length-done} 項未準備</span></div>
     <div class="bar"><i style="width:${pct}%"></i></div>
   </section>
-  <div class="tabs"><button class="tab ${filter==="all"?"on":""}" data-filter="all">全部 <b>${items.length}</b></button>
-  ${data.categories.map(c=>`<button class="tab ${filter===c.id?"on":""}" data-filter="${esc(c.id)}">${esc(c.title)} <b>${c.items.length}</b></button>`).join("")}</div>
+  <div class="tabs">${data.categories.map(c=>`<button class="tab ${filter===c.id?"on":""}" data-filter="${esc(c.id)}">${esc(c.title)} <b>${c.items.length}</b></button>`).join("")}<button class="tab ${filter==="all"?"on":""}" data-filter="all">全部 <b>${items.length}</b></button></div>
   <div class="save" id="saveState">${saving?"存檔中…":isDirty()?"● 有未存檔變更，勾完按下方「存檔」":"✓ 已存檔（勾選先存本機，按存檔才上傳）"}</div>
   ${shown.map(i=>`<div class="item ${checked.has(i.id)?"done":""} ${i.highlight?"hl":""}" data-id="${esc(i.id)}" role="checkbox" aria-checked="${checked.has(i.id)}">
     <div class="box">${checked.has(i.id)?"✓":""}</div>
