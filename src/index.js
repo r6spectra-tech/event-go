@@ -1425,8 +1425,9 @@ async function buildDayFlexCarousel(env,act,day){
      ...(sg.links||[]).map(u=>cleanFlexUri(u)).filter(Boolean).slice(0,5).map(u=>({type:"text",text:linkLabel(u),size:"xs",color:"#0A7E56",weight:"bold",flex:0,margin:"sm",
        action:{type:"uri",label:linkLabel(u),uri:u}})),
      ...(badge(pollSg(sg))?[badge(pollSg(sg))]:[]),
-     // v245：比讚手＋讚數置該排最右（連結之後），0 讚也顯示
-     {type:"text",text:`👍 ${sg.likeCount||0}`,size:"sm",flex:0,margin:"sm",align:"end",wrap:false}]})),
+     // v245/v246：比讚手＋讚數置該排最右（連結之後），0 讚也顯示；點了直接按讚/取消（postback，規則同 LIFF）
+     {type:"text",text:`👍 ${sg.likeCount||0}`,size:"sm",flex:0,margin:"sm",align:"end",wrap:false,
+       action:{type:"postback",label:`👍 ${sg.likeCount||0}`,data:`sglike:${sg.id}`}}]})),
    ...(suggestions.length>10?[{type:"text",text:`…還有 ${suggestions.length-10} 個建議，點下方新增/查看`,size:"xs",color:"#888888",margin:"md"}]:[])]
   :[{type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",borderColor:"#D1D5DB",borderWidth:"1px",cornerRadius:"md",contents:[
      {type:"text",text:"還沒有人建議",size:"md",weight:"bold",align:"center",wrap:true},
@@ -4893,6 +4894,43 @@ async function handleLineWebhook(request, env, ctx) {
         await replyLine(env, ev.replyToken, [{ type: "text",
           text: `🛏️ 此指令群組不可用。請到 LINE 官方帳號「活動管理小幫手」一對一聊天室輸入「/住宿${tripNo}」查看你每晚跟誰睡。` }])
           .catch(() => {});
+        continue;
+      }
+      // v246：個人建議點 Flex 👍 postback 按讚/取消，與 LIFF 同一張讚表、同一資格
+      // （僅已報名成功者，一人一次可取消）；reply 回一則確認（免費額度），不推播。
+      if (ev.type === "postback" && s(ev.postback && ev.postback.data).startsWith("sglike:")) {
+        const sid = Number(s(ev.postback.data).slice("sglike:".length));
+        const uid = s(ev.source && ev.source.userId).trim();
+        try {
+          const row = Number.isInteger(sid) && sid > 0
+            ? await env.DB.prepare("SELECT * FROM itinerary_suggestions WHERE id=? AND status='approved'").bind(sid).first()
+            : null;
+          if (!row || !uid) {
+            await replyLine(env, ev.replyToken, [{ type: "text", text: "這筆建議已不存在或尚未公開。" }]).catch(() => {});
+          } else if (!(await isRegistered(env, row.activity_id, uid))) {
+            await replyLine(env, ev.replyToken, [{ type: "text",
+              text: "👍 只有已報名成功的參加者可以按讚。" }]).catch(() => {});
+          } else {
+            const existing = await env.DB.prepare(
+              "SELECT id FROM itinerary_suggestion_hearts WHERE suggestion_id=? AND user_id=?")
+              .bind(sid, uid).first();
+            if (existing) {
+              await env.DB.prepare("DELETE FROM itinerary_suggestion_hearts WHERE id=?").bind(existing.id).run();
+            } else {
+              await env.DB.prepare(
+                "INSERT OR IGNORE INTO itinerary_suggestion_hearts (suggestion_id,user_id,created_at) VALUES (?,?,?)")
+                .bind(sid, uid, nowIso()).run();
+            }
+            const cnt = await env.DB.prepare(
+              "SELECT COUNT(*) AS n FROM itinerary_suggestion_hearts WHERE suggestion_id=?").bind(sid).first();
+            await replyLine(env, ev.replyToken, [{ type: "text",
+              text: `${existing ? "已取消按讚" : "👍 已按讚"}「${flexTxt(row.name, "（未命名）", 40)}」・共 ${Number(cnt.n) || 0} 讚` }])
+              .catch(() => {});
+          }
+        } catch (e) {
+          console.error("suggestion like postback failed", String(e && e.message || e));
+          await replyLine(env, ev.replyToken, [{ type: "text", text: "👍 按讚失敗，請稍後再試。" }]).catch(() => {});
+        }
         continue;
       }
       if (ev.type !== "message" || ev.message?.type !== "text") continue;
