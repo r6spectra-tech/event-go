@@ -3374,6 +3374,27 @@ function emojiIndentLine(line, style) {
       { type: "text", text: m[2], flex: 1, wrap: true, ...st, margin: undefined },
     ] };
 }
+// 拍星空每段字首 emoji（v250 Chuan 指示）：AI 沒給就依內容關鍵字補，
+// 舊留底結果重打指令也直接生效、不用重查 AI。已有 emoji 的不動。
+function galaxyEmojiLine(line, idx) {
+  const t = String(line == null ? "" : line).trim();
+  if (!t) return t;
+  if (/^\p{Extended_Pictographic}/u.test(t)) return t;
+  const rules = [
+    [/限制|不利|困難|無法|極低|不適合|嚴重|影響|缺乏|緊湊/, "⚠️"],
+    [/優勢|機會|適合|可行|具備|好轉/, "⭐"],
+    [/月相|月亮|月出|月落|下弦|上弦|滿月|新月/, "🌙"],
+    [/雲|降雨|雨|天氣|氣候|雷達|雲圖/, "☁️"],
+    [/光害|市區|燈光|城市/, "💡"],
+    [/銀河|季節|地平線|獵戶|星座|星空|觀星/, "🌌"],
+    [/器材|相機|鏡頭|腳架|拍攝|曝光|快門/, "📷"],
+    [/建議|對策|調整|心態|定位|參考|注意|提醒/, "🧭"],
+    [/景點|海岸|地景|點位|地點|沙灘|漁港|步道|湖|山|灣|園區/, "📍"],
+    [/時間|時段|夜間|晚上|凌晨|住宿|移動|行程/, "🌃"],
+  ];
+  for (const [re, em] of rules) if (re.test(t)) return `${em} ${t}`;
+  return `${["✨", "🔭", "🌠", "⭐"][(idx || 0) % 4]} ${t}`;
+}
 // 多頁 Flex 附加頁共用卡（天氣衣物/海象/日落月出等）
 function queryPageBubble(env, act, meta, page) {
   return { type: "bubble", body: { type: "box", layout: "vertical", paddingAll: "0px", contents: [
@@ -3844,7 +3865,7 @@ async function galaxyPrompt(env, act) {
 結果會做成多頁 Flex carousel（一頁一張卡），請你自己分頁回傳，不要回一整段讓系統切：
 - 恰好 4 頁，每頁文字量要相當：每頁約 220～320 字，任兩頁字數差距不超過 20%，不要一頁很長、一頁只有幾行。
 - 內容依序涵蓋上面 1→2→3：結論放第 1 頁、條件評估可跨頁（太長就拆到下一頁，不要擠在同一頁）、實務建議放最後一頁。
-- 每頁給一個短標題（title）和 5～8 條條列（lines，每條一句話、不要 markdown 表格）。
+- 每頁給一個短標題（title）和 5～8 條條列（lines，每條一句話、不要 markdown 表格）；每條開頭加一個符合內容的 emoji（如 🌙 月相、☁️ 雲量、📍 景點、⚠️ 限制、⭐ 優勢、🧭 建議），emoji 後空一格再接文字。
 - 只輸出 JSON，不要 markdown、不要任何說明文字，格式：
 {"pages":[{"title":"整體可行性結論","lines":["條列一","條列二"]}]}`;
   return template.replace("{{ITINERARY_DATA}}", itinerary)
@@ -3866,7 +3887,8 @@ function parseGalaxyPages(text) {
   return null;
 }
 function galaxyResultText(result) {
-  if (result.pages) return result.pages.map((p) => p.title + "\n" + p.lines.join("\n")).join("\n\n");
+  if (result.pages) return result.pages.map((p) =>
+    p.title + "\n" + p.lines.map((line, k) => galaxyEmojiLine(line, k)).join("\n")).join("\n\n");
   return s(result.text);
 }
 async function geminiGalaxy(env, act, bypassCooldown) {
@@ -4454,8 +4476,8 @@ function galaxyFlexCarousel(env, act, result) {
           size: "sm", color: "#BECDE6", wrap: true, margin: "sm" },
       ] },
       { type: "box", layout: "vertical", spacing: "sm", paddingAll: "16px", contents: [
-        ...page.lines.map((line) => emojiIndentLine(line, { size: "sm", color: "#334155" })),
-        ...(idx === pages.length - 1 ? [{ type: "text", text: "AI 評估僅供參考，出發前再看雲圖與月相。",
+        ...page.lines.map((line, k) => emojiIndentLine(galaxyEmojiLine(line, k), { size: "sm", color: "#334155" })),
+        ...(idx === pages.length - 1 ? [{ type: "text", text: "📌 AI 評估僅供參考，出發前再看雲圖與月相。",
           size: "xs", color: "#94A3B8", margin: "md", wrap: true }] : []),
       ] },
     ] },
