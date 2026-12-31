@@ -11878,6 +11878,25 @@ export default {
         }
         return json({ byBus });
       }
+      // v257：上車報到乘客名單來源——有匯綁 LINE 名單時可選用它（預覽後存檔），或照舊貼 JSON 另外匯入
+      if (method === "GET" && id && seg[3] === "checkin-roster-line-source" && seg.length === 4) {
+        let rows = [];
+        try {
+          rows = (await env.DB.prepare(
+            "SELECT roster_name,line_name,status FROM activity_bus_members WHERE activity_id=? ORDER BY sort_order,id"
+          ).bind(id).all()).results || [];
+        } catch (e) {
+          if (!busSchemaMissing(e)) throw e;
+          return json({ available: false, total: 0, matched: 0, members: [] });
+        }
+        const members = rows.map((r) => ({
+          name: s(r.roster_name).trim() || s(r.line_name).trim(),
+          lineName: s(r.line_name).trim(),
+          status: s(r.status) || "pending",
+        })).filter((m) => m.name);
+        return json({ available: members.length > 0, total: members.length,
+          matched: members.filter((m) => m.status === "matched").length, members });
+      }
       if (method === "PUT" && id && seg[3] === "rosters") {
         const buses = body.buses || {};
         const busKeys = Object.keys(buses);
