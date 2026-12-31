@@ -10787,11 +10787,13 @@ export default {
         if (method === "PATCH" && seg.length === 3) {
           if (!isOwner && !mgr) throw new ApiError(403, "僅提供者或管理者可修改");
           if (body.isCover !== undefined && !mgr) throw new ApiError(403, "封面照片由管理者指定");
+          if ((body.placeName !== undefined || body.dayNumber !== undefined) && !mgr) throw new ApiError(403, "照片地點目前僅管理者可調整");
           const sets = [], binds = [];
           if (body.isPublic !== undefined) { sets.push("is_public=?"); binds.push(body.isPublic && !row.masked ? 1 : 0); }
           if (body.isCover !== undefined) { sets.push("is_cover=?"); binds.push(body.isCover ? 1 : 0); }
           if (body.masked !== undefined) { sets.push("masked=?"); binds.push(body.masked ? 1 : 0); if (body.masked) { sets.push("is_public=0"); } }
-          if (body.placeName !== undefined) { sets.push("place_name=?"); binds.push(s(body.placeName).slice(0, 100)); }
+          if (body.placeName !== undefined) { sets.push("place_name=?"); binds.push(s(body.placeName).slice(0, 100));
+            if (s(body.placeName).slice(0, 100) !== s(row.place_name) && body.isCover === undefined) sets.push("is_cover=0"); }
           if (body.dayNumber !== undefined) { sets.push("day_number=?"); binds.push(body.dayNumber ? Number(body.dayNumber) : null); }
           if (!sets.length) throw new ApiError(400, "沒有要修改的欄位");
           await photoQuery(() => env.DB.prepare(`UPDATE activity_photos SET ${sets.join(",")} WHERE id=?`).bind(...binds, photoId).run());

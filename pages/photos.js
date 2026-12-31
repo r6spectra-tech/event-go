@@ -479,6 +479,12 @@ window.PAGES["photos"] = {
           <input class="ph-in" id="lbCommentIn" maxlength="200" placeholder="${myComment ? "修改我的評論…" : "寫評論…"}" value="${myComment ? escHtml(myComment.text) : ""}" style="flex:3;">
           <button class="btn btn-teal" id="lbCommentBtn">${myComment ? "修改" : "送出"}</button>
         </div>
+        ${data.isManager ? `<div class="ph-row">
+          <select class="ph-sel" id="lbPlaceSel" style="flex:2;">
+            ${placeOptions().map((o, i) => `<option value="${i}" ${(o.day || null) === (p.dayNumber || null) && o.name === (p.placeName || "未分類") ? "selected" : ""}>${o.day ? `第 ${o.day} 天・` : ""}${escHtml(o.name)}</option>`).join("")}
+          </select>
+          <button class="btn btn-ghost" id="lbPlaceBtn">調整地點（管理者）</button>
+        </div>` : ""}
         <div class="ph-row">
           ${data.isManager ? `<button class="btn btn-ghost" id="lbCover">${p.isCover ? "取消封面" : "設為地點封面"}</button>` : ""}
           ${p.mine || data.isManager ? `<button class="btn btn-ghost" id="lbPublic">${p.isPublic ? "改不公開" : "改可公開"}</button>
@@ -529,6 +535,13 @@ window.PAGES["photos"] = {
         try { await cfApi(`/api/photos/${p.id}`, { method: "PATCH", auth: true, body }); close(); load(); }
         catch (e) { alert(e.message); }
       };
+      const placeBtn = lb.querySelector("#lbPlaceBtn");
+      if (placeBtn) placeBtn.addEventListener("click", () => {
+        const o = placeOptions()[Number(lb.querySelector("#lbPlaceSel").value) || 0];
+        if (!o) return;
+        if ((o.day || null) === (p.dayNumber || null) && o.name === (p.placeName || "未分類")) { alert("地點未變更。"); return; }
+        patch({ placeName: o.name, dayNumber: o.day || null });
+      });
       const coverBtn = lb.querySelector("#lbCover");
       if (coverBtn) coverBtn.addEventListener("click", () => patch({ isCover: !p.isCover }));
       const pubBtn = lb.querySelector("#lbPublic");
@@ -559,7 +572,7 @@ window.PAGES["photos"] = {
       }
       return opts;
     }
-    /* 預設地點：依現在時間（台北）找行程中時間最近的地點。
+    /* 預設地點：依現在時間（台北）找行程中最近的上一個地點（拍完才上傳）。
        有寫時間的項目用該時間；沒寫時間的在前後有時間項目之間均分插值，
        首尾沒時間的往外推 1 小時/項，整天都沒時間則 09:00 起均分到 18:00。
        無活動日期或無行程地點時回 0（未分類）。 */
@@ -573,7 +586,7 @@ window.PAGES["photos"] = {
         .formatToParts(new Date()).forEach((p) => { parts[p.type] = +p.value; });
       const now = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
       const mins = (t) => { const x = String(t || "").match(/(\d{1,2})[:：](\d{2})/); return x ? +x[1] * 60 + +x[2] : null; };
-      let best = 0, bestDiff = Infinity;
+      let best = 0, bestAt = -Infinity, firstIdx = 0, firstAt = Infinity;
       const byDay = new Map();
       opts.forEach((o, i) => { if (o.day) { if (!byDay.has(o.day)) byDay.set(o.day, []); byDay.get(o.day).push(i); } });
       byDay.forEach((idxs, day) => {
@@ -592,11 +605,11 @@ window.PAGES["photos"] = {
         }
         idxs.forEach((i, k) => {
           const at = base + (day - 1) * 86400000 + est[k] * 60000;
-          const diff = Math.abs(at - now);
-          if (diff < bestDiff) { bestDiff = diff; best = i; }
+          if (at < firstAt) { firstAt = at; firstIdx = i; }
+          if (at <= now && at > bestAt) { bestAt = at; best = i; }
         });
       });
-      return best;
+      return bestAt === -Infinity ? firstIdx : best;
     }
     async function compress(file, maxSide, quality) {
       const bmp = await createImageBitmap(file);
@@ -642,7 +655,7 @@ window.PAGES["photos"] = {
           <select class="ph-sel" id="upPlace">
             ${opts.map((o, i) => `<option value="${i}" ${i === selIdx ? "selected" : ""}>${o.day ? `第 ${o.day} 天・` : ""}${escHtml(o.name)}</option>`).join("")}
           </select></label>
-        ${autoIdx > 0 ? `<p style="font-size:.82rem;color:#2F7A72;margin:4px 0 0;">已依現在時間預選行程最近的地點，可再改。</p>` : ""}
+        ${autoIdx > 0 ? `<p style="font-size:.82rem;color:#2F7A72;margin:4px 0 0;">已依現在時間預選最近的上一個行程地點，可再改。</p>` : ""}
         <p style="font-size:.88rem;color:#555;">逐張選公開權限：可公開可能被做成照片牆活動照片卡片、分享到活動群組以外；不公開僅限本活動使用，外部不開放，做照片牆時也不列出可選擇。</p>
         <div class="ph-row">
           <button class="btn btn-ghost" id="upAllPrivate">全部不公開</button>
