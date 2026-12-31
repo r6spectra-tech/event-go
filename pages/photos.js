@@ -586,7 +586,7 @@ window.PAGES["photos"] = {
       const opts = [{ day: null, name: "未分類" }];
       const days = activity && activity.days > 0 ? activity.days : 1;
       for (let d = 1; d <= days; d++) {
-        dayItems(activity, d).forEach((it) => { if (it.name) opts.push({ day: d, name: it.name, time: it.time || "" }); });
+        dayItems(activity, d).forEach((it) => { if (it.name) opts.push({ day: d, name: it.name, time: it.time || "", skipped: Boolean(it.skipped) }); });
       }
       return opts;
     }
@@ -623,11 +623,14 @@ window.PAGES["photos"] = {
           }
         }
         idxs.forEach((i, k) => {
+          if (opts[i].skipped) return; // 跳過的站不當預設地點（下拉仍可手選）
           const at = base + (day - 1) * 86400000 + est[k] * 60000;
           if (Math.abs(at - now) < nearestDiff) { nearestDiff = Math.abs(at - now); nearest = i; }
         });
       });
-      return nearest > 1 ? nearest - 1 : nearest; // opts[0] 是未分類，第一個地點沒有上一個就用它
+      let prev = nearest - 1;
+      while (prev > 0 && opts[prev].skipped) prev--;
+      return prev > 0 ? prev : nearest; // opts[0] 是未分類，第一個地點沒有上一個就用它
     }
     async function compress(file, maxSide, quality) {
       const bmp = await createImageBitmap(file);

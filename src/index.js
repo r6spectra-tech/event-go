@@ -1344,13 +1344,15 @@ function classifyDayItem(name){const m=s(name).match(/^\s*\[(地點|景點|餐�
  if(/集合|捷運|車站|出口|機場|碼頭|轉運站|高鐵|火車站|號站/.test(n))return{category:"place",name:n};
  return{category:"spot",name:n}}
 function dayFlexItems(act,day){const text=dayRawTexts(act)[day-1]||"";return text.split("\n").map(raw=>{
- let line=raw.trim();if(!line)return null;let time="";const tm=line.match(/^([01]?\d|2[0-3]):([0-5]\d)[|｜]\s*(.*)$/);
- if(tm){time=`${tm[1].padStart(2,"0")}:${tm[2]}`;line=tm[3].trim()}
+ let line=raw.trim();if(!line)return null;let time="",endTime="",skipped=false;
+ const sk=line.match(/^\[跳過\]\s*(.*)$/);if(sk){skipped=true;line=sk[1]}
+ const tm=line.match(/^([01]?\d|2[0-3]):([0-5]\d)(?:\s*[~～\-–]\s*([01]?\d|2[0-3]):([0-5]\d))?[|｜]\s*(.*)$/);
+ if(tm){time=`${tm[1].padStart(2,"0")}:${tm[2]}`;if(tm[3])endTime=`${tm[3].padStart(2,"0")}:${tm[4]}`;line=tm[5].trim()}
  const links=extractFlexLinks(line);
  let name=line.replace(/https?:\/\/\S+/gi," ").replace(/[|｜]\s*$/,"").replace(/\s+/g," ").trim();
  const c=classifyDayItem(name);name=c.name;const memos=[];
  const stripped=name.replace(/\(([^()]*)\)|（([^（）]*)）/g,(m,a,b)=>{const v=(a!==undefined?a:b).trim();if(v)memos.push(v);return" "}).replace(/\s+/g," ").trim();
- return{time,name:stripped||name,memo:stripped?memos.join("・"):"",category:c.category,links};
+ return{time,endTime,skipped,name:stripped||name,memo:stripped?memos.join("・"):"",category:c.category,links};
 }).filter(x=>x&&(x.name||x.links.length))}
 function dayFlexDate(act,day){const m=s(act.event_date).match(/^(\d{4})-(\d{2})-(\d{2})/);if(!m)return"";
  const d=new Date(Date.UTC(+m[1],+m[2]-1,+m[3]+day-1));return`${d.getUTCMonth()+1}/${d.getUTCDate()}（週${"日一二三四五六"[d.getUTCDay()]}）`}
@@ -1377,7 +1379,7 @@ async function buildDayFlexCarousel(env,act,day){
   ...(tab?[{type:"button",style:"secondary",height:"sm",action:{type:"uri",label:"＋ 提供個人的地點",
    uri:liffUrl(env,`page=day&id=${encodeURIComponent(act.id)}&day=${day}&tab=${tab}&suggest=1`)}}]:[])]});
  let shownCount=Math.min(items.length,30);
- const first=()=>{const shown=items.slice(0,shownCount),hasTime=shown.some(x=>x.time);
+ const first=()=>{const shown=items.slice(0,shownCount),hasTime=shown.some(x=>x.time||x.skipped);
   return{type:"bubble",size:"mega",body:{type:"box",layout:"vertical",paddingAll:"none",contents:[
    {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",background:{type:"linearGradient",angle:"45deg",startColor:accent,endColor:end},contents:[
     {type:"box",layout:"horizontal",contents:[{type:"text",text:`第 ${day} 天行程`,weight:"bold",size:"xl",color:"#FFFFFF",wrap:true,flex:1},
@@ -1386,7 +1388,7 @@ async function buildDayFlexCarousel(env,act,day){
     ...(dateOnly?[{type:"text",text:`🗓️ ${dateOnly}`,size:"xs",color:"#FFFFFF"}]:[])]},
    {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",contents:[
     ...(shown.length?shown.map(it=>({type:"box",layout:"horizontal",spacing:"sm",margin:shown.length>12?"sm":"md",contents:[
-     ...(hasTime?[{type:"box",layout:"vertical",width:"52px",flex:0,contents:[{type:"text",text:it.time||"・",size:"xs",color:it.time?accent:"#CCCCCC",weight:"bold"}]}]:[]),
+     ...(hasTime?[{type:"box",layout:"vertical",width:"52px",flex:0,contents:it.skipped?[{type:"text",text:"跳過",size:"xs",color:accent,weight:"bold"}]:[{type:"text",text:it.time||"・",size:"xs",color:it.time?accent:"#CCCCCC",weight:"bold"},...(it.endTime?[{type:"text",text:"|",size:"xxs",color:"#AAAAAA"},{type:"text",text:it.endTime,size:"xs",color:accent,weight:"bold"}]:[])]}]:[]),
      {type:"box",layout:"vertical",flex:1,contents:[{type:"text",text:flexTxt(it.name,"（行程）",60),size:"sm",wrap:true},
       ...(it.memo?[{type:"text",text:flexTxt(it.memo,"",60),size:"xs",color:"#888888",wrap:true,margin:"xs"}]:[])]},
      ...it.links.map(u=>cleanFlexUri(u)).filter(Boolean).map(u=>({type:"text",text:linkIcon(u),size:"sm",flex:0,margin:"sm",
@@ -1613,7 +1615,7 @@ function originalSegments(act) {
     for (const rawLine of s(dayText).split("\n")) {
       const line = rawLine.trim();
       if (!line) continue;
-      const name = line.replace(/^\d{1,2}:\d{2}[|｜]\s*/, "")
+      const name = line.replace(/^\[跳過\]\s*/, "").replace(/^\d{1,2}:\d{2}(?:\s*[~～\-–]\s*\d{1,2}:\d{2})?[|｜]\s*/, "")
         .replace(/https?:\/\/\S+/gi, " ").replace(/[|｜]/g, " ")
         .replace(/\(([^()]*)\)|（([^（）]*)）/g, "").replace(/\s+/g, " ").trim();
       if (name) chain.push(name.slice(0, 40));

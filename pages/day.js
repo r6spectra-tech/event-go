@@ -24,7 +24,9 @@ window.PAGES["day"] = {
     ".day-item{display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px dashed rgba(23,35,61,.16)}",
     ".day-item-name{flex:1;min-width:0}",
     ".day-item-memo{color:#888;font-size:.82rem;margin-top:2px}",
-    ".day-time{display:inline-block;width:3.4em;flex:0 0 auto;color:#2F7A72;font-weight:700}",
+    ".day-time{display:inline-block;width:3.4em;flex:0 0 auto;color:#2F7A72;font-weight:700;line-height:1.25}",
+    ".day-time-bar{display:block;width:2px;height:10px;background:#B9C4C0;margin:1px 0 1px 1.55em;border-radius:2px}",
+    ".day-skip{color:#888}",
     ".day-chip{flex:0 0 auto;font-size:.78rem;font-weight:700;color:#2F7A72;border:1px solid rgba(47,122,114,.5);border-radius:999px;padding:3px 9px;text-decoration:none;background:#fff}",
     ".poll-place-badge{flex:0 0 auto;font-size:.78rem;font-weight:800;color:#2F7A72;background:#E6F2EF;border:1px solid rgba(47,122,114,.45);border-radius:999px;padding:3px 10px;cursor:pointer;white-space:nowrap}",
     ".poll-place-badge.mine{background:#2F7A72;color:#fff}",
@@ -116,7 +118,11 @@ window.PAGES["day"] = {
       // 主行程列表：時間欄固定寬，沒寫時間的項目留空欄縮排對齊；
       // 分類分頁 indent=false：不顯示時間、不用縮排，靠左齊
       const timeHtml = indent
-        ? `<span class="day-time">${escHtml(item.time || "")}</span>` : "";
+        ? (item.skipped
+            ? `<span class="day-time day-skip">跳過</span>`
+            : `<span class="day-time">${escHtml(item.time || "")}${item.endTime
+                ? `<span class="day-time-bar"></span>${escHtml(item.endTime)}` : ""}</span>`)
+        : "";
       const memoHtml = item.memo ? `<div class="day-item-memo">${escHtml(item.memo)}</div>` : "";
       return `<div class="day-item">${timeHtml}<span class="day-item-name">${escHtml(item.name)}${extra || ""}${memoHtml}</span>${chips}${itemPollHtml(item)}</div>`;
     }
@@ -153,7 +159,7 @@ window.PAGES["day"] = {
       const totalDays = Math.max(1, activityDayLines(a).length);
       dayNumber = Math.min(dayNumber, totalDays);
       const items = dayItems(a, dayNumber);
-      const hasTime = items.some((x) => x.time);
+      const hasTime = items.some((x) => x.time || x.skipped);
       // 分類區只列有連結的項目；行程列表本身照常全列
       const catAll = tab === "stay" ? effectiveStayItems(a, dayNumber)
         : items.filter((x) => x.category === tab);
@@ -217,17 +223,18 @@ window.PAGES["day"] = {
           : tagM[1] === "地點" ? "place" : tagM[1] === "景點" ? "spot"
           : tagM[1] === "住宿" ? "stay" : "food";
         const nm = extractNameMemo(tagM ? name.slice(tagM[0].length).trim() : name);
-        return { time: line.time || "", name: nm.name, memo: nm.memo, category, links };
-      }).filter((x) => x.name || x.links.length || x.time);
+        return { time: line.time || "", endTime: line.endTime || "", skipped: Boolean(line.skipped), name: nm.name, memo: nm.memo, category, links };
+      }).filter((x) => x.name || x.links.length || x.time || x.skipped);
     }
     function serializeEditItems(items) {
       return items
-        .filter((x) => x.name.trim() || x.links.some((u) => u.trim()) || x.time)
+        .filter((x) => x.name.trim() || x.links.some((u) => u.trim()) || x.time || x.skipped)
         .map((x) => {
           const tag = (EDIT_CATS.find((c) => c.key === x.category) || EDIT_CATS[0]).tag;
           const name = x.name.trim() + (x.memo.trim() ? `(${x.memo.trim()})` : "");
           const links = x.links.map((u) => u.trim()).filter(Boolean);
-          return (x.time ? `${x.time}|` : "") + tag + name +
+          const timePrefix = x.time ? `${x.time}${x.endTime ? "~" + x.endTime : ""}|` : "";
+          return (x.skipped ? "[跳過]" : "") + timePrefix + tag + name +
             (links.length ? "|" + links.join("|") : "");
         }).join("\n");
     }
@@ -236,7 +243,7 @@ window.PAGES["day"] = {
         const raw = dayRawText();
         editState = { day: dayNumber, mode: "card", raw, items: parseEditItems(raw) };
         if (!editState.items.length)
-          editState.items = [{ time: "", name: "", memo: "", category: "auto", links: [] }];
+          editState.items = [{ time: "", endTime: "", skipped: false, name: "", memo: "", category: "auto", links: [] }];
       }
       return editState;
     }
@@ -264,7 +271,7 @@ window.PAGES["day"] = {
         else {
           st.items = parseEditItems(st.raw);
           if (!st.items.length)
-            st.items = [{ time: "", name: "", memo: "", category: "auto", links: [] }];
+            st.items = [{ time: "", endTime: "", skipped: false, name: "", memo: "", category: "auto", links: [] }];
         }
         st.mode = mode;
         renderEditForm();
@@ -280,7 +287,7 @@ window.PAGES["day"] = {
         const msg = box.querySelector("#dayEditMsg");
         const text = st.mode === "card" ? serializeEditItems(st.items) : st.raw;
         if (st.mode === "card" && st.items.some((x) =>
-          !x.name.trim() && (x.time || x.links.some((u) => u.trim())))) {
+          !x.name.trim() && (x.time || x.skipped || x.links.some((u) => u.trim())))) {
           msg.textContent = "有項目還沒填名稱，請補上或刪除該卡片。";
           return;
         }
@@ -301,7 +308,7 @@ window.PAGES["day"] = {
 
     function renderEditCards(body, st) {
       body.innerHTML = `
-        <p class="join-note">每張卡片一個行程點：填時間（可空）和名稱，分類點選（自動＝依名稱判斷），
+        <p class="join-note">每張卡片一個行程點：填時間（可空）、結束時間（實際離開，可空）和名稱；沒去的站勾「跳過這站」（顯示只寫跳過、原時間保留）。分類點選（自動＝依名稱判斷），
         小字備註會顯示在名稱下方。按住左邊 ≡ 上下拖曳排序。</p>
         <div id="dayEditCards"></div>
         <button type="button" class="btn btn-ghost btn-block" id="dayEditAdd">＋ 新增項目</button>`;
@@ -314,6 +321,12 @@ window.PAGES["day"] = {
             <input type="time" class="edit-time" data-f="time" value="${escHtml(it.time)}" aria-label="時間">
             <input type="text" class="edit-name" data-f="name" value="${escHtml(it.name)}" placeholder="地點名稱" aria-label="名稱">
             <button type="button" class="edit-del" data-del="${i}" aria-label="刪除項目">✕</button>
+          </div>
+          <div class="edit-cat-row" style="align-items:center;">
+            <span style="font-size:.85rem;color:#666;">結束</span>
+            <input type="time" class="edit-time" data-f="endTime" value="${escHtml(it.endTime || "")}" aria-label="結束時間" style="flex:0 0 7.2em;">
+            <label style="font-size:.9rem;font-weight:700;color:#555;display:flex;align-items:center;gap:5px;">
+              <input type="checkbox" data-f="skipped" ${it.skipped ? "checked" : ""} style="width:auto;">跳過這站</label>
           </div>
           <div class="edit-cat-row">
             ${EDIT_CATS.map((c) => `<button type="button" class="edit-cat-chip${it.category === c.key ? " on" : ""}" data-cat="${c.key}">${c.label}</button>`).join("")}
@@ -329,7 +342,8 @@ window.PAGES["day"] = {
         wrap.querySelectorAll("[data-edit-card]").forEach((card) => {
           const i = Number(card.dataset.editCard);
           card.querySelectorAll("[data-f]").forEach((inp) =>
-            inp.addEventListener("input", () => { st.items[i][inp.dataset.f] = inp.value; }));
+            inp.addEventListener("input", () => { st.items[i][inp.dataset.f] =
+              inp.type === "checkbox" ? inp.checked : inp.value; }));
           card.querySelectorAll("[data-link]").forEach((inp) =>
             inp.addEventListener("input", () => { st.items[i].links[Number(inp.dataset.link)] = inp.value; }));
           card.querySelectorAll("[data-cat]").forEach((chip) =>
@@ -341,7 +355,7 @@ window.PAGES["day"] = {
           card.querySelector("[data-del]").addEventListener("click", () => {
             st.items.splice(i, 1);
             if (!st.items.length)
-              st.items = [{ time: "", name: "", memo: "", category: "auto", links: [] }];
+              st.items = [{ time: "", endTime: "", skipped: false, name: "", memo: "", category: "auto", links: [] }];
             draw();
           });
           card.querySelector("[data-link-add]").addEventListener("click", () => {
@@ -404,7 +418,7 @@ window.PAGES["day"] = {
       }
       draw();
       body.querySelector("#dayEditAdd").addEventListener("click", () => {
-        st.items.push({ time: "", name: "", memo: "", category: "auto", links: [] });
+        st.items.push({ time: "", endTime: "", skipped: false, name: "", memo: "", category: "auto", links: [] });
         draw();
         const names = wrap.querySelectorAll("[data-f='name']");
         const last = names[names.length - 1];
@@ -419,8 +433,9 @@ window.PAGES["day"] = {
           ${["[地點]", "[景點]", "[餐廳]", "[住宿]"].map((t) =>
             `<button type="button" class="day-insert-btn" data-insert="${t}">${t}</button>`).join("")}
           <button type="button" class="day-insert-btn" data-insert="09:00|" data-select="2">09:00|</button>
+          <button type="button" class="day-insert-btn" data-insert="[跳過]">[跳過]</button>
         </div>
-        <p class="join-note">一行一個行程點。點上方按鈕會在游標處插入分類標記或時間格式。時間寫法：09:00|退房。連結直接貼在該行後面（Map／YouTube／IG／FB／脆都可，一行可多個）。分類標記可寫行首：[地點] [景點] [餐廳] [住宿]，沒寫自動判斷。名稱後括號內容（如飯店(近車站)）會變成名稱下方小字。${legacy ? "這是舊格式活動：不能輸入 ||（分天符號），只會改這一天。" : ""}</p>
+        <p class="join-note">一行一個行程點。點上方按鈕會在游標處插入分類標記或時間格式。時間寫法：09:00|退房；加結束時間 14:30~15:30|地點；跳過寫 [跳過]14:30|地點（原時間保留、顯示只寫跳過）。連結直接貼在該行後面（Map／YouTube／IG／FB／脆都可，一行可多個）。分類標記可寫行首：[地點] [景點] [餐廳] [住宿]，沒寫自動判斷。名稱後括號內容（如飯店(近車站)）會變成名稱下方小字。${legacy ? "這是舊格式活動：不能輸入 ||（分天符號），只會改這一天。" : ""}</p>
         <div class="edit-raw-preview" id="dayEditPreview"></div>`;
       const ta = body.querySelector("#dayEditText");
       ta.value = st.raw;
@@ -428,7 +443,7 @@ window.PAGES["day"] = {
         const items = parseEditItems(ta.value);
         body.querySelector("#dayEditPreview").innerHTML =
           `<b>即時預覽</b><br>` + (items.length
-            ? items.map((x) => `${x.time ? escHtml(x.time) + " " : ""}${escHtml(x.name)}${x.memo ? ` <span style="color:#999">(${escHtml(x.memo)})</span>` : ""}${x.links.length ? ` 🔗×${x.links.length}` : ""}`).join("<br>")
+            ? items.map((x) => `${x.skipped ? "跳過 " : x.time ? escHtml(x.time) + (x.endTime ? "~" + escHtml(x.endTime) : "") + " " : ""}${escHtml(x.name)}${x.memo ? ` <span style="color:#999">(${escHtml(x.memo)})</span>` : ""}${x.links.length ? ` 🔗×${x.links.length}` : ""}`).join("<br>")
             : "（尚無項目）");
       };
       ta.addEventListener("input", () => { st.raw = ta.value; preview(); });

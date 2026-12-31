@@ -350,21 +350,31 @@ const FB_URL_RE = /^(https?:\/\/)?(www\.|m\.)?(facebook\.com|fb\.com|fb\.watch)\
 // 其他 | 的用法（文字|網址）完全不受影響，兩種可以疊加在同一行，例如
 // "10:00|集合出發|https://maps.app.goo.gl/xxx" 一樣先抓時間，剩下的文字再照舊解析。
 function extractTimePrefix(line) {
-  const m = line.match(/^([01]?\d|2[0-3]):([0-5]\d)[|｜]\s*(.*)$/);
-  if (!m) return { time: null, rest: line };
-  return { time: `${m[1].padStart(2, "0")}:${m[2]}`, rest: m[3] };
+  // v262 結束時間／跳過（A 方案）：14:30~15:30|名稱（實際到達~離開，顯示短豎線連接）；
+  // [跳過]14:30|名稱（原時間保留供編輯，顯示只寫「跳過」）；[跳過]名稱（無原時間也可）。
+  let skipped = false;
+  let s = line;
+  const sk = s.match(/^\[跳過\]\s*(.*)$/);
+  if (sk) { skipped = true; s = sk[1]; }
+  const m = s.match(/^([01]?\d|2[0-3]):([0-5]\d)(?:\s*[~～\-–]\s*([01]?\d|2[0-3]):([0-5]\d))?[|｜]\s*(.*)$/);
+  if (!m) return { time: null, endTime: null, skipped, rest: s };
+  return {
+    time: `${m[1].padStart(2, "0")}:${m[2]}`,
+    endTime: m[3] ? `${m[3].padStart(2, "0")}:${m[4]}` : null,
+    skipped, rest: m[5],
+  };
 }
 
 function parseItineraryLine(rawLine) {
   const trimmed = rawLine.trim();
   if (!trimmed) return null;
-  const { time, rest } = extractTimePrefix(trimmed);
+  const { time, endTime, skipped, rest } = extractTimePrefix(trimmed);
   const line = rest.trim();
-  if (!line) return time ? { type: "text", text: "", time } : null;
+  if (!line) return time ? { type: "text", text: "", time, endTime, skipped } : null;
 
   const urlRe = /(https?:\/\/[^\s|｜()（）<>\"']+)/gi;
   const matches = [...line.matchAll(urlRe)];
-  if (matches.length === 0) return { type: "text", text: line, time };
+  if (matches.length === 0) return { type: "text", text: line, time, endTime, skipped };
 
   // 同一行可能同時有 Google Map／Apple Map／IG 好幾個網址，全部都要各自抓出來、
   // 各自判斷平台，不能只抓第一個——用位置切開整行，文字段落跟每個網址段落依序保留下來
@@ -389,7 +399,7 @@ function parseItineraryLine(rawLine) {
   const tail = line.slice(lastIndex).replace(/^[|｜]\s*/, "").trim();
   if (tail) segments.push({ kind: "text", text: tail });
 
-  return { type: "link", segments, time };
+  return { type: "link", segments, time, endTime, skipped };
 }
 
 function parseItineraryDayText(text) {
@@ -2835,7 +2845,7 @@ function dayItems(a, dayNumber) {
     const c = classifyItineraryItem(name);
     // 先分類再抽括號 memo：括號裡的關鍵字（如「近嘉義火車站」）仍參與分類判斷
     const nm = extractNameMemo(c.name || name);
-    return { time: line.time || "", name: nm.name, memo: nm.memo, category: c.category, links };
+    return { time: line.time || "", endTime: line.endTime || "", skipped: Boolean(line.skipped), name: nm.name, memo: nm.memo, category: c.category, links };
   }).filter((x) => x.name || x.links.length);
 }
 // 住宿連住：往前找最近一天列出的住宿
@@ -2992,8 +3002,13 @@ function buildDayShareCarousel(a, dayNumber, suggestions, token, polls) {
       { type: "box", layout: "vertical", spacing: "sm", paddingAll: "lg", contents: [
         ...shown.map((it) => ({ type: "box", layout: "horizontal", spacing: "sm", margin: rowMargin, contents: [
           // 時間欄固定寬：沒寫時間的項目留空欄縮排，對齊有時間項目的文字起始位置
-          ...(hasTime ? [{ type: "box", layout: "vertical", width: "52px", flex: 0, contents: [
-            { type: "text", text: it.time || "・", size: "xs", color: it.time ? accent : "#CCCCCC", weight: "bold" }] }] : []),
+          ...(hasTime || it.skipped ? [{ type: "box", layout: "vertical", width: "52px", flex: 0, contents:
+            it.skipped
+              ? [{ type: "text", text: "跳過", size: "xs", color: accent, weight: "bold" }]
+              : [{ type: "text", text: it.time || "・", size: "xs", color: it.time ? accent : "#CCCCCC", weight: "bold" },
+                 ...(it.endTime ? [
+                   { type: "text", text: "|", size: "xxs", color: "#AAAAAA", margin: "none" },
+                   { type: "text", text: it.endTime, size: "xs", color: accent, weight: "bold" }] : [])] }] : []),
           { type: "box", layout: "vertical", flex: 1, contents: [
             { type: "text", text: flexText(it.name, "（行程）", 60), size: "sm", wrap: true },
             ...(it.memo ? [{ type: "text", text: flexText(it.memo, "", 60), size: "xs",

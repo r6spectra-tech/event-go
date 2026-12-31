@@ -86,7 +86,12 @@ window.PAGES["detail"] = {
     // 換成對應小圖示，認不出來的網址也換成 🔗 圖示（多網址情境下不再區分「有沒有寫說明文字」，
     // 一律圖示化，文字段落單純當文字顯示，不會被吃進連結裡）；點圖示開新分頁打開網址。
     function itineraryLineHtml(item){
-      const timeHtml = item.time ? `<span class="itinerary-time">${item.time}</span>` : "";
+      // v262 A 方案：結束時間在原時間下方、短豎線（10px）連接；跳過不顯示原時間、只寫「跳過」
+      // （無紅點紅字、站名不劃線不變灰，時間軸圓點維持原色）。
+      const timeHtml = item.skipped
+        ? `<span class="itinerary-time itinerary-skip">跳過</span>`
+        : item.time ? `<span class="itinerary-time">${item.time}${item.endTime
+            ? `<span class="itinerary-time-bar"></span>${item.endTime}` : ""}</span>` : "";
       // 名稱括號內容抽成 memo 小字放名稱下方（與分享卡/當日頁一致）
       const memoHtml = (memo) => memo
         ? `<div style="color:#888;font-size:.82rem;margin-top:2px;">${memo}</div>` : "";
