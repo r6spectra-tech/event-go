@@ -1388,7 +1388,7 @@ async function buildDayFlexCarousel(env,act,day){
     ...(dateOnly?[{type:"text",text:`🗓️ ${dateOnly}`,size:"xs",color:"#FFFFFF"}]:[])]},
    {type:"box",layout:"vertical",spacing:"sm",paddingAll:"lg",contents:[
     ...(shown.length?shown.map(it=>({type:"box",layout:"horizontal",spacing:"sm",margin:shown.length>12?"sm":"md",contents:[
-     ...(hasTime?[{type:"box",layout:"vertical",width:"52px",flex:0,contents:it.skipped?[{type:"text",text:"跳過",size:"xs",color:accent,weight:"bold"}]:[{type:"text",text:it.time||"・",size:"xs",color:it.time?accent:"#CCCCCC",weight:"bold"},...(it.endTime?[{type:"text",text:"|",size:"xxs",color:"#AAAAAA"},{type:"text",text:it.endTime,size:"xs",color:accent,weight:"bold"}]:[])]}]:[]),
+     ...(hasTime?[{type:"box",layout:"vertical",width:"52px",flex:0,contents:it.skipped?[{type:"text",text:"跳過",size:"xs",color:accent,weight:"bold"}]:[{type:"text",text:it.time||"・",size:"xs",color:it.time?accent:"#CCCCCC",weight:"bold"},...(it.endTime?[{type:"text",size:"11px",color:"#888888",contents:[{type:"span",text:"╰ ",size:"8px",color:"#AAAAAA"},{type:"span",text:it.endTime,size:"11px",color:"#888888"}]}]:[])]}]:[]),
      {type:"box",layout:"vertical",flex:1,contents:[{type:"text",text:flexTxt(it.name,"（行程）",60),size:"sm",wrap:true},
       ...(it.memo?[{type:"text",text:flexTxt(it.memo,"",60),size:"xs",color:"#888888",wrap:true,margin:"xs"}]:[])]},
      ...it.links.map(u=>cleanFlexUri(u)).filter(Boolean).map(u=>({type:"text",text:linkIcon(u),size:"sm",flex:0,margin:"sm",
