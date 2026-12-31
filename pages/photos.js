@@ -572,7 +572,8 @@ window.PAGES["photos"] = {
       }
       return opts;
     }
-    /* 預設地點：依現在時間（台北）找行程中最近的上一個地點（拍完才上傳）。
+    /* 預設地點：依現在時間（台北）找行程中時間最近的地點，再往前一個（拍完才上傳，
+       如 11:19 最近是彌陀漁港，預選其上一個漯底山）；最近的是第一個地點時就預選它。
        有寫時間的項目用該時間；沒寫時間的在前後有時間項目之間均分插值，
        首尾沒時間的往外推 1 小時/項，整天都沒時間則 09:00 起均分到 18:00。
        無活動日期或無行程地點時回 0（未分類）。 */
@@ -586,7 +587,7 @@ window.PAGES["photos"] = {
         .formatToParts(new Date()).forEach((p) => { parts[p.type] = +p.value; });
       const now = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
       const mins = (t) => { const x = String(t || "").match(/(\d{1,2})[:：](\d{2})/); return x ? +x[1] * 60 + +x[2] : null; };
-      let best = 0, bestAt = -Infinity, firstIdx = 0, firstAt = Infinity;
+      let nearest = 0, nearestDiff = Infinity;
       const byDay = new Map();
       opts.forEach((o, i) => { if (o.day) { if (!byDay.has(o.day)) byDay.set(o.day, []); byDay.get(o.day).push(i); } });
       byDay.forEach((idxs, day) => {
@@ -605,11 +606,10 @@ window.PAGES["photos"] = {
         }
         idxs.forEach((i, k) => {
           const at = base + (day - 1) * 86400000 + est[k] * 60000;
-          if (at < firstAt) { firstAt = at; firstIdx = i; }
-          if (at <= now && at > bestAt) { bestAt = at; best = i; }
+          if (Math.abs(at - now) < nearestDiff) { nearestDiff = Math.abs(at - now); nearest = i; }
         });
       });
-      return bestAt === -Infinity ? firstIdx : best;
+      return nearest > 1 ? nearest - 1 : nearest; // opts[0] 是未分類，第一個地點沒有上一個就用它
     }
     async function compress(file, maxSide, quality) {
       const bmp = await createImageBitmap(file);
@@ -655,7 +655,7 @@ window.PAGES["photos"] = {
           <select class="ph-sel" id="upPlace">
             ${opts.map((o, i) => `<option value="${i}" ${i === selIdx ? "selected" : ""}>${o.day ? `第 ${o.day} 天・` : ""}${escHtml(o.name)}</option>`).join("")}
           </select></label>
-        ${autoIdx > 0 ? `<p style="font-size:.82rem;color:#2F7A72;margin:4px 0 0;">已依現在時間預選最近的上一個行程地點，可再改。</p>` : ""}
+        ${autoIdx > 0 ? `<p style="font-size:.82rem;color:#2F7A72;margin:4px 0 0;">已依現在時間預選最近地點的再上一個行程地點，可再改。</p>` : ""}
         <p style="font-size:.88rem;color:#555;">逐張選公開權限：可公開可能被做成照片牆活動照片卡片、分享到活動群組以外；不公開僅限本活動使用，外部不開放，做照片牆時也不列出可選擇。</p>
         <div class="ph-row">
           <button class="btn btn-ghost" id="upAllPrivate">全部不公開</button>
