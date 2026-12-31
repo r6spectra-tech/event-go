@@ -53,6 +53,24 @@ window.PAGES["photos"] = {
     ".ph-tag-chip{display:inline-block;background:#e7f3f1;color:#17233D;border-radius:999px;padding:2px 10px;margin:2px 4px 2px 0;font-size:.82rem}",
     ".ph-tag-chip.pending{background:#fff7e0}",
     ".ph-up-status{font-size:.82rem;color:#2F7A72;font-weight:700}",
+    /* 上傳傳輸動畫：雲朵＋上升箭頭＋流動進度條＋轉圈（LIFF WebView 純 CSS 動畫） */
+    ".ph-up-prog{background:#fff;color:#17233D;border:1.5px solid #2F7A72;border-radius:14px;padding:12px 14px;margin:10px 0}",
+    ".ph-up-prog-top{display:flex;align-items:center;gap:10px}",
+    ".ph-up-cloud{flex:none;width:44px;height:44px}",
+    ".ph-up-cloud .cloud{fill:#e7f3f1;stroke:#2F7A72;stroke-width:2}",
+    ".ph-up-cloud .arrow{fill:none;stroke:#2F7A72;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;animation:phUpArrow 1.1s ease-in-out infinite}",
+    "@keyframes phUpArrow{0%,100%{transform:translateY(3px);opacity:.55}50%{transform:translateY(-3px);opacity:1}}",
+    ".ph-up-prog.done .arrow{animation:none;transform:none;opacity:1}",
+    ".ph-up-prog-txt{flex:1;min-width:0;font-weight:700;font-size:.95rem}",
+    ".ph-up-prog-pct{flex:none;font-size:1.35rem;font-weight:800;color:#2F7A72;font-variant-numeric:tabular-nums}",
+    ".ph-up-track{height:14px;border-radius:999px;background:#e7f3f1;overflow:hidden;margin-top:10px}",
+    ".ph-up-fill{height:100%;width:0%;border-radius:999px;background:repeating-linear-gradient(45deg,#2F7A72 0 12px,#3d968c 12px 24px);background-size:34px 100%;animation:phUpStripe .7s linear infinite;transition:width .25s ease}",
+    "@keyframes phUpStripe{from{background-position:0 0}to{background-position:34px 0}}",
+    ".ph-up-prog.done .ph-up-fill{animation:none}",
+    ".ph-spin{display:inline-block;width:14px;height:14px;border:2.5px solid rgba(47,122,114,.25);border-top-color:#2F7A72;border-radius:50%;vertical-align:-2px;margin-right:6px;animation:phSpin .8s linear infinite}",
+    ".ph-spin.light{border-color:rgba(255,255,255,.35);border-top-color:#fff}",
+    "@keyframes phSpin{to{transform:rotate(360deg)}}",
+    "@media (prefers-reduced-motion:reduce){.ph-up-cloud .arrow,.ph-up-fill,.ph-spin{animation:none}}",
   ].join(""),
   html: '<div class="ph-wrap" id="phRoot">載入活動照片中…</div>',
   mount: function (root, document) {
@@ -630,6 +648,28 @@ window.PAGES["photos"] = {
       else if (id.devUserId) h["X-Dev-User-Id"] = id.devUserId;
       return h;
     }
+    /* XHR 上傳（fetch 拿不到上傳進度）：onProgress(0~1) 回報實際傳輸比例。 */
+    async function uploadForm(url, form, onProgress) {
+      const headers = await authHeaders();
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", url);
+        Object.entries(headers).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+        xhr.upload.addEventListener("progress", (e) => {
+          if (e.lengthComputable && e.total > 0 && onProgress) onProgress(e.loaded / e.total);
+        });
+        xhr.addEventListener("load", () => {
+          let json = {};
+          try { json = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+          if (xhr.status >= 200 && xhr.status < 300) resolve(json);
+          else reject(new Error(json.error || `上傳失敗（${xhr.status}）`));
+        });
+        xhr.addEventListener("error", () => reject(new Error("網路連線失敗，請檢查網路後重新上傳")));
+        xhr.addEventListener("timeout", () => reject(new Error("上傳逾時，請檢查網路後重新上傳")));
+        xhr.timeout = 120000;
+        xhr.send(form);
+      });
+    }
     async function openUpload(input) {
       const files = [...input.files].slice(0, 50);
       input.value = "";
@@ -741,6 +781,14 @@ window.PAGES["photos"] = {
         <p class="ph-step">上傳步驟 3 / 3・上傳中標記人物</p>
         <h2 id="upTitle">上傳中…</h2>
         <p id="upMsg" style="font-size:.92rem;">現在還在上傳，你可以先做照片標記人物，完成上傳後會提示你，也可事後再進行標記作業。請勿關閉頁面。</p>
+        <div class="ph-up-prog" id="upProg" role="progressbar" aria-label="上傳進度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="ph-up-prog-top">
+            <svg class="ph-up-cloud" viewBox="0 0 48 48" aria-hidden="true"><path class="cloud" d="M14 38h20a8 8 0 0 0 1.6-15.8A12 12 0 0 0 12.4 25 7.5 7.5 0 0 0 14 38z"/><path class="arrow" d="M24 34V20M17.5 26.5 24 20l6.5 6.5"/></svg>
+            <div class="ph-up-prog-txt" id="upProgText">準備上傳…</div>
+            <div class="ph-up-prog-pct" id="upProgPct">0%</div>
+          </div>
+          <div class="ph-up-track"><div class="ph-up-fill" id="upProgFill"></div></div>
+        </div>
         <div id="upTagList">${items.map((it, i) => `
           <div class="ph-up-row ${it.dup ? "dup" : ""}" style="align-items:flex-start;">
             <img src="${it.url}" alt="">
@@ -760,7 +808,7 @@ window.PAGES["photos"] = {
               <p id="upTagMsg${i}" style="font-size:.82rem;color:#b33;margin:2px 0;"></p>`}
             </div>
           </div>`).join("")}</div>
-        <button class="btn btn-teal btn-block" id="upDone" disabled style="opacity:.45;">上傳中，請稍候…</button>`;
+        <button class="btn btn-teal btn-block" id="upDone" disabled style="opacity:.45;"><span class="ph-spin light"></span><span id="upDoneText">上傳中，請稍候…</span></button>`;
       window.scrollTo(0, 0);
       const renderTags = (it, i) => {
         const box = document.getElementById("upTags" + i);
@@ -797,12 +845,28 @@ window.PAGES["photos"] = {
       });
       (async () => {
         const msg = document.getElementById("upMsg");
-        let ok = 0, flagged = 0; const failed = [];
+        let ok = 0, flagged = 0, finished = 0; const failed = [];
         const queue = items.map((it, i) => ({ it, i })).filter((x) => !x.it.dup);
+        /* 整批進度：已完成張數＋目前這張實際傳輸比例，再除以總張數。 */
+        const setProgress = (frac, label) => {
+          const pct = queue.length ? Math.min(100, Math.round(((finished + Math.max(0, Math.min(1, frac))) / queue.length) * 100)) : 100;
+          const fill = document.getElementById("upProgFill");
+          const pctEl = document.getElementById("upProgPct");
+          const txtEl = document.getElementById("upProgText");
+          const bar = document.getElementById("upProg");
+          const doneTxt = document.getElementById("upDoneText");
+          if (fill) fill.style.width = pct + "%";
+          if (pctEl) pctEl.textContent = pct + "%";
+          if (bar) bar.setAttribute("aria-valuenow", String(pct));
+          if (label && txtEl) txtEl.textContent = label;
+          if (doneTxt) doneTxt.textContent = `上傳中 ${finished} / ${queue.length} 張（${pct}%），請稍候…`;
+        };
+        setProgress(0, `準備上傳 ${queue.length} 張…`);
         for (const { it, i } of queue) {
           const status = document.getElementById("upStatus" + i);
           try {
-            status.textContent = "壓縮上傳中…";
+            status.innerHTML = '<span class="ph-spin"></span>壓縮中…';
+            setProgress(0, `壓縮照片 ${i + 1}（已完成 ${finished} / ${queue.length} 張）…`);
             const large = await compress(it.file, 1600, 0.8); // 約300K
             const form = new FormData();
             form.append("thumb", it.thumb, "thumb.jpg");
@@ -812,10 +876,12 @@ window.PAGES["photos"] = {
             if (place.day) form.append("dayNumber", String(place.day));
             form.append("isPublic", it.isPublic ? "1" : "0");
             form.append("displayName", data.me ? data.me.displayName : "");
-            const res = await fetch(`/api/activities/${encodeURIComponent(activityId)}/photos/upload`,
-              { method: "POST", headers: await authHeaders(), body: form });
-            const json = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(json.error || `上傳失敗（${res.status}）`);
+            status.innerHTML = '<span class="ph-spin"></span>傳輸中… 0%';
+            const json = await uploadForm(`/api/activities/${encodeURIComponent(activityId)}/photos/upload`, form, (frac) => {
+              const p = Math.round(frac * 100);
+              status.innerHTML = `<span class="ph-spin"></span>傳輸中… ${p}%`;
+              setProgress(frac, `傳輸照片 ${i + 1}… ${p}%（已完成 ${finished} / ${queue.length} 張）`);
+            });
             ok++; if (json.aiFlagged) flagged++;
             it.photoId = json.photo && json.photo.id;
             status.textContent = json.aiFlagged ? "已上傳（AI 標記，強制遮罩）" : "已上傳 ✓";
@@ -830,15 +896,22 @@ window.PAGES["photos"] = {
               }
               renderTags(it, i);
             }
+            finished++;
+            setProgress(0, `已完成 ${finished} / ${queue.length} 張${finished < queue.length ? "，接著下一張…" : ""}`);
             msg.textContent = `上傳中…已完成 ${ok} / ${queue.length} 張，你可以繼續標記人物，請勿關閉頁面。`;
           } catch (e) {
             failed.push(e.message);
-            status.textContent = "上傳失敗";
+            finished++;
+            setProgress(0, `已完成 ${finished} / ${queue.length} 張（失敗 ${failed.length} 張）`);
+            status.textContent = "上傳失敗 ✗";
             if (it.pendingTags.length) {
               document.getElementById("upTagMsg" + i).textContent = "照片上傳失敗，標記未套用；可事後重新上傳再標記。";
             }
           }
         }
+        setProgress(0, failed.length ? `傳輸結束：成功 ${ok} 張、失敗 ${failed.length} 張` : `全部 ${ok} 張上傳完成 ✓`);
+        const progCard = document.getElementById("upProg");
+        if (progCard) progCard.classList.add("done");
         document.getElementById("upTitle").textContent = "上傳完成";
         msg.textContent = `上傳完成 ${ok} 張${flagged ? `，其中 ${flagged} 張被 AI 標記已強制上遮罩，點擊後才可見` : ""}${failed.length ? `；失敗 ${failed.length} 張：${failed[0]}` : ""}。還可以繼續在上方標記人物，標記完再回照片牆。`;
         const done = document.getElementById("upDone");
