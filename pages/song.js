@@ -3,7 +3,7 @@
    - 乘客：輸入音圓編號（歌名、原唱選填）、升降 Key、女／男 Key，一鍵送出；我的歌單、大家常點可直接點
    - 拿遙控器的人：第一個按「我要拿遙控器」的人；可以把每首歌標成 已輸入／正在唱／唱完了／沒這首歌
    - 沒人拿遙控器時，點的歌照樣上傳，但顯示「尚未排隊」，並統計幾人準備了幾首；有人拿起遙控器就依點歌時間開始排隊；
-     遙控器被交出時暫停排隊，「當時排隊首數 × 5 分鐘」內沒人接手，排隊中的歌就清空
+     遙控器被交出時暫停排隊，「當時未唱完首數（含正在唱）× 5 分鐘」內沒人接手，交出前已存在的歌（含正在唱）就清空
    - 管理者：沒帶 bus 時可以選車、分享每台車的點歌入口 flex
    資料都在公開表（song-log／song-dj），用 gviz 讀；送出時先記在手機、背景送 GAS，失敗自動重送。 */
 window.PAGES = window.PAGES || {};
@@ -187,6 +187,7 @@ window.PAGES["song"] = {
     const isSyncingId = id => !!(statusSync[id] && statusSync[id].phase !== "silent");
     const anyGraySync = () => Object.values(statusSync).some(v => v.phase !== "silent");
     let lastStatusSyncRefresh = 0;
+    let manualCooldownUntil = 0; // 手動更新冷卻 30 秒
     let pauseSyncing = false, timerSyncing = false, djSyncing = false;
 
     async function main() {
@@ -205,7 +206,7 @@ window.PAGES["song"] = {
       await Promise.all([refreshDj(), refreshQueue(), refreshLists()]);
       if (wantDj) await claimDj();
       flushSongOutbox(() => alive() && refreshQueue());
-      every(10000, () => { if (document.visibilityState === "visible") { refreshQueue(); refreshDj(); } });
+      every(90000, () => { if (document.visibilityState === "visible") { refreshQueue(); refreshDj(); } }); // 自動輪詢 90 秒（原 10 秒）：一首歌約 4 分鐘，佇列不需秒級更新，省 gviz/GAS 流量；要即時按「更新佇列」
       every(3000, () => flushSongOutbox(() => alive() && renderQueue()));
       every(4000, () => { if (undoInfo && undoInfo.expires <= Date.now()) { undoInfo = null; renderQueue(); } });
       every(500, () => { // 已上機同步中：定時確認公開清單，灰底到確認/逾時才解除
@@ -299,6 +300,10 @@ window.PAGES["song"] = {
           <button type="button" class="btn btn-ghost" data-mtab="now">📺 正在播</button>
           <button type="button" class="btn btn-ghost" data-mtab="remote">🎛️ 遙控台</button>
         </div>
+        <div style="display:flex; align-items:center; gap:8px; margin-top:8px;">
+          <button type="button" class="btn btn-ghost" id="manualRefresh" style="flex:0 0 auto;">🔄 更新佇列</button>
+          <span class="text-small" id="refreshHint">自動更新每 90 秒</span>
+        </div>
         <div class="song-panel" id="panel-request">
         <div class="song-card">
           <h3>🎵 我要點歌</h3>
@@ -355,6 +360,22 @@ window.PAGES["song"] = {
           <div id="mgrBox"></div>
         </div>`;
       document.querySelectorAll(".song-main-tabs button").forEach(b => b.addEventListener("click", () => setTab(b.dataset.mtab)));
+      document.getElementById("manualRefresh").addEventListener("click", async e => {
+        if (Date.now() < manualCooldownUntil) return;
+        manualCooldownUntil = Date.now() + 30000;
+        const btn = e.currentTarget, hint = document.getElementById("refreshHint");
+        btn.disabled = true; btn.textContent = "更新中…";
+        try { await Promise.all([refreshQueue(), refreshDj()]); } catch (err) {}
+        const tick = () => {
+          const left = Math.ceil((manualCooldownUntil - Date.now()) / 1000);
+          if (!alive() || !document.getElementById("manualRefresh")) return;
+          if (left <= 0) { btn.disabled = false; btn.textContent = "🔄 更新佇列"; if (hint) hint.textContent = "自動更新每 90 秒"; return; }
+          btn.textContent = `🔄 更新佇列（${left} 秒）`;
+          if (hint) hint.textContent = "剛更新過，冷卻中";
+          setTimeout(tick, 500);
+        };
+        tick();
+      });
       document.querySelectorAll(".lang-chip").forEach(b => b.addEventListener("click", () => {
         lookupLang = b.dataset.lang;
         document.querySelectorAll(".lang-chip").forEach(x => x.classList.toggle("on", x === b));
@@ -753,8 +774,8 @@ window.PAGES["song"] = {
       if (djSyncing) return;
       const mine = amDj();
       const prevDj = dj;
-      const n = deriveSongQueue(baseEvents()).filter(x => x.status === "pending" || x.status === "queued").length;
-      const warn = n ? `\n\n交出後暫停排隊；目前排隊的 ${n} 首，如果 ${n * SONG_CLEAR_MINUTES_PER_SONG} 分鐘內沒人接手就會清空。` : "";
+      const n = deriveSongQueue(baseEvents()).filter(x => x.status === "pending" || x.status === "queued" || x.status === "playing").length;
+      const warn = n ? `\n\n交出後暫停排隊；目前未唱完的 ${n} 首（含正在唱），如果 ${n * SONG_CLEAR_MINUTES_PER_SONG} 分鐘內沒人接手就會清空。` : "";
       if (!confirm((mine ? "確定要交出遙控器嗎？" : "確定要收回遙控器嗎？") + warn)) return;
       dj = null; djSyncing = true; setDjPresent(); renderDj("同步中…"); renderQueue(); // 樂觀更新＋灰底
       try {
@@ -1059,7 +1080,7 @@ window.PAGES["song"] = {
       const remoteBar = dj ? "" : p
         ? `<div style="background:#fff3e0; border-radius:10px; padding:10px; margin-bottom:10px; font-size:.85rem;">
             🎛️ <strong>遙控器被交出了，暫停排隊</strong><br>
-            排隊中的 ${p.count} 首，如果到 ${hm(p.clearAt)}（約 ${Math.max(1, Math.ceil((p.clearAt - Date.now()) / 60000))} 分鐘後）還沒人拿起遙控器就會清空。</div>`
+            未唱完的 ${p.count} 首（含正在唱），如果到 ${hm(p.clearAt)}（約 ${Math.max(1, Math.ceil((p.clearAt - Date.now()) / 60000))} 分鐘後）還沒人拿起遙控器就會清空。</div>`
         : `<div style="background:#f3f4f6; border-radius:10px; padding:10px; margin-bottom:10px; font-size:.85rem;">
             🎛️ <strong>目前沒有人拿遙控器</strong><br>可以先點歌，有人拿起遙控器後就開始排隊。</div>`;
       const undoBar = canControl && undoInfo && undoInfo.expires > Date.now() ? `

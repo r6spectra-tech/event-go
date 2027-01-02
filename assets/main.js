@@ -2325,7 +2325,7 @@ async function recordSongMissing(activityId, no, missing) {
   return cfApi(`/api/activities/${encodeURIComponent(activityId)}/song-missing`, { method: "POST", auth: true, body: { no, missing: missing !== false } });
 }
 const SONG_STATUS_LABEL = { pending: "等輸入機台", queued: "已上機等唱", playing: "正在唱", done: "已唱完", missing: "無此歌曲", cancelled: "已取消", cleared: "已清空" };
-const SONG_CLEAR_MINUTES_PER_SONG = 5; // 遙控器交出後：排隊首數 × 5 分鐘沒人接手就清空
+const SONG_CLEAR_MINUTES_PER_SONG = 5; // 遙控器交出後：未唱完首數（含正在唱）× 5 分鐘沒人接手就清空
 
 function gvizUrl(tab, tq) {
   return `https://docs.google.com/spreadsheets/d/${CONFIG.PUBLIC_SHEET_ID}/gviz/tq?tqx=out:json&headers=1` +
@@ -2361,20 +2361,21 @@ async function loadSongLogVersioned(activityId, bus) {
 
 // 事件 → 排隊清單。同一首（同 id）只算第一次；取消只有點歌本人有效；
 // 「正在唱」只會有一首，換下一首時上一首自動變成唱完了。
-// 遙控器（type: "dj"）：交出時記下當時排隊中的首數 N，N × 5 分鐘內沒人再拿起遙控器，
-// 那些還在排隊（排隊中／已輸入）的歌就變成「已清空」。正在唱的那首不受影響。
+// 遙控器（type: "dj"）：交出時記下當時未唱完的首數 N（含正在唱），N × 5 分鐘內沒人再拿起遙控器，
+// 交出前已存在的歌（正在唱／排隊中／已輸入）就變成「已清空」，避免正在唱的歌沒人按結束永久卡住。
+// 交出後才點的歌不受這次清空影響。
 // 回傳的陣列多一個 meta：{ paused: { since, count, clearAt } }（目前暫停中、還沒清空時）
 function deriveSongQueue(events, now) {
   now = now || Date.now();
   const list = [], byId = {}, pendingEdits = {}, pendingEditsByNo = {};
   let release = null; // { t, count }
   let lastDj = null;   // 最後一次拿起／交出遙控器
-  const waitingNow = () => list.filter(x => x.status === "pending" || x.status === "queued");
+  const activeNow = () => list.filter(x => x.status === "pending" || x.status === "queued" || x.status === "playing");
   const applyClearIfDue = (t) => {
     if (!release) return;
     const clearAt = release.t + release.count * SONG_CLEAR_MINUTES_PER_SONG * 60000;
     if (t >= clearAt) {
-      list.forEach(x => { if ((x.status === "pending" || x.status === "queued") && Number(x.t) <= release.t) { x.status = "cleared"; x.statusT = clearAt; } });
+      list.forEach(x => { if ((x.status === "pending" || x.status === "queued" || x.status === "playing") && Number(x.t) <= release.t) { x.status = "cleared"; x.statusT = clearAt; } });
       release = null;
     }
   };
@@ -2382,7 +2383,7 @@ function deriveSongQueue(events, now) {
     applyClearIfDue(Number(e.t));
     if (e.type === "dj") {
       lastDj = { act: e.act, t: Number(e.t) };
-      if (e.act === "release") release = { t: Number(e.t), count: waitingNow().length };
+      if (e.act === "release") release = { t: Number(e.t), count: activeNow().length };
       else if (e.act === "claim") release = null;
     } else if (e.type === "req") {
       if (byId[e.id]) return;
