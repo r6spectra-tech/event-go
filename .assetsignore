@@ -19,3 +19,9 @@ pages/anon.js
 pages/bbq.js
 ai-log-page.js
 pages/shop.js
+assets/main.js
+pages/song.js
+pages/detail.js
+pages/list.js
+pages/me.js
+pages/share.js
